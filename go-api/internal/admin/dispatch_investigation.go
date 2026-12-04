@@ -54,6 +54,8 @@ type InvestigationGroup struct {
 	Policy                   string          `json:"policy"`
 	NormalSince              int64           `json:"normal_since"`
 	NormalObservedAt         int64           `json:"normal_observed_at"`
+	MemberCount              int             `json:"member_count"`
+	ValidSubscriptionCount   int             `json:"valid_subscription_count"`
 	PulledCount              int64           `json:"pulled_count"`
 	PulledUserIDs            []string        `json:"-"`
 	RosterFrozen             bool            `json:"roster_frozen"`
@@ -266,6 +268,9 @@ func (s *DBService) GetInvestigationCategory(ctx context.Context, page int64, ca
 		return out, err
 	}
 	out.Groups = currentInvestigationGroups(out.Groups, members)
+	if err = loadInvestigationMemberCounts(ctx, s.db, out.Groups, time.Now().Unix()); err != nil {
+		return out, err
+	}
 	visibleEvents := ` FROM v2_dispatch_investigation_event e WHERE NOT EXISTS(SELECT 1 FROM v2_dispatch_investigation_group g JOIN v2_dispatch_monitor m ON m.id=g.monitor_id WHERE g.id=e.group_id AND m.deleted)`
 	const lifecycleEvents = `(e.kind IN('stable_promoted','whitelist_promoted','whitelist_failed_over','whitelist_bisected','whitelist_returned','observation_imported','stage_corrected') OR (e.kind IN('recovered','no_pulls','filtered','bisected','branch_fault') AND COALESCE(e.payload->'before'->>'lifecycle_role','') IN('stable','whitelist','review')))`
 	const screeningEvents = `(e.kind IN('filtered','bisected','no_pulls','branch_fault','recovered','observation_corrected','observation_repaired','confirmation_corrected') AND NOT ` + lifecycleEvents + `)`
@@ -296,6 +301,53 @@ func (s *DBService) GetInvestigationCategory(ctx context.Context, page int64, ca
 	out.WorkerError = s.investigationLastError
 	s.dispatchAutoSplitMu.Unlock()
 	return out, rows.Err()
+}
+
+func loadInvestigationMemberCounts(ctx context.Context, q dispatchQueryer, groups []InvestigationGroup, now int64) error {
+	if len(groups) == 0 {
+		return nil
+	}
+	type roster struct {
+		GroupID int64    `json:"group_id"`
+		UserIDs []string `json:"user_ids"`
+	}
+	input := make([]roster, 0, len(groups))
+	for i := range groups {
+		g := &groups[i]
+		g.MemberCount = len(g.UserIDs) + len(g.ExcludedUserIDs)
+		input = append(input, roster{GroupID: g.ID, UserIDs: g.UserIDs})
+	}
+	raw, err := json.Marshal(input)
+	if err != nil {
+		return err
+	}
+	rows, err := q.QueryContext(ctx, `SELECT r.group_id,count(*)
+FROM jsonb_to_recordset($1::jsonb) AS r(group_id bigint,user_ids jsonb)
+CROSS JOIN LATERAL jsonb_array_elements_text(r.user_ids) AS ids(user_id)
+JOIN v2_user u ON u.id=ids.user_id::bigint
+WHERE u.plan_id>0 AND u.banned=0 AND u.transfer_enable>0
+AND (u.expired_at IS NULL OR u.expired_at<=0 OR u.expired_at>$2)
+GROUP BY r.group_id`, string(raw), now)
+	if err != nil {
+		return fmt.Errorf("count investigation subscriptions: %w", err)
+	}
+	defer rows.Close()
+	counts := make(map[int64]int, len(groups))
+	for rows.Next() {
+		var id int64
+		var count int
+		if err := rows.Scan(&id, &count); err != nil {
+			return err
+		}
+		counts[id] = count
+	}
+	if err := rows.Err(); err != nil {
+		return err
+	}
+	for i := range groups {
+		groups[i].ValidSubscriptionCount = counts[groups[i].ID]
+	}
+	return nil
 }
 
 // Visibility follows current dispatch ownership. Do not alter stored groups

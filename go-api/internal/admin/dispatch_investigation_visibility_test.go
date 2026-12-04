@@ -23,6 +23,27 @@ func TestInvestigationVisibleGroupsRequireTheirOwnDispatchMembers(t *testing.T) 
 	}
 }
 
+func TestPostgresInvestigationMemberCounts(t *testing.T) {
+	f := newInvestigationIntegration(t)
+	g := f.group("range.example")
+	f.exec(`UPDATE v2_user SET plan_id=1,banned=0,transfer_enable=100,expired_at=NULL WHERE id BETWEEN 10 AND 17`)
+	f.exec(`UPDATE v2_user SET expired_at=1 WHERE id=12;
+UPDATE v2_user SET plan_id=NULL WHERE id=13;
+UPDATE v2_user SET banned=1 WHERE id=14;
+UPDATE v2_user SET transfer_enable=0 WHERE id=16;
+UPDATE v2_user SET expired_at=0 WHERE id=11`)
+	f.overrideMembers([]string{"17"})
+	f.exec(`INSERT INTO v2_dispatch_investigation_delivery(group_id,generation,user_id,delivered_at)
+VALUES($1,$2,11,10),($1,$2,12,10),($1,$2,17,10),($1,$2+1,13,10),($1,$2,99,10)`, g.ID, g.Generation)
+	shown, ok := f.visibleGroup(g.ID)
+	if !ok || shown.MemberCount != 8 || shown.ValidSubscriptionCount != 3 || shown.PulledCount != 2 {
+		t.Fatalf("expected roster=8, valid=3, pulled=2; got %+v", shown)
+	}
+	if len(shown.UserIDs) != 7 || !reflect.DeepEqual(shown.ExcludedUserIDs, []string{"17"}) {
+		t.Fatalf("unexpected editable roster: %+v", shown)
+	}
+}
+
 func TestPostgresInvestigationRechecksOwnershipBeforeAllocatingPool(t *testing.T) {
 	f := newInvestigationIntegration(t)
 	f.pool("192.0.2.211", "192.0.2.212")
