@@ -13,6 +13,52 @@ import (
 	usersvc "forest/go-api/internal/user"
 )
 
+func TestPostgresInvestigationBootstrapReplaysRiskOnceForNewGroups(t *testing.T) {
+	f := newInvestigationIntegration(t)
+	f.exec(`INSERT INTO v2_user(id,email,password,uuid,token,group_id,plan_id,transfer_enable,created_at,updated_at)
+SELECT id,'discovery-'||id||'@example.test','hash',lpad(id::text,36,'0'),lpad(id::text,32,'0'),1,1,1000000,1,1
+FROM generate_series(1000,16999) id;
+INSERT INTO v2_dispatch_investigation_event(root_id,group_id,kind,created_at,payload)
+SELECT 0,0,'started',1,jsonb_build_object('host','history.example','user_ids', roster)
+FROM generate_series(1,1700), (SELECT jsonb_agg(id) roster FROM generate_series(1000,1700) id) h;
+INSERT INTO v2_server_vmess(id,group_id,name,host,port,server_port,rate,network,"show",created_at,updated_at)
+SELECT 100+i,'[1]','discovery','discovery-'||i||'.example','443',443,'1','tcp',1,1,1
+FROM generate_series(1,16) i;
+WITH monitors AS (
+    INSERT INTO v2_dispatch_monitor(host,check_port,enabled,check_interval_sec,tcp_timeout_ms)
+    SELECT 'discovery-'||i||'.example',443,TRUE,30,500 FROM generate_series(1,16) i RETURNING id
+)
+INSERT INTO v2_dispatch_monitor_probe(monitor_id,probe_id) SELECT id,(SELECT min(id) FROM v2_dns_probe) FROM monitors;
+CREATE TABLE risk_refreshes(n integer NOT NULL);
+CREATE FUNCTION count_risk_refresh() RETURNS trigger LANGUAGE plpgsql AS $$
+BEGIN INSERT INTO risk_refreshes VALUES(1); RETURN NULL; END $$;
+CREATE TRIGGER count_risk_refresh AFTER DELETE ON v2_dispatch_risk_history_issue
+FOR EACH STATEMENT EXECUTE FUNCTION count_risk_refresh();`)
+
+	start := time.Now()
+	for i := 0; i < 16/investigationDiscoveryBatchSize; i++ {
+		ctx, cancel := context.WithTimeout(f.ctx, investigationActionBudget)
+		err := f.s.bootstrapInvestigation(ctx)
+		cancel()
+		if err != nil {
+			t.Fatalf("discovery pass %d: %v", i+1, err)
+		}
+	}
+	t.Logf("discovered 16 groups in %s", time.Since(start))
+	var groups, members, events, replays, accounts int
+	if err := f.db.QueryRow(`SELECT
+(SELECT count(*) FROM v2_dispatch_investigation_group WHERE host LIKE 'discovery-%.example'),
+(SELECT count(*) FROM v2_dispatch_investigation_member WHERE origin_host LIKE 'discovery-%.example'),
+(SELECT count(*) FROM v2_dispatch_investigation_event WHERE kind='started' AND payload->>'host' LIKE 'discovery-%.example'),
+(SELECT count(*) FROM risk_refreshes),
+(SELECT count(*) FROM v2_user)`).Scan(&groups, &members, &events, &replays, &accounts); err != nil {
+		t.Fatal(err)
+	}
+	if groups != 16 || members != 16*accounts || events != 16 || replays != 16/investigationDiscoveryBatchSize {
+		t.Fatalf("groups=%d members=%d events=%d risk replays=%d", groups, members, events, replays)
+	}
+}
+
 func TestPostgresDispatchAccountIDsOverlapsAndFreshValidation(t *testing.T) {
 	f := newInvestigationIntegration(t)
 	entry := usersvc.DispatchEntry{Host: "range.example", UserIDs: []string{"11", "11", "999999", "bad"}, UserIDRanges: []string{"10-14", "12-17", "bad", "17-9223372036854775807"}}

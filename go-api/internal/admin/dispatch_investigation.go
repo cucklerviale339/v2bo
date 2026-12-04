@@ -478,23 +478,25 @@ func (s *DBService) SaveInvestigation(ctx context.Context, v InvestigationSettin
 	return tx.Commit()
 }
 func investigationAudit(ctx context.Context, tx *sql.Tx, root, group int64, kind string, first int64, payload any) error {
+	refresh, err := appendInvestigationAudit(ctx, tx, root, group, kind, first, payload)
+	if err != nil || !refresh {
+		return err
+	}
+	return postgres.RefreshDispatchRisk(ctx, tx)
+}
+
+func appendInvestigationAudit(ctx context.Context, tx *sql.Tx, root, group int64, kind string, first int64, payload any) (bool, error) {
 	raw, err := json.Marshal(payload)
 	if err != nil {
-		return err
+		return false, err
 	}
 	risk, err := postgres.EncodeDispatchRiskTransition(kind, raw)
 	if err != nil {
-		return fmt.Errorf("invalid investigation transition %s: %w", kind, err)
+		return false, fmt.Errorf("invalid investigation transition %s: %w", kind, err)
 	}
 	_, err = tx.ExecContext(ctx, `INSERT INTO v2_dispatch_investigation_event(root_id,group_id,kind,first_failure_at,created_at,payload,risk_payload)
 VALUES($1,$2,$3,$4,$5,$6,NULLIF($7,'')::jsonb)`, root, group, kind, first, time.Now().Unix(), string(raw), risk)
-	if err != nil {
-		return err
-	}
-	if risk != "" {
-		return postgres.RefreshDispatchRisk(ctx, tx)
-	}
-	return nil
+	return risk != "", err
 }
 func (s *DBService) invalidateDispatchCatalog() {
 	s.dispatchCacheMu.Lock()
@@ -579,6 +581,7 @@ func (s *DBService) investigationCycle(ctx context.Context) error {
 }
 
 const investigationActionBudget = 8 * time.Second
+const investigationDiscoveryBatchSize = 2
 
 // Budget exhaustion between actions is an ordinary yield, not a failed cycle.
 // A single failed group must not starve the remaining roots. Busy groups stay
@@ -685,6 +688,9 @@ func (s *DBService) bootstrapInvestigation(ctx context.Context) error {
 		return err
 	}
 	now := time.Now().Unix()
+	refreshRisk := false
+	accountScopes := make(map[string][]int64)
+	created := 0
 	for _, o := range originals {
 		if settings.Scope == "multi_range" && !eligibleHosts[o.host] {
 			continue
@@ -693,16 +699,21 @@ func (s *DBService) bootstrapInvestigation(ctx context.Context) error {
 		if !ok {
 			continue
 		}
-		ids, e := usersvc.DispatchAccountIDs(ctx, tx, entry)
-		if e != nil {
-			return e
+		scopeKey := strings.Join(entry.UserIDs, ",") + "|" + strings.Join(entry.UserIDRanges, ",")
+		ids, known := accountScopes[scopeKey]
+		if !known {
+			var e error
+			ids, e = usersvc.DispatchAccountIDs(ctx, tx, entry)
+			if e != nil {
+				return e
+			}
+			accountScopes[scopeKey] = ids
 		}
 		if len(ids) == 0 {
 			continue
 		}
 		var overlap bool
-		raw, _ := json.Marshal(ids)
-		if err = tx.QueryRowContext(ctx, `SELECT EXISTS(SELECT 1 FROM v2_dispatch_investigation_member m WHERE m.origin_host=$1 AND m.user_id IN(SELECT value::bigint FROM jsonb_array_elements_text($2::jsonb)))`, o.host, string(raw)).Scan(&overlap); err != nil {
+		if err = tx.QueryRowContext(ctx, `SELECT EXISTS(SELECT 1 FROM v2_dispatch_investigation_member m WHERE m.origin_host=$1 AND m.user_id=ANY($2::bigint[]))`, o.host, ids).Scan(&overlap); err != nil {
 			return err
 		}
 		if overlap {
@@ -717,14 +728,29 @@ func (s *DBService) bootstrapInvestigation(ctx context.Context) error {
 		if _, err = tx.ExecContext(ctx, `UPDATE v2_dispatch_investigation_group SET root_id=id WHERE id=$1`, root); err != nil {
 			return err
 		}
-		if _, err = tx.ExecContext(ctx, `INSERT INTO v2_dispatch_investigation_member(root_id,origin_host,user_id,group_id) SELECT $1,$2,value::bigint,$1 FROM jsonb_array_elements_text($3::jsonb)`, root, o.host, string(raw)); err != nil {
+		if _, err = tx.ExecContext(ctx, `INSERT INTO v2_dispatch_investigation_member(root_id,origin_host,user_id,group_id) SELECT $1,$2,id,$1 FROM unnest($3::bigint[]) AS ids(id)`, root, o.host, ids); err != nil {
 			return err
 		}
-		if err = investigationAudit(ctx, tx, root, root, "started", 0, map[string]any{"host": o.host, "user_ids": ids}); err != nil {
+		refresh, err := appendInvestigationAudit(ctx, tx, root, root, "started", 0, map[string]any{"host": o.host, "user_ids": ids})
+		if err != nil {
 			return err
+		}
+		refreshRisk = refreshRisk || refresh
+		created++
+		if created == investigationDiscoveryBatchSize {
+			break
 		}
 	}
-	if settings.LifecycleEnabled {
+	// Discovery is driven by the original rules and stored rosters. Refresh
+	// once after the batch, before lifecycle admission reads the projection.
+	if refreshRisk {
+		if err = postgres.RefreshDispatchRisk(ctx, tx); err != nil {
+			return fmt.Errorf("更新新分组风险记录: %w", err)
+		}
+	}
+	// A burst of new monitors can require several complete discovery passes.
+	// Already-created groups are skipped when the next pass takes its snapshot.
+	if settings.LifecycleEnabled && created < investigationDiscoveryBatchSize {
 		if err = s.admitInvestigationMembers(ctx, tx, now, settings.Scope); err != nil {
 			return err
 		}
