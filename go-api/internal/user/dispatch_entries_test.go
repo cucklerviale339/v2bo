@@ -126,7 +126,7 @@ func TestDispatchCatalogDoesNotFilterAccountEligibilityOrNodePermissions(t *test
 	mock.ExpectQuery(`SELECT b.server_type`).WillReturnRows(sqlmock.NewRows([]string{"type", "id", "group_id", "fixed_host"}))
 	mock.ExpectQuery(`SELECT id, match_user_ids`).WillReturnRows(sqlmock.NewRows([]string{"id", "ids", "ranges", "host", "extra", "position"}))
 	for _, table := range serverFetchTables {
-		mock.ExpectQuery(fmt.Sprintf(`SELECT id, host, (FALSE|independent_entry) FROM %s WHERE "show" = 1 ORDER BY id ASC`, regexp.QuoteMeta(table.table))).WillReturnRows(sqlmock.NewRows([]string{"id", "host", "independent"}).AddRow(int64(1), "shared.example", false))
+		mock.ExpectQuery(fmt.Sprintf(`SELECT id, host, COALESCE\(group_id, ''\), (FALSE|independent_entry) FROM %s WHERE "show" = 1 ORDER BY id ASC`, regexp.QuoteMeta(table.table))).WillReturnRows(sqlmock.NewRows([]string{"id", "host", "group_id", "independent"}).AddRow(int64(1), "shared.example", "[1]", false))
 	}
 	// Only existing accounts may receive investigation overrides. The original
 	// configured range still includes every positive ID without eligibility checks.
@@ -164,6 +164,26 @@ func TestIndependentDispatchExcludesInsiderRulesAndConfirmedMembers(t *testing.T
 	for _, id := range []int64{1, 11, 17, math.MaxInt64} {
 		if !DispatchEntryContains(entries[0], id) {
 			t.Fatalf("independent entrance omitted ID %d", id)
+		}
+	}
+}
+
+func TestIndexedDispatchRulesMatchSubscriptionPriority(t *testing.T) {
+	rules := []nodeAddressRule{
+		{ID: 1, MatchUserIDs: []string{"1,7"}, MatchUserIDRanges: []string{"5-2"}},
+		{ID: 2, MatchUserIDs: []string{"4,7"}, MatchUserIDRanges: []string{"3-8"}},
+		{ID: 3, MatchUserIDRanges: []string{"9-9223372036854775807"}},
+	}
+	selector := &nodeAddressSelector{
+		bindings: map[string]int64{"vmess-1": 1},
+		rules:    map[int64][]nodeAddressRule{1: rules},
+	}
+	index := indexDispatchRules(rules)
+	for _, id := range []int64{0, 1, 2, 3, 4, 5, 6, 7, 8, 9, math.MaxInt64} {
+		want, wantOK := selector.ResolveRule("vmess", 1, serverFetchUser{ID: id})
+		got, gotOK := index.resolve(id)
+		if got.ID != want.ID || gotOK != wantOK {
+			t.Fatalf("user %d: got rule %d/%t, want rule %d/%t", id, got.ID, gotOK, want.ID, wantOK)
 		}
 	}
 }

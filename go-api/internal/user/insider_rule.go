@@ -38,7 +38,10 @@ WHERE g.active AND g.kind='confirmed' AND g.route_scope='global' AND ($1::bigint
 type insiderRule struct {
 	nodeAddressRule
 }
-type insiderSelector struct{ rules []insiderRule }
+type insiderSelector struct {
+	rules []insiderRule
+	index dispatchRuleIndex
+}
 
 func (s *DBService) loadInsiderSelector(ctx context.Context) (*insiderSelector, error) {
 	if err := s.ensureNodeAddressSchema(ctx); err != nil {
@@ -80,6 +83,9 @@ func loadInsiderSelectorFrom(ctx context.Context, q DispatchQueryer) (*insiderSe
 func (s *insiderSelector) Resolve(userID int64) (nodeAddressRule, bool) {
 	if s == nil {
 		return nodeAddressRule{}, false
+	}
+	if s.index != nil {
+		return s.index.resolve(userID)
 	}
 	for _, rule := range s.rules {
 		if rule.matchesExplicitUserID(userID) {

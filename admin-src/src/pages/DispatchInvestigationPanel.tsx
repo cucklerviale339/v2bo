@@ -103,6 +103,7 @@ export default function DispatchInvestigationPanel({ active = true }: { active?:
  const [form] = Form.useForm<Settings>(), [editForm] = Form.useForm<GroupEdit>();
  const editingMemberIDs = Form.useWatch('member_ids', editForm);
  const [settings, setSettings] = useState<Settings>(), [groups, setGroups] = useState<Group[]>([]), [events, setEvents] = useState<Event[]>([]);
+ const [siteValidSubscriptions, setSiteValidSubscriptions] = useState<number>();
  const [monitors, setMonitors] = useState<Monitor[]>([]), [error, setError] = useState(''), [workerError, setWorkerError] = useState('');
  const [addressGroups, setAddressGroups] = useState<AddressGroup[]>([]);
  const [addressGroupsLoading, setAddressGroupsLoading] = useState(false);
@@ -157,6 +158,7 @@ export default function DispatchInvestigationPanel({ active = true }: { active?:
    const currentMonitorKeys = new Set(nextMonitors.filter(m => !m.deleted).map(m => `${m.id}:${m.host}`));
    const isCurrent = (g: Group) => !!g.ordinary_entry || currentMonitorKeys.has(`${g.monitor_id}:${g.host}`);
    const nextGroups = ((data.groups || []) as Group[]).filter(isCurrent);
+   setSiteValidSubscriptions(data.site_valid_subscription_count);
    setSettings(data.settings); setGroups(nextGroups); setEvents(data.events || []); setTotal(data.total || 0); setMonitors(nextMonitors); setError(''); setWorkerError(data.worker_error || ''); setHistoryIssue(data.risk_history_issue);
    setEditing(current => current && (!isCurrent(current) || !nextGroups.some(g => g.id === current.id)) ? undefined : current);
    if (!initialized.current) { form.setFieldsValue(data.settings); revision.current = data.settings.revision; initialized.current = true; }
@@ -219,7 +221,7 @@ export default function DispatchInvestigationPanel({ active = true }: { active?:
   <Table<Group> className="forest-table investigation-groups" rowKey="id" size="small" dataSource={rows} pagination={{ pageSize: 15, showSizeChanger: false }} scroll={{ x: 1340 }} columns={[
    { title: '分组', width: 120, render: (_, g) => <div className="investigation-group-name"><span className={`investigation-kind-dot kind-${g.kind}`} /><strong>{g.name}</strong><span className="investigation-group-number">#{g.id}</span></div> },
    { title: '成员总数', dataIndex: 'member_count', width: 85, align: 'right', render: (count: number) => <Tooltip title="组内名册去重人数，包含当前未命中本组下发的成员"><span className="investigation-number">{count.toLocaleString()}</span></Tooltip> },
-   { title: '有效订阅', dataIndex: 'valid_subscription_count', width: 85, align: 'right', render: (count: number) => <Tooltip title="当前命中本组，且有套餐、未到期、未封禁、配置流量额度大于 0 的人数"><span className="investigation-number">{count.toLocaleString()}</span></Tooltip> },
+   { title: '有效订阅', dataIndex: 'valid_subscription_count', width: 85, align: 'right', render: (count: number) => <Tooltip title="有未到期套餐、未封禁、剩余流量大于 0，且能收到本组入口的人数。依赖客户端的规则按最近一次拉取判断。同一账号可能命中多个组。"><span className="investigation-number">{count.toLocaleString()}</span></Tooltip> },
    { title: '已拉取人数', dataIndex: 'pulled_count', width: 90, align: 'right', render: (count: number, group: Group) => <Tooltip title={group.ordinary_entry ? "当前命中本组且成功收到本组普通节点入口的人数。启用此统计后记录，入口配置变更后重新计数。" : "当前命中本组，且本轮有本入口成功下发回执的去重人数"}><span className="investigation-number">{count.toLocaleString()}</span></Tooltip> },
    { title: maintenance ? '成员 ID' : 'ID 范围', width: 160, render: (_, g) => { const ranges = memberRanges(g.user_ids); return ranges ? <Typography.Paragraph className="investigation-id-ranges" copyable={{ text: ranges }} ellipsis={{ rows: 2, tooltip: <div className="investigation-ranges-tooltip">{ranges}</div> }}>{ranges}</Typography.Paragraph> : '—'; } },
    { title: '下发入口', width: 184, render: (_, g) => <><Typography.Text className="investigation-host" copyable>{g.ordinary_entry?.host || g.host}</Typography.Text>{g.ordinary_entry && <div><Typography.Text type="secondary">仅所选节点地址组</Typography.Text></div>}</> },
@@ -246,7 +248,7 @@ export default function DispatchInvestigationPanel({ active = true }: { active?:
   </Card>;
  };
  return <div className="investigation-panel">
-  <div className="investigation-heading"><Space size={10}><Typography.Text strong>谁是卧底</Typography.Text><span className={`investigation-switch-state${settings?.enabled ? ' is-on' : ''}`}>{settings?.enabled ? '运行中' : '已关闭'}</span></Space><span className="investigation-caption">{groups.length} 个分组</span></div>
+  <div className="investigation-heading"><Space size={10}><Typography.Text strong>谁是卧底</Typography.Text><span className={`investigation-switch-state${settings?.enabled ? ' is-on' : ''}`}>{settings?.enabled ? '运行中' : '已关闭'}</span></Space><span className="investigation-caption">{groups.length} 个分组{siteValidSubscriptions !== undefined && ` · 全站有效订阅（去重）${siteValidSubscriptions.toLocaleString()} 人`}</span></div>
   {error && <Alert type="error" showIcon message={error} style={{ marginBottom: 12 }} />}
   {workerError && <Alert type="error" showIcon message={workerError} style={{ marginBottom: 12 }} />}
   {historyIssue && <Alert type="warning" showIcon message={`分组 #${historyIssue.group_id} 的筛选历史事件 #${historyIssue.event_id} 待核对。自动晋级和单人确认已暂停，故障筛选继续运行。`} style={{ marginBottom: 12 }} />}

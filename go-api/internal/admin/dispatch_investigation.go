@@ -86,13 +86,14 @@ type InvestigationEvent struct {
 	Payload        json.RawMessage `json:"payload"`
 }
 type InvestigationView struct {
-	Settings         InvestigationSettings              `json:"settings"`
-	Groups           []InvestigationGroup               `json:"groups"`
-	Events           []InvestigationEvent               `json:"events"`
-	Total            int64                              `json:"total"`
-	Page             int64                              `json:"page"`
-	WorkerError      string                             `json:"worker_error,omitempty"`
-	RiskHistoryIssue *postgres.DispatchRiskHistoryIssue `json:"risk_history_issue,omitempty"`
+	Settings                   InvestigationSettings              `json:"settings"`
+	Groups                     []InvestigationGroup               `json:"groups"`
+	SiteValidSubscriptionCount int                                `json:"site_valid_subscription_count"`
+	Events                     []InvestigationEvent               `json:"events"`
+	Total                      int64                              `json:"total"`
+	Page                       int64                              `json:"page"`
+	WorkerError                string                             `json:"worker_error,omitempty"`
+	RiskHistoryIssue           *postgres.DispatchRiskHistoryIssue `json:"risk_history_issue,omitempty"`
 }
 
 func (s *DBService) ensureInvestigation(ctx context.Context) error {
@@ -273,7 +274,7 @@ func (s *DBService) GetInvestigationCategory(ctx context.Context, page int64, ca
 		return out, err
 	}
 	out.Groups = currentInvestigationGroups(out.Groups, members)
-	if err = loadInvestigationMemberCounts(ctx, s.db, out.Groups, time.Now().Unix()); err != nil {
+	if out.SiteValidSubscriptionCount, err = loadInvestigationMemberCounts(ctx, s.db, out.Groups, time.Now().Unix()); err != nil {
 		return out, err
 	}
 	visibleEvents := ` FROM v2_dispatch_investigation_event e WHERE NOT EXISTS(SELECT 1 FROM v2_dispatch_investigation_group g JOIN v2_dispatch_monitor m ON m.id=g.monitor_id WHERE g.id=e.group_id AND m.deleted)`
@@ -308,10 +309,7 @@ func (s *DBService) GetInvestigationCategory(ctx context.Context, page int64, ca
 	return out, rows.Err()
 }
 
-func loadInvestigationMemberCounts(ctx context.Context, q dispatchQueryer, groups []InvestigationGroup, now int64) error {
-	if len(groups) == 0 {
-		return nil
-	}
+func loadInvestigationMemberCounts(ctx context.Context, q dispatchQueryer, groups []InvestigationGroup, now int64) (int, error) {
 	type roster struct {
 		GroupID          int64    `json:"group_id"`
 		Generation       int64    `json:"generation"`
@@ -331,47 +329,52 @@ func loadInvestigationMemberCounts(ctx context.Context, q dispatchQueryer, group
 	}
 	raw, err := json.Marshal(input)
 	if err != nil {
-		return err
+		return 0, err
 	}
-	rows, err := q.QueryContext(ctx, `SELECT r.group_id,
-count(*) FILTER (WHERE u.plan_id>0 AND u.banned=0 AND u.transfer_enable>0
-AND (u.expired_at IS NULL OR u.expired_at<=0 OR u.expired_at>$2)),
-count(d.user_id)
+	siteValid, recipients, err := usersvc.InvestigationSubscriptionCounts(ctx, q, now)
+	if err != nil {
+		return 0, fmt.Errorf("count investigation subscriptions: %w", err)
+	}
+	for i := range groups {
+		group := &groups[i]
+		group.ValidSubscriptionCount = 0
+		for _, rawID := range group.UserIDs {
+			id, _ := strconv.ParseInt(rawID, 10, 64)
+			if recipients[group.ID][id] {
+				group.ValidSubscriptionCount++
+			}
+		}
+	}
+	rows, err := q.QueryContext(ctx, `SELECT r.group_id,count(d.user_id)
 FROM jsonb_to_recordset($1::jsonb) AS r(group_id bigint,generation bigint,user_ids jsonb,ordinary_revision bigint)
 CROSS JOIN LATERAL jsonb_array_elements_text(r.user_ids) AS ids(user_id)
-JOIN v2_user u ON u.id=ids.user_id::bigint
-LEFT JOIN v2_dispatch_investigation_ordinary_delivery d ON r.ordinary_revision>0
-AND d.group_id=r.group_id AND d.generation=r.generation AND d.entry_revision=r.ordinary_revision AND d.user_id=u.id
-GROUP BY r.group_id`, string(raw), now)
+JOIN v2_dispatch_investigation_ordinary_delivery d
+ON d.group_id=r.group_id AND d.generation=r.generation AND d.entry_revision=r.ordinary_revision
+AND d.user_id=ids.user_id::bigint
+WHERE r.ordinary_revision>0
+GROUP BY r.group_id`, string(raw))
 	if err != nil {
-		return fmt.Errorf("count investigation subscriptions: %w", err)
+		return 0, fmt.Errorf("count ordinary investigation deliveries: %w", err)
 	}
 	defer rows.Close()
-	type groupCounts struct {
-		valid  int
-		pulled int64
-	}
-	counts := make(map[int64]groupCounts, len(groups))
+	counts := make(map[int64]int64, len(groups))
 	for rows.Next() {
-		var id int64
-		var count groupCounts
-		if err := rows.Scan(&id, &count.valid, &count.pulled); err != nil {
-			return err
+		var id, count int64
+		if err := rows.Scan(&id, &count); err != nil {
+			return 0, err
 		}
 		counts[id] = count
 	}
 	if err := rows.Err(); err != nil {
-		return err
+		return 0, err
 	}
 	for i := range groups {
 		g := &groups[i]
-		count := counts[g.ID]
-		g.ValidSubscriptionCount = count.valid
 		if g.OrdinaryEntry != nil {
-			g.PulledCount = count.pulled
+			g.PulledCount = counts[g.ID]
 		}
 	}
-	return nil
+	return siteValid, nil
 }
 
 // Visibility follows current dispatch ownership. Do not alter stored groups

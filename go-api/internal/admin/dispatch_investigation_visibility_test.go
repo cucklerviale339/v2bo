@@ -42,6 +42,16 @@ VALUES($1,$2,11,10),($1,$2,12,10),($1,$2,17,10),($1,$2+1,13,10),($1,$2,99,10)`, 
 	if len(shown.UserIDs) != 7 || !reflect.DeepEqual(shown.ExcludedUserIDs, []string{"17"}) {
 		t.Fatalf("unexpected editable roster: %+v", shown)
 	}
+	f.exec(`UPDATE v2_user SET u=65,d=35 WHERE id=11;
+UPDATE v2_user SET group_id=99 WHERE id=15`)
+	shown, ok = f.visibleGroup(g.ID)
+	if !ok || shown.MemberCount != 8 || shown.ValidSubscriptionCount != 1 || shown.PulledCount != 2 {
+		t.Fatalf("exhausted and unpermitted accounts should only affect the valid count: %+v", shown)
+	}
+	view, err := f.s.GetInvestigation(f.ctx, 1)
+	if err != nil || view.SiteValidSubscriptionCount != 5 {
+		t.Fatalf("sitewide count includes users outside the group, got %d (%v)", view.SiteValidSubscriptionCount, err)
+	}
 }
 
 func TestPostgresInvestigationRechecksOwnershipBeforeAllocatingPool(t *testing.T) {

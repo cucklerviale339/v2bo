@@ -15,6 +15,7 @@ type nodeAddressSelector struct {
 	bindings   map[string]int64
 	rules      map[int64][]nodeAddressRule
 	fixedHosts map[int64]string
+	indexes    map[int64]dispatchRuleIndex
 }
 
 type nodeAddressRule struct {
@@ -146,6 +147,9 @@ func (s *nodeAddressSelector) ResolveRule(serverType string, serverID int64, use
 	groupID, ok := s.bindings[nodeAddressServerKey(serverType, serverID)]
 	if !ok {
 		return nodeAddressRule{}, false
+	}
+	if s.indexes != nil {
+		return s.indexes[groupID].resolve(user.ID)
 	}
 	for _, rule := range s.rules[groupID] {
 		if rule.matchesExplicitUserID(user.ID) {

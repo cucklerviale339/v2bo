@@ -120,19 +120,19 @@ func loadDispatchNodes(ctx context.Context, q DispatchQueryer) (dispatchNodes, e
 		if table.serverType == "v2node" {
 			independentColumn = "independent_entry"
 		}
-		rows, err := q.QueryContext(ctx, `SELECT id, host, `+independentColumn+` FROM `+table.table+` WHERE "show" = 1 ORDER BY id ASC`)
+		rows, err := q.QueryContext(ctx, `SELECT id, host, COALESCE(group_id, ''), `+independentColumn+` FROM `+table.table+` WHERE "show" = 1 ORDER BY id ASC`)
 		if err != nil {
 			return dispatchNodes{}, fmt.Errorf("query dispatch node addresses: %w", err)
 		}
 		for rows.Next() {
 			var id int64
-			var host string
+			var host, permissions string
 			var independent bool
-			if err := rows.Scan(&id, &host, &independent); err != nil {
+			if err := rows.Scan(&id, &host, &permissions, &independent); err != nil {
 				rows.Close()
 				return dispatchNodes{}, err
 			}
-			node := map[string]any{"id": id, "host": host, "type": table.serverType}
+			node := map[string]any{"id": id, "host": host, "type": table.serverType, "group_id": permissions}
 			if independent {
 				nodes.independent = append(nodes.independent, node)
 			} else {
@@ -353,6 +353,33 @@ func dispatchRuleScopes(rules []nodeAddressRule) ([]dispatchRuleScope, []dispatc
 		}
 	}
 	return result, covered
+}
+
+type indexedDispatchRule struct {
+	dispatchSpan
+	rule nodeAddressRule
+}
+
+type dispatchRuleIndex []indexedDispatchRule
+
+func indexDispatchRules(rules []nodeAddressRule) dispatchRuleIndex {
+	scopes, _ := dispatchRuleScopes(rules)
+	index := make(dispatchRuleIndex, 0)
+	for _, scope := range scopes {
+		for _, span := range scope.spans {
+			index = append(index, indexedDispatchRule{span, scope.rule})
+		}
+	}
+	sort.Slice(index, func(i, j int) bool { return index[i].start < index[j].start })
+	return index
+}
+
+func (index dispatchRuleIndex) resolve(id int64) (nodeAddressRule, bool) {
+	i := sort.Search(len(index), func(i int) bool { return index[i].end >= id })
+	if i < len(index) && index[i].start <= id {
+		return index[i].rule, true
+	}
+	return nodeAddressRule{}, false
 }
 
 // Extra nodes themselves are excluded. Respect whether their configured mode
