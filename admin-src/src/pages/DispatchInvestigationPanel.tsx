@@ -7,7 +7,7 @@ import '../styles/investigation.css';
 
 type Settings = { enabled: boolean; lifecycle_enabled: boolean; scope: 'all' | 'multi_range'; revision: number; entry_window_minutes: number; global_window_minutes: number; global_max: number };
 type OrdinaryEntry = { host: string; address_group_id: number };
-type Group = { id: number; root_id: number; parent_id: number; name: string; kind: string; host: string; monitor_id: number; manual_only: boolean; revision: number; reason: string; user_ids: string[]; no_pull_count: number; confirmed_at?: number; route_scope: 'business' | 'global'; lifecycle_role: 'ordinary' | 'stable' | 'whitelist' | 'review'; normal_since: number; normal_observed_at: number; pulled_count: number; policy: 'smart' | 'failover' | 'fixed'; observation_repair_pending?: boolean; promotion_blocked_count?: number; promotion_hold_count?: number; confirmation_proof?: { version?: number; user_id?: number; first_failure_at?: number }; ordinary_entry?: OrdinaryEntry };
+type Group = { id: number; root_id: number; parent_id: number; name: string; kind: string; host: string; monitor_id: number; manual_only: boolean; revision: number; reason: string; user_ids: string[]; no_pull_count: number; confirmed_at?: number; route_scope: 'business' | 'global'; lifecycle_role: 'ordinary' | 'stable' | 'whitelist' | 'review'; normal_since: number; normal_observed_at: number; member_count: number; valid_subscription_count: number; pulled_count: number; policy: 'smart' | 'failover' | 'fixed'; observation_repair_pending?: boolean; promotion_blocked_count?: number; promotion_hold_count?: number; confirmation_proof?: { version?: number; user_id?: number; first_failure_at?: number }; ordinary_entry?: OrdinaryEntry };
 type AddressGroup = { id: number; name: string; enabled: number | boolean };
 type GroupEdit = Group & { member_ids: string[]; ordinary_host?: string; ordinary_address_group_id?: number };
 const canEditMembers = (g?: Group) => g?.route_scope === 'business' && (g.lifecycle_role === 'stable' || g.lifecycle_role === 'whitelist');
@@ -216,9 +216,11 @@ export default function DispatchInvestigationPanel({ active = true }: { active?:
   finally { setActionBusy(false); }
  };
  const renderGroupTable = (rows: Group[], maintenance = false, emptyText = '暂无分组') => (
-  <Table<Group> className="forest-table investigation-groups" rowKey="id" size="small" dataSource={rows} pagination={{ pageSize: 15, showSizeChanger: false }} scroll={{ x: 1180 }} columns={[
+  <Table<Group> className="forest-table investigation-groups" rowKey="id" size="small" dataSource={rows} pagination={{ pageSize: 15, showSizeChanger: false }} scroll={{ x: 1340 }} columns={[
    { title: '分组', width: 120, render: (_, g) => <div className="investigation-group-name"><span className={`investigation-kind-dot kind-${g.kind}`} /><strong>{g.name}</strong><span className="investigation-group-number">#{g.id}</span></div> },
-   { title: '成员 / 已拉取', width: 95, align: 'right', render: (_, g) => <Tooltip title="当前有效成员 / 本轮成功下发人数"><span className="investigation-number">{g.user_ids.length.toLocaleString()} / {g.pulled_count || 0}</span></Tooltip> },
+   { title: '成员总数', dataIndex: 'member_count', width: 85, align: 'right', render: (count: number) => <Tooltip title="组内名册去重人数，包含当前未命中本组下发的成员"><span className="investigation-number">{count.toLocaleString()}</span></Tooltip> },
+   { title: '有效订阅', dataIndex: 'valid_subscription_count', width: 85, align: 'right', render: (count: number) => <Tooltip title="当前命中本组，且有套餐、未到期、未封禁、配置流量额度大于 0 的人数"><span className="investigation-number">{count.toLocaleString()}</span></Tooltip> },
+   { title: '已拉取人数', dataIndex: 'pulled_count', width: 90, align: 'right', render: (count: number) => <Tooltip title="当前命中本组，且本轮有本入口成功下发回执的去重人数"><span className="investigation-number">{count.toLocaleString()}</span></Tooltip> },
    { title: maintenance ? '成员 ID' : 'ID 范围', width: 160, render: (_, g) => { const ranges = memberRanges(g.user_ids); return ranges ? <Typography.Paragraph className="investigation-id-ranges" copyable={{ text: ranges }} ellipsis={{ rows: 2, tooltip: <div className="investigation-ranges-tooltip">{ranges}</div> }}>{ranges}</Typography.Paragraph> : '—'; } },
    { title: '下发入口', width: 184, render: (_, g) => <><Typography.Text className="investigation-host" copyable>{g.ordinary_entry?.host || g.host}</Typography.Text>{g.ordinary_entry && <div><Typography.Text type="secondary">仅所选节点地址组</Typography.Text></div>}</> },
    { title: '监控状态', width: 140, render: (_, g) => {
