@@ -153,6 +153,37 @@ func TestDispatchDeliveryTracksBothAddressesForOneGroup(t *testing.T) {
 	}
 }
 
+func TestDispatchDeliveryCreditsTheOrdinaryNodeOnASharedHost(t *testing.T) {
+	const host = "shared.example"
+	ordinary := usersvc.InvestigationHost{Value: host, GroupID: 92, Generation: 7, OrdinaryRevision: 2}
+	for _, tc := range []struct {
+		name  string
+		other int
+		body  string
+		want  int64
+	}{
+		{"only X5 on another port", 8443, `{"proxies":[{"name":"X5","server":"shared.example","port":8443}]}`, -1},
+		{"only X5 on the same port", 443, `{"proxies":[{"name":"X5","server":"shared.example","port":443}]}`, -1},
+		{"ordinary on the same port", 443, `{"proxies":[{"name":"Ordinary","server":"shared.example","port":443}]}`, 2},
+		{"ordinary sing-box port ranges", 8443, `{"outbounds":[{"tag":"Ordinary","server":"shared.example","server_ports":["443:449"]}]}`, 2},
+		{"ordinary VLESS link", 443, "vless://abc@shared.example:443#Ordinary\n", 2},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			service := &deliveryUser{}
+			servers := []map[string]any{
+				{"host": ordinary, "port": 443, "name": "Ordinary"},
+				{"host": host, "port": tc.other, "name": "X5"},
+			}
+			w, finish := trackDispatchDelivery(httptest.NewRecorder(), httptest.NewRequest("GET", "/", nil), service, 42, servers)
+			_, _ = w.Write([]byte(tc.body))
+			finish()
+			if service.calls != 1 || len(service.entries) != 2 || service.entries[0].OrdinaryRevision != tc.want {
+				t.Fatalf("ordinary receipt revision should be %d, got %+v", tc.want, service.entries)
+			}
+		})
+	}
+}
+
 type fakeInvestigation struct {
 	*fakeDNSAdminService
 	calls      int

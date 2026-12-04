@@ -59,6 +59,9 @@ func trackDispatchDelivery(w http.ResponseWriter, r *http.Request, service users
 	}
 	entries := []usersvc.InvestigationDelivery{}
 	seen := map[usersvc.InvestigationDelivery]bool{}
+	scopedNodes := map[usersvc.InvestigationDelivery][]deliveryNode{}
+	addressOwners := map[deliveryAddress]map[usersvc.InvestigationDelivery]bool{}
+	nodeOwners := map[deliveryNode]map[usersvc.InvestigationDelivery]bool{}
 	for _, server := range servers {
 		if subscribelink.IsExtra(server) {
 			continue
@@ -67,8 +70,26 @@ func trackDispatchDelivery(w http.ResponseWriter, r *http.Request, service users
 		if h, ok := server["host"].(usersvc.InvestigationHost); ok {
 			entry.GroupID = h.GroupID
 			entry.Generation = h.Generation
+			entry.OrdinaryRevision = h.OrdinaryRevision
 		}
-		if entry.Host == "" || entry.Host == "<nil>" || seen[entry] {
+		if entry.Host == "" || entry.Host == "<nil>" {
+			continue
+		}
+		node := deliveryNode{deliveryAddress{entry.Host, firstSubscribePort(server)}, serverString(server, "name")}
+		if node.port != "" {
+			if addressOwners[node.deliveryAddress] == nil {
+				addressOwners[node.deliveryAddress] = map[usersvc.InvestigationDelivery]bool{}
+			}
+			addressOwners[node.deliveryAddress][entry] = true
+			if nodeOwners[node] == nil {
+				nodeOwners[node] = map[usersvc.InvestigationDelivery]bool{}
+			}
+			nodeOwners[node][entry] = true
+			if entry.OrdinaryRevision > 0 {
+				scopedNodes[entry] = append(scopedNodes[entry], node)
+			}
+		}
+		if seen[entry] {
 			continue
 		}
 		seen[entry] = true
@@ -85,12 +106,29 @@ func trackDispatchDelivery(w http.ResponseWriter, r *http.Request, service users
 		if writer.failed || writer.status != 200 || writer.body.Len() == 0 {
 			return
 		}
-		hosts := deliveredEndpointHosts(writer.body.Bytes())
+		hosts, addresses := deliveredEndpoints(writer.body.Bytes())
 		actual := []usersvc.InvestigationDelivery{}
 		for _, e := range entries {
-			if hosts[usersvc.NormalizeDispatchHost(e.Host)] {
-				actual = append(actual, e)
+			if !hosts[e.Host] {
+				continue
 			}
+			if e.OrdinaryRevision > 0 {
+				confirmed := false
+				for _, node := range scopedNodes[e] {
+					names := addresses[node.deliveryAddress]
+					if len(names) > 0 && (len(addressOwners[node.deliveryAddress]) == 1 ||
+						(node.name != "" && names[node.name] && len(nodeOwners[node]) == 1)) {
+						confirmed = true
+						break
+					}
+				}
+				if !confirmed {
+					// Preserve host exposure when the response cannot identify
+					// a particular group node unambiguously.
+					e.OrdinaryRevision = -1
+				}
+			}
+			actual = append(actual, e)
 		}
 		if len(actual) == 0 {
 			return
@@ -108,31 +146,65 @@ func trackDispatchDelivery(w http.ResponseWriter, r *http.Request, service users
 // Read endpoint fields, never substring-search comments, SNI, WS Host or node
 // names. Supports JSON/YAML profiles, URI/base64 subscriptions and INI clients.
 func deliveredEndpointHosts(body []byte) map[string]bool {
-	out := map[string]bool{}
-	add := func(v any) {
-		s := strings.TrimSpace(fmt.Sprint(v))
-		if s != "" && s != "<nil>" {
-			out[usersvc.NormalizeDispatchHost(s)] = true
+	hosts, _ := deliveredEndpoints(body)
+	return hosts
+}
+
+type deliveryAddress struct {
+	host string
+	port string
+}
+
+type deliveryNode struct {
+	deliveryAddress
+	name string
+}
+
+func deliveredEndpoints(body []byte) (map[string]bool, map[deliveryAddress]map[string]bool) {
+	hosts := map[string]bool{}
+	addresses := map[deliveryAddress]map[string]bool{}
+	add := func(host, port, name any) {
+		s := strings.TrimSpace(fmt.Sprint(host))
+		if s == "" || s == "<nil>" {
+			return
 		}
+		s = usersvc.NormalizeDispatchHost(s)
+		hosts[s] = true
+		// Port-hopping formats expose the first port either on its own or in a range.
+		if ranges, ok := port.([]any); ok && len(ranges) > 0 {
+			port = ranges[0]
+		}
+		p, _, _ := strings.Cut(fmt.Sprint(port), ",")
+		p, _, _ = strings.Cut(p, "-")
+		p, _, _ = strings.Cut(p, ":")
+		p = strings.TrimSpace(p)
+		if p == "" || p == "<nil>" {
+			return
+		}
+		addr := deliveryAddress{s, p}
+		if addresses[addr] == nil {
+			addresses[addr] = map[string]bool{}
+		}
+		addresses[addr][strings.TrimSpace(fmt.Sprint(name))] = true
 	}
 	var walk func(any)
 	walk = func(v any) {
 		switch x := v.(type) {
 		case map[string]any:
-			if _, ok := x["port"]; ok {
+			if port, ok := x["port"]; ok {
 				if h, ok := x["add"]; ok {
-					add(h)
+					add(h, port, x["ps"])
 				} else if h, ok := x["host"]; ok {
-					add(h)
+					add(h, port, x["name"])
 				}
 			}
 			if h, ok := x["server"]; ok {
-				if _, ok := x["port"]; ok {
-					add(h)
-				} else if _, ok := x["server_port"]; ok {
-					add(h)
-				} else if _, ok := x["server_ports"]; ok {
-					add(h)
+				if port, ok := x["port"]; ok {
+					add(h, port, firstNonEmptyString(serverString(x, "name"), serverString(x, "remarks")))
+				} else if port, ok := x["server_port"]; ok {
+					add(h, port, x["tag"])
+				} else if ports, ok := x["server_ports"]; ok {
+					add(h, ports, x["tag"])
 				}
 			}
 			for _, child := range x {
@@ -178,18 +250,18 @@ func deliveredEndpointHosts(body []byte) map[string]bool {
 				decoded := decode(strings.SplitN(strings.TrimPrefix(line, "vmess://"), "?", 2)[0])
 				parse(decoded, depth+1)
 				if u, err := url.Parse("vmess://" + string(decoded)); err == nil && u.Hostname() != "" && u.Port() != "" {
-					add(u.Hostname())
+					add(u.Hostname(), u.Port(), u.Fragment)
 				}
 			}
 			if strings.HasPrefix(line, "ss://") {
 				if node, err := subscribelink.Parse(line); err == nil {
-					add(node["host"])
+					add(node["host"], node["port"], node["name"])
 				}
 			}
 			if u, err := url.Parse(line); err == nil && u.Hostname() != "" && u.Port() != "" {
 				switch u.Scheme {
 				case "ss", "vmess", "vless", "trojan", "tuic", "hysteria", "hysteria2", "hy2", "anytls", "juicity", "mieru":
-					add(u.Hostname())
+					add(u.Hostname(), u.Port(), u.Fragment)
 				}
 				continue
 			}
@@ -197,24 +269,23 @@ func deliveredEndpointHosts(body []byte) map[string]bool {
 			if !ok {
 				continue
 			}
-			_ = left
 			parts := strings.Split(right, ",")
 			if len(parts) >= 3 {
 				kind := strings.ToLower(strings.TrimSpace(parts[0]))
 				switch kind {
 				case "ss", "shadowsocks", "vmess", "vless", "trojan", "hysteria2", "anytls":
-					add(strings.TrimSpace(parts[1]))
+					add(parts[1], parts[2], left)
 				}
 			}
 			if len(parts) > 0 {
-				if host, _, err := net.SplitHostPort(strings.TrimSpace(parts[0])); err == nil {
-					add(host)
+				if host, port, err := net.SplitHostPort(strings.TrimSpace(parts[0])); err == nil {
+					add(host, port, left)
 				}
 			}
 		}
 	}
 	parse(body, 0)
-	return out
+	return hosts, addresses
 }
 
 var _ io.Writer = (*dispatchDeliveryWriter)(nil)

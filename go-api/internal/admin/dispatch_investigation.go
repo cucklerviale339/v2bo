@@ -192,7 +192,7 @@ UNION SELECT w.group_id,w.user_id FROM v2_dispatch_global_member w) m ON m.group
 SELECT g.id,g.root_id,g.parent_id,g.legacy_root_id,g.name,g.kind,g.host,g.monitor_id,g.active,g.manual_only,g.revision,g.generation,g.epoch_at,g.ready_at,g.config_key,g.reason,g.no_pull_count,COALESCE(c.confirmed_at,0),COALESCE(r.ids,'[]'::jsonb),g.route_scope,g.lifecycle_role,g.policy,g.normal_since,g.normal_checkpoints,
 (SELECT COALESCE(jsonb_agg(DISTINCT d.user_id::text),'[]'::jsonb) FROM v2_dispatch_investigation_delivery d JOIN v2_user u ON u.id=d.user_id WHERE d.group_id=g.id AND d.generation=g.generation),g.roster_frozen,g.normal_history_imported,g.observation_repair_pending,g.confirmation_proof,
 (SELECT COALESCE(jsonb_agg(DISTINCT m.user_id::text),'[]') FROM v2_dispatch_investigation_member m WHERE m.group_id=g.id AND `+investigationRiskBlocked+`),
-(SELECT COALESCE(jsonb_agg(DISTINCT m.user_id::text),'[]') FROM v2_dispatch_investigation_member m WHERE m.group_id=g.id AND `+investigationPromotionHold+`),g.ordinary_host,g.ordinary_address_group_id
+(SELECT COALESCE(jsonb_agg(DISTINCT m.user_id::text),'[]') FROM v2_dispatch_investigation_member m WHERE m.group_id=g.id AND `+investigationPromotionHold+`),g.ordinary_host,g.ordinary_address_group_id,g.ordinary_entry_revision
 FROM selected g LEFT JOIN roster r ON r.group_id=g.id LEFT JOIN v2_dispatch_investigation_confirmation c ON c.group_id=g.id AND c.generation=g.generation ORDER BY g.id`, args...)
 	if err != nil {
 		return nil, err
@@ -206,7 +206,7 @@ FROM selected g LEFT JOIN roster r ON r.group_id=g.id LEFT JOIN v2_dispatch_inve
 		var blocked []byte
 		var held []byte
 		var ordinary InvestigationOrdinaryEntry
-		if err = rows.Scan(&g.ID, &g.RootID, &g.ParentID, &g.LegacyRootID, &g.Name, &g.Kind, &g.Host, &g.MonitorID, &g.Active, &g.ManualOnly, &g.Revision, &g.Generation, &g.EpochAt, &g.ReadyAt, &g.ConfigKey, &g.Reason, &g.NoPullCount, &g.ConfirmedAt, &ids, &g.RouteScope, &g.LifecycleRole, &g.Policy, &g.NormalSince, &g.NormalCheckpoints, &pulls, &g.RosterFrozen, &g.NormalHistoryImported, &g.ObservationRepairPending, &g.ConfirmationProof, &blocked, &held, &ordinary.Host, &ordinary.AddressGroupID); err != nil {
+		if err = rows.Scan(&g.ID, &g.RootID, &g.ParentID, &g.LegacyRootID, &g.Name, &g.Kind, &g.Host, &g.MonitorID, &g.Active, &g.ManualOnly, &g.Revision, &g.Generation, &g.EpochAt, &g.ReadyAt, &g.ConfigKey, &g.Reason, &g.NoPullCount, &g.ConfirmedAt, &ids, &g.RouteScope, &g.LifecycleRole, &g.Policy, &g.NormalSince, &g.NormalCheckpoints, &pulls, &g.RosterFrozen, &g.NormalHistoryImported, &g.ObservationRepairPending, &g.ConfirmationProof, &blocked, &held, &ordinary.Host, &ordinary.AddressGroupID, &ordinary.revision); err != nil {
 			return nil, err
 		}
 		if ordinary.Host != "" && ordinary.AddressGroupID > 0 {
@@ -313,35 +313,49 @@ func loadInvestigationMemberCounts(ctx context.Context, q dispatchQueryer, group
 		return nil
 	}
 	type roster struct {
-		GroupID int64    `json:"group_id"`
-		UserIDs []string `json:"user_ids"`
+		GroupID          int64    `json:"group_id"`
+		Generation       int64    `json:"generation"`
+		UserIDs          []string `json:"user_ids"`
+		OrdinaryRevision int64    `json:"ordinary_revision"`
 	}
 	input := make([]roster, 0, len(groups))
 	for i := range groups {
 		g := &groups[i]
 		g.MemberCount = len(g.UserIDs) + len(g.ExcludedUserIDs)
-		input = append(input, roster{GroupID: g.ID, UserIDs: g.UserIDs})
+		entry := roster{GroupID: g.ID, Generation: g.Generation, UserIDs: g.UserIDs}
+		if g.OrdinaryEntry != nil {
+			entry.OrdinaryRevision = g.OrdinaryEntry.revision
+			g.PulledCount = 0
+		}
+		input = append(input, entry)
 	}
 	raw, err := json.Marshal(input)
 	if err != nil {
 		return err
 	}
-	rows, err := q.QueryContext(ctx, `SELECT r.group_id,count(*)
-FROM jsonb_to_recordset($1::jsonb) AS r(group_id bigint,user_ids jsonb)
+	rows, err := q.QueryContext(ctx, `SELECT r.group_id,
+count(*) FILTER (WHERE u.plan_id>0 AND u.banned=0 AND u.transfer_enable>0
+AND (u.expired_at IS NULL OR u.expired_at<=0 OR u.expired_at>$2)),
+count(d.user_id)
+FROM jsonb_to_recordset($1::jsonb) AS r(group_id bigint,generation bigint,user_ids jsonb,ordinary_revision bigint)
 CROSS JOIN LATERAL jsonb_array_elements_text(r.user_ids) AS ids(user_id)
 JOIN v2_user u ON u.id=ids.user_id::bigint
-WHERE u.plan_id>0 AND u.banned=0 AND u.transfer_enable>0
-AND (u.expired_at IS NULL OR u.expired_at<=0 OR u.expired_at>$2)
+LEFT JOIN v2_dispatch_investigation_ordinary_delivery d ON r.ordinary_revision>0
+AND d.group_id=r.group_id AND d.generation=r.generation AND d.entry_revision=r.ordinary_revision AND d.user_id=u.id
 GROUP BY r.group_id`, string(raw), now)
 	if err != nil {
 		return fmt.Errorf("count investigation subscriptions: %w", err)
 	}
 	defer rows.Close()
-	counts := make(map[int64]int, len(groups))
+	type groupCounts struct {
+		valid  int
+		pulled int64
+	}
+	counts := make(map[int64]groupCounts, len(groups))
 	for rows.Next() {
 		var id int64
-		var count int
-		if err := rows.Scan(&id, &count); err != nil {
+		var count groupCounts
+		if err := rows.Scan(&id, &count.valid, &count.pulled); err != nil {
 			return err
 		}
 		counts[id] = count
@@ -350,7 +364,12 @@ GROUP BY r.group_id`, string(raw), now)
 		return err
 	}
 	for i := range groups {
-		groups[i].ValidSubscriptionCount = counts[groups[i].ID]
+		g := &groups[i]
+		count := counts[g.ID]
+		g.ValidSubscriptionCount = count.valid
+		if g.OrdinaryEntry != nil {
+			g.PulledCount = count.pulled
+		}
 	}
 	return nil
 }
@@ -758,6 +777,7 @@ func investigationGroupInScope(ctx context.Context, tx *sql.Tx, scope string, ro
 }
 
 type InvestigationOrdinaryEntry struct {
+	revision       int64
 	Host           string `json:"host"`
 	AddressGroupID int64  `json:"address_group_id"`
 }

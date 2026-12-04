@@ -35,6 +35,28 @@ var DispatchInvestigationSchema = append([]string{
 	`ALTER TABLE v2_dispatch_investigation_group ADD COLUMN IF NOT EXISTS route_scope TEXT NOT NULL DEFAULT 'business' CHECK(route_scope IN('business','global')), ADD COLUMN IF NOT EXISTS lifecycle_role TEXT NOT NULL DEFAULT 'ordinary' CHECK(lifecycle_role IN('ordinary','whitelist','review')), ADD COLUMN IF NOT EXISTS normal_since BIGINT NOT NULL DEFAULT 0, ADD COLUMN IF NOT EXISTS normal_checkpoints JSONB NOT NULL DEFAULT '{}', ADD COLUMN IF NOT EXISTS policy TEXT NOT NULL DEFAULT 'smart' CHECK(policy IN('smart','failover','fixed'))`,
 	`ALTER TABLE v2_dispatch_investigation_group ADD COLUMN IF NOT EXISTS roster_frozen BOOLEAN NOT NULL DEFAULT FALSE`,
 	`ALTER TABLE v2_dispatch_investigation_group ADD COLUMN IF NOT EXISTS ordinary_host TEXT NOT NULL DEFAULT '', ADD COLUMN IF NOT EXISTS ordinary_address_group_id BIGINT NOT NULL DEFAULT 0`,
+	`ALTER TABLE v2_dispatch_investigation_group ADD COLUMN IF NOT EXISTS ordinary_entry_revision BIGINT NOT NULL DEFAULT 1`,
+	`CREATE OR REPLACE FUNCTION bump_investigation_ordinary_entry_revision() RETURNS trigger LANGUAGE plpgsql AS $$
+BEGIN
+    NEW.ordinary_entry_revision := OLD.ordinary_entry_revision + 1;
+    RETURN NEW;
+END
+$$`,
+	`DO $$ BEGIN
+IF NOT EXISTS (SELECT 1 FROM pg_trigger WHERE tgrelid='v2_dispatch_investigation_group'::regclass AND tgname='investigation_ordinary_entry_revision') THEN
+    CREATE TRIGGER investigation_ordinary_entry_revision
+    BEFORE UPDATE OF ordinary_host, ordinary_address_group_id ON v2_dispatch_investigation_group
+    FOR EACH ROW WHEN (ROW(OLD.ordinary_host, OLD.ordinary_address_group_id) IS DISTINCT FROM ROW(NEW.ordinary_host, NEW.ordinary_address_group_id))
+    EXECUTE FUNCTION bump_investigation_ordinary_entry_revision();
+END IF;
+END $$`,
+	`CREATE TABLE IF NOT EXISTS v2_dispatch_investigation_ordinary_delivery(
+group_id BIGINT NOT NULL,
+generation BIGINT NOT NULL,
+entry_revision BIGINT NOT NULL,
+user_id BIGINT NOT NULL,
+delivered_at BIGINT NOT NULL,
+PRIMARY KEY(group_id,generation,entry_revision,user_id))`,
 	`CREATE TABLE IF NOT EXISTS v2_dispatch_global_member(user_id BIGINT PRIMARY KEY,group_id BIGINT NOT NULL REFERENCES v2_dispatch_investigation_group(id),joined_at BIGINT NOT NULL)`,
 	`CREATE INDEX IF NOT EXISTS idx_dispatch_global_group ON v2_dispatch_global_member(group_id,user_id)`,
 	`CREATE TABLE IF NOT EXISTS v2_dispatch_host_exposure(host TEXT NOT NULL,user_id BIGINT NOT NULL,first_at BIGINT NOT NULL,last_at BIGINT NOT NULL,PRIMARY KEY(host,user_id))`,
