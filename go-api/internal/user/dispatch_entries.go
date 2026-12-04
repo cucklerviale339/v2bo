@@ -56,6 +56,13 @@ func (s *DBService) DispatchEntries(ctx context.Context) ([]DispatchEntry, error
 	if err != nil {
 		return nil, err
 	}
+	if len(nodes.independent) > 0 {
+		confirmed, err := loadConfirmedInvestigationMembers(ctx, s.db, 0)
+		if err != nil {
+			return nil, err
+		}
+		nodes.confirmed = confirmed
+	}
 	return monitoredDispatchEntries(ctx, nodes, assignments)
 }
 
@@ -91,9 +98,11 @@ func DispatchEntriesBeforeInvestigationFrom(ctx context.Context, q DispatchQuery
 }
 
 type dispatchNodes struct {
-	servers   []map[string]any
-	addresses *nodeAddressSelector
-	insiders  *insiderSelector
+	servers     []map[string]any
+	addresses   *nodeAddressSelector
+	insiders    *insiderSelector
+	independent []map[string]any
+	confirmed   []int64
 }
 
 func loadDispatchNodes(ctx context.Context, q DispatchQueryer) (dispatchNodes, error) {
@@ -105,20 +114,30 @@ func loadDispatchNodes(ctx context.Context, q DispatchQueryer) (dispatchNodes, e
 	if err != nil {
 		return dispatchNodes{}, err
 	}
-	servers := make([]map[string]any, 0)
+	nodes := dispatchNodes{addresses: addresses, insiders: insiders}
 	for _, table := range serverFetchTables {
-		rows, err := q.QueryContext(ctx, `SELECT id, host FROM `+table.table+` WHERE "show" = 1 ORDER BY id ASC`)
+		independentColumn := "FALSE"
+		if table.serverType == "v2node" {
+			independentColumn = "independent_entry"
+		}
+		rows, err := q.QueryContext(ctx, `SELECT id, host, `+independentColumn+` FROM `+table.table+` WHERE "show" = 1 ORDER BY id ASC`)
 		if err != nil {
 			return dispatchNodes{}, fmt.Errorf("query dispatch node addresses: %w", err)
 		}
 		for rows.Next() {
 			var id int64
 			var host string
-			if err := rows.Scan(&id, &host); err != nil {
+			var independent bool
+			if err := rows.Scan(&id, &host, &independent); err != nil {
 				rows.Close()
 				return dispatchNodes{}, err
 			}
-			servers = append(servers, map[string]any{"id": id, "host": host, "type": table.serverType})
+			node := map[string]any{"id": id, "host": host, "type": table.serverType}
+			if independent {
+				nodes.independent = append(nodes.independent, node)
+			} else {
+				nodes.servers = append(nodes.servers, node)
+			}
 		}
 		err = rows.Err()
 		rows.Close()
@@ -126,7 +145,7 @@ func loadDispatchNodes(ctx context.Context, q DispatchQueryer) (dispatchNodes, e
 			return dispatchNodes{}, err
 		}
 	}
-	return dispatchNodes{servers, addresses, insiders}, nil
+	return nodes, nil
 }
 
 // Scope only the monitor's physical address inventory. Investigation actions
@@ -138,7 +157,7 @@ func monitoredDispatchEntries(ctx context.Context, nodes dispatchNodes, assignme
 			scoped[a.OrdinaryAddressGroupID] = true
 		}
 	}
-	if len(scoped) == 0 && len(nodes.addresses.fixedHosts) == 0 {
+	if len(scoped) == 0 && len(nodes.addresses.fixedHosts) == 0 && len(nodes.independent) == 0 {
 		base, err := configuredDispatchEntries(ctx, nodes.servers, nodes.addresses, nodes.insiders)
 		if err != nil {
 			return nil, err
@@ -191,7 +210,27 @@ func monitoredDispatchEntries(ctx context.Context, nodes dispatchNodes, assignme
 			}
 		}
 	}
+	if len(nodes.independent) > 0 {
+		addIndependentDispatchOwnership(result, nodes.independent, nodes.insiders, nodes.confirmed)
+	}
 	return dispatchOwnershipEntries(result), nil
+}
+
+func addIndependentDispatchOwnership(result map[string]*dispatchOwnership, nodes []map[string]any, insiders *insiderSelector, confirmed []int64) {
+	var rules []nodeAddressRule
+	if insiders != nil {
+		for _, rule := range insiders.rules {
+			rules = append(rules, rule.nodeAddressRule)
+		}
+	}
+	_, excluded := dispatchRuleScopes(rules)
+	for _, id := range confirmed {
+		excluded = append(excluded, dispatchSpan{id, id})
+	}
+	allowed := subtractDispatchSpans([]dispatchSpan{{1, math.MaxInt64}}, mergeDispatchSpans(excluded))
+	for _, node := range nodes {
+		addDispatchOwnership(result, fmt.Sprint(node["host"]), allowed, fmt.Sprintf("公共节点 %s #%v", node["type"], node["id"]))
+	}
 }
 
 // A fixed entrance changes the address of the managed nodes that survive

@@ -8,6 +8,33 @@ import (
 	"forest/go-api/internal/subscribelink"
 )
 
+// Query the stored confirmed roster independently of routing priority. A
+// global assignment can replace a business route without clearing the finding.
+func loadConfirmedInvestigationMembers(ctx context.Context, q DispatchQueryer, userID int64) ([]int64, error) {
+	rows, err := q.QueryContext(ctx, `SELECT m.user_id
+FROM v2_dispatch_investigation_member m
+JOIN v2_dispatch_investigation_group g ON g.id=m.group_id
+WHERE g.active AND g.kind='confirmed' AND g.route_scope='business' AND ($1::bigint=0 OR m.user_id=$1)
+UNION
+SELECT m.user_id
+FROM v2_dispatch_global_member m
+JOIN v2_dispatch_investigation_group g ON g.id=m.group_id
+WHERE g.active AND g.kind='confirmed' AND g.route_scope='global' AND ($1::bigint=0 OR m.user_id=$1)`, userID)
+	if err != nil {
+		return nil, fmt.Errorf("query confirmed investigation members: %w", err)
+	}
+	defer rows.Close()
+	var ids []int64
+	for rows.Next() {
+		var id int64
+		if err := rows.Scan(&id); err != nil {
+			return nil, err
+		}
+		ids = append(ids, id)
+	}
+	return ids, rows.Err()
+}
+
 type insiderRule struct {
 	nodeAddressRule
 }

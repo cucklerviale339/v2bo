@@ -90,6 +90,8 @@ func (s *DBService) Servers(ctx context.Context, userID int64, ua string) ([]map
 	}
 
 	servers := make([]map[string]any, 0)
+	_, excludeIndependent := insiderRules.Resolve(userID)
+	checkedIndependent := excludeIndependent
 	for _, table := range serverFetchTables {
 		rows, err := s.queryServerFetchRows(ctx, table)
 		if err != nil {
@@ -102,7 +104,19 @@ func (s *DBService) Servers(ctx context.Context, userID int64, ua string) ([]map
 		}
 
 		for _, row := range rows {
-			if !serverGroupAllowed(parseIDString(fmt.Sprint(row["group_id"])), userRow.GroupID) {
+			independent := independentV2Node(table.serverType, row)
+			if independent && !checkedIndependent {
+				confirmed, err := loadConfirmedInvestigationMembers(ctx, s.db, userID)
+				if err != nil {
+					return nil, err
+				}
+				excludeIndependent = len(confirmed) > 0
+				checkedIndependent = true
+			}
+			if independent && excludeIndependent {
+				continue
+			}
+			if !independent && !serverGroupAllowed(parseIDString(fmt.Sprint(row["group_id"])), userRow.GroupID) {
 				continue
 			}
 			item, err := s.normalizeServerFetchRow(ctx, table, row, byID)
@@ -129,10 +143,7 @@ func (s *DBService) Servers(ctx context.Context, userID int64, ua string) ([]map
 	matchedExtraRules := make([]nodeAddressRule, 0)
 	matchedExtraRuleIDs := make(map[string]struct{})
 	for _, item := range servers {
-		extraRule, keepManagedNode, insiderMatched := applyInsiderSelection(item, insiderRules, userRow.ID)
-		if !insiderMatched {
-			extraRule, keepManagedNode = applyNodeAddressSelection(item, addressSelector, userRow, ua, now)
-		}
+		extraRule, keepManagedNode := resolveSubscriptionNode(item, addressSelector, insiderRules, assignments, userRow, ua, now)
 		if extraRule != nil {
 			ruleKey := fmt.Sprintf("%s:%d", extraRule.ExtraNodeSource, extraRule.ID)
 			if _, exists := matchedExtraRuleIDs[ruleKey]; !exists {
@@ -143,12 +154,7 @@ func (s *DBService) Servers(ctx context.Context, userID int64, ua string) ([]map
 		if !keepManagedNode {
 			continue
 		}
-		serverType, serverID := fmt.Sprint(item["type"]), mapInt64(item["id"])
-		if fixedHost := addressSelector.fixedHostForNode(serverType, serverID); fixedHost != "" {
-			item["host"] = AddressGroupHost(fixedHost)
-		} else {
-			applyInvestigationAssignment(item, assignments, addressSelector.bindings[nodeAddressServerKey(serverType, serverID)])
-		}
+		delete(item, "independent_entry")
 
 		if rawPort, isRange := serverPortRange(item["port"]); isRange {
 			item["mport"] = rawPort
@@ -167,6 +173,31 @@ func (s *DBService) Servers(ctx context.Context, userID int64, ua string) ([]map
 	}
 
 	return appendNodeAddressExtraNodes(filtered, matchedExtraRules), nil
+}
+
+func independentV2Node(serverType string, item map[string]any) bool {
+	independent, _ := item["independent_entry"].(bool)
+	return serverType == "v2node" && independent
+}
+
+func resolveSubscriptionNode(item map[string]any, addresses *nodeAddressSelector, insiders *insiderSelector, assignments []InvestigationAssignment, user serverFetchUser, ua string, now int64) (*nodeAddressRule, bool) {
+	serverType, serverID := fmt.Sprint(item["type"]), mapInt64(item["id"])
+	if independentV2Node(serverType, item) {
+		return applyNodeAddressSelection(item, nil, user, ua, now)
+	}
+	extraRule, keep, matched := applyInsiderSelection(item, insiders, user.ID)
+	if !matched {
+		extraRule, keep = applyNodeAddressSelection(item, addresses, user, ua, now)
+	}
+	if !keep {
+		return extraRule, false
+	}
+	if fixedHost := addresses.fixedHostForNode(serverType, serverID); fixedHost != "" {
+		item["host"] = AddressGroupHost(fixedHost)
+	} else {
+		applyInvestigationAssignment(item, assignments, addresses.bindings[nodeAddressServerKey(serverType, serverID)])
+	}
+	return extraRule, true
 }
 
 func applyNodeAddressSelection(item map[string]any, selector *nodeAddressSelector, user serverFetchUser, ua string, now int64) (*nodeAddressRule, bool) {

@@ -118,6 +118,7 @@ func TestEnsureNodeAddressSchemaAddsRuleColumns(t *testing.T) {
 
 	mock.ExpectBegin()
 	mock.ExpectExec(regexp.QuoteMeta(`SELECT pg_advisory_xact_lock(7642309023)`)).WillReturnResult(sqlmock.NewResult(0, 1))
+	mock.ExpectExec(`ALTER TABLE IF EXISTS v2_server_v2node ADD COLUMN IF NOT EXISTS independent_entry`).WillReturnResult(sqlmock.NewResult(0, 0))
 	mock.ExpectExec(`CREATE TABLE IF NOT EXISTS v2_node_address_group`).
 		WillReturnResult(sqlmock.NewResult(0, 0))
 	mock.ExpectExec(`ALTER TABLE v2_node_address_group ADD COLUMN IF NOT EXISTS fixed_host`).WillReturnResult(sqlmock.NewResult(0, 0))

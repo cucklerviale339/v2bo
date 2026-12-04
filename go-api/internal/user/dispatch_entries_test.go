@@ -126,7 +126,7 @@ func TestDispatchCatalogDoesNotFilterAccountEligibilityOrNodePermissions(t *test
 	mock.ExpectQuery(`SELECT b.server_type`).WillReturnRows(sqlmock.NewRows([]string{"type", "id", "group_id", "fixed_host"}))
 	mock.ExpectQuery(`SELECT id, match_user_ids`).WillReturnRows(sqlmock.NewRows([]string{"id", "ids", "ranges", "host", "extra", "position"}))
 	for _, table := range serverFetchTables {
-		mock.ExpectQuery(regexp.QuoteMeta(fmt.Sprintf(`SELECT id, host FROM %s WHERE "show" = 1 ORDER BY id ASC`, table.table))).WillReturnRows(sqlmock.NewRows([]string{"id", "host"}).AddRow(int64(1), "shared.example"))
+		mock.ExpectQuery(fmt.Sprintf(`SELECT id, host, (FALSE|independent_entry) FROM %s WHERE "show" = 1 ORDER BY id ASC`, regexp.QuoteMeta(table.table))).WillReturnRows(sqlmock.NewRows([]string{"id", "host", "independent"}).AddRow(int64(1), "shared.example", false))
 	}
 	// Only existing accounts may receive investigation overrides. The original
 	// configured range still includes every positive ID without eligibility checks.
@@ -140,5 +140,30 @@ func TestDispatchCatalogDoesNotFilterAccountEligibilityOrNodePermissions(t *test
 	}
 	if err := mock.ExpectationsWereMet(); err != nil {
 		t.Fatal(err)
+	}
+}
+
+func TestIndependentDispatchExcludesInsiderRulesAndConfirmedMembers(t *testing.T) {
+	nodes := dispatchNodes{
+		addresses: &nodeAddressSelector{},
+		insiders: &insiderSelector{rules: []insiderRule{{nodeAddressRule: nodeAddressRule{
+			MatchUserIDs: []string{"12"}, MatchUserIDRanges: []string{"14-16"},
+		}}}},
+		independent: []map[string]any{{"id": 34, "type": "v2node", "host": "public.example"}},
+		confirmed:   []int64{13, 15},
+	}
+	entries, err := monitoredDispatchEntries(context.Background(), nodes, nil)
+	if err != nil || len(entries) != 1 {
+		t.Fatalf("entries = %v, err = %v", entries, err)
+	}
+	for _, id := range []int64{12, 13, 14, 15, 16} {
+		if DispatchEntryContains(entries[0], id) {
+			t.Fatalf("independent entrance includes excluded ID %d", id)
+		}
+	}
+	for _, id := range []int64{1, 11, 17, math.MaxInt64} {
+		if !DispatchEntryContains(entries[0], id) {
+			t.Fatalf("independent entrance omitted ID %d", id)
+		}
 	}
 }
