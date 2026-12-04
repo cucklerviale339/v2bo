@@ -409,6 +409,12 @@ func (s *DBService) processInvestigationAction(ctx context.Context, id, revision
 			g = v
 		}
 	}
+	if g.OrdinaryEntry != nil {
+		if immediate {
+			return splitEditInvalid("普通节点入口单独监控，原入口探针不能触发该分组筛选")
+		}
+		return nil
+	}
 	if g.ID == 0 || g.ManualOnly || g.Policy == "fixed" || investigationSingleManual(g) {
 		if immediate {
 			return splitEditInvalid("分组不存在或仅允许人工编辑")

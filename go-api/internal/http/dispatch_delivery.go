@@ -58,22 +58,21 @@ func trackDispatchDelivery(w http.ResponseWriter, r *http.Request, service users
 		return w, func() {}
 	}
 	entries := []usersvc.InvestigationDelivery{}
-	seen := map[int64]bool{}
-	seenOrdinary := map[string]bool{}
+	seen := map[usersvc.InvestigationDelivery]bool{}
 	for _, server := range servers {
 		if subscribelink.IsExtra(server) {
 			continue
 		}
-		if h, ok := server["host"].(usersvc.InvestigationHost); ok && !seen[h.GroupID] {
-			seen[h.GroupID] = true
-			entries = append(entries, usersvc.InvestigationDelivery{GroupID: h.GroupID, Generation: h.Generation, Host: h.Value})
-		} else if !ok {
-			host := usersvc.NormalizeDispatchHost(fmt.Sprint(server["host"]))
-			if host != "" && host != "<nil>" && !seenOrdinary[host] {
-				seenOrdinary[host] = true
-				entries = append(entries, usersvc.InvestigationDelivery{Host: host})
-			}
+		entry := usersvc.InvestigationDelivery{Host: usersvc.NormalizeDispatchHost(fmt.Sprint(server["host"]))}
+		if h, ok := server["host"].(usersvc.InvestigationHost); ok {
+			entry.GroupID = h.GroupID
+			entry.Generation = h.Generation
 		}
+		if entry.Host == "" || entry.Host == "<nil>" || seen[entry] {
+			continue
+		}
+		seen[entry] = true
+		entries = append(entries, entry)
 	}
 	if len(entries) == 0 {
 		return w, func() {}

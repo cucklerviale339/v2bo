@@ -134,6 +134,8 @@ func dispatchPoolReferences(ctx context.Context, q dispatchQueryer) (map[string]
 	refs := map[string][]string{}
 	queries := []string{
 		`SELECT host,'谁是卧底 #'||id FROM v2_dispatch_investigation_group WHERE active AND host<>''`,
+		`SELECT ordinary_host,'谁是卧底 #'||id||' 普通节点入口' FROM v2_dispatch_investigation_group WHERE active AND ordinary_address_group_id>0 AND ordinary_host<>''`,
+		`SELECT fixed_host,'节点地址组 #'||id FROM v2_node_address_group WHERE enabled=1 AND fixed_host<>''`,
 		`SELECT host,'内鬼管理规则 #'||id FROM v2_insider_rule WHERE host<>''`,
 		`SELECT host,'节点地址规则 #'||id FROM v2_node_address_rule WHERE host<>''`,
 	}
@@ -455,12 +457,12 @@ func (s *DBService) deleteDispatchPool(ctx context.Context, ids []int64, onlyFau
 		if err != nil {
 			return out, err
 		}
-		if len(refs[x.IP]) > 0 {
+		if len(refs[x.IP]) > 0 && (onlyFaulty || x.Enabled) {
 			if onlyFaulty {
 				out.Skipped++
 				continue
 			}
-			return out, fmt.Errorf("%w: %s 有地址配置引用，请先移除引用", ErrDNSProbeInvalidRequest, x.IP)
+			return DispatchPoolDeleteResult{}, fmt.Errorf("%w: %s 有地址配置引用，请先停用备用池记录", ErrDNSProbeInvalidRequest, x.IP)
 		}
 		if onlyFaulty {
 			rows, e := tx.QueryContext(ctx, `SELECT p.id,p.last_heartbeat_at,b.success,b.reported_at FROM v2_dns_probe p JOIN v2_dispatch_check_binding b ON b.probe_id=p.id WHERE b.target_id=$1 AND p.enabled=1 FOR SHARE OF b`, id)

@@ -27,6 +27,20 @@ func (h InvestigationHost) MarshalJSON() ([]byte, error) { return json.Marshal(h
 type InvestigationAssignment struct {
 	GroupID, RootID, UserID, Generation int64
 	OriginHost, Host                    string
+	OrdinaryAddressGroupID              int64
+	OrdinaryHost                        string
+}
+
+func (a InvestigationAssignment) hostForAddressGroup(id int64) string {
+	if a.OrdinaryAddressGroupID > 0 && a.OrdinaryHost != "" {
+		if id == a.OrdinaryAddressGroupID {
+			return a.OrdinaryHost
+		}
+		// The node's own address selection remains in effect outside the
+		// address group assigned to this ordinary entry.
+		return ""
+	}
+	return a.Host
 }
 
 type InvestigationMembers struct {
@@ -50,10 +64,10 @@ func LoadInvestigationAssignments(ctx context.Context, q DispatchQueryer, userID
 	// A frozen roster can outlive an account. Apply overrides only to accounts
 	// that still exist, matching the roster used by automatic and manual actions.
 	// The underlying configured ID ranges remain independent of account state.
-	rows, err := q.QueryContext(ctx, `SELECT m.group_id,m.root_id,m.user_id,m.origin_host,g.host,g.generation FROM v2_dispatch_investigation_member m JOIN v2_user u ON u.id=m.user_id JOIN v2_dispatch_investigation_group g ON g.id=m.group_id WHERE g.active AND g.route_scope='business' AND ($1::bigint=0 OR m.user_id=$1)
+	rows, err := q.QueryContext(ctx, `SELECT m.group_id,m.root_id,m.user_id,m.origin_host,g.host,g.generation,g.ordinary_address_group_id,g.ordinary_host FROM v2_dispatch_investigation_member m JOIN v2_user u ON u.id=m.user_id JOIN v2_dispatch_investigation_group g ON g.id=m.group_id WHERE g.active AND g.route_scope='business' AND ($1::bigint=0 OR m.user_id=$1)
 AND NOT EXISTS(SELECT 1 FROM v2_dispatch_global_member w JOIN v2_dispatch_investigation_group wg ON wg.id=w.group_id AND wg.active WHERE w.user_id=m.user_id)
 UNION ALL
-SELECT g.id,g.root_id,w.user_id,'*',g.host,g.generation FROM v2_dispatch_global_member w JOIN v2_user u ON u.id=w.user_id JOIN v2_dispatch_investigation_group g ON g.id=w.group_id WHERE g.active AND g.route_scope='global' AND ($1::bigint=0 OR w.user_id=$1)
+SELECT g.id,g.root_id,w.user_id,'*',g.host,g.generation,0,'' FROM v2_dispatch_global_member w JOIN v2_user u ON u.id=w.user_id JOIN v2_dispatch_investigation_group g ON g.id=w.group_id WHERE g.active AND g.route_scope='global' AND ($1::bigint=0 OR w.user_id=$1)
 ORDER BY 2,3`, userID)
 	if err != nil {
 		return nil, err
@@ -62,7 +76,7 @@ ORDER BY 2,3`, userID)
 	out := []InvestigationAssignment{}
 	for rows.Next() {
 		var v InvestigationAssignment
-		if err = rows.Scan(&v.GroupID, &v.RootID, &v.UserID, &v.OriginHost, &v.Host, &v.Generation); err != nil {
+		if err = rows.Scan(&v.GroupID, &v.RootID, &v.UserID, &v.OriginHost, &v.Host, &v.Generation, &v.OrdinaryAddressGroupID, &v.OrdinaryHost); err != nil {
 			return nil, err
 		}
 		out = append(out, v)
@@ -70,11 +84,14 @@ ORDER BY 2,3`, userID)
 	return out, rows.Err()
 }
 
-func applyInvestigationAssignment(item map[string]any, assignments []InvestigationAssignment) {
+func applyInvestigationAssignment(item map[string]any, assignments []InvestigationAssignment, addressGroupID int64) {
 	host := NormalizeDispatchHost(fmt.Sprint(item["host"]))
 	for _, a := range assignments {
-		if a.OriginHost == "*" || a.OriginHost == host {
-			item["host"] = InvestigationHost{Value: a.Host, GroupID: a.GroupID, Generation: a.Generation}
+		if a.OriginHost != "*" && a.OriginHost != host {
+			continue
+		}
+		if entry := a.hostForAddressGroup(addressGroupID); entry != "" {
+			item["host"] = InvestigationHost{Value: entry, GroupID: a.GroupID, Generation: a.Generation}
 			return
 		}
 	}
@@ -87,6 +104,10 @@ func investigationCatalog(ctx context.Context, q DispatchQueryer, entries []Disp
 	if err != nil {
 		return nil, nil, err
 	}
+	return investigationCatalogForAssignments(entries, assignments)
+}
+
+func investigationCatalogForAssignments(entries []DispatchEntry, assignments []InvestigationAssignment) ([]DispatchEntry, map[int64]InvestigationMembers, error) {
 	byHost := map[string]DispatchEntry{}
 	for _, e := range entries {
 		byHost[e.Host] = e
@@ -180,6 +201,8 @@ func (s *DBService) RecordInvestigationDelivery(ctx context.Context, userID int6
 	if err != nil {
 		return err
 	}
+	// Group evidence below requires the original host. Physical exposure is
+	// recorded for each host written, including an ordinary-node address.
 	_, err = s.db.ExecContext(ctx, `WITH eligible AS (
 SELECT DISTINCT g.id,g.generation,$2::bigint,$3::bigint FROM jsonb_to_recordset($1::jsonb) e(group_id bigint,generation bigint,host text)
 JOIN v2_dispatch_investigation_group g ON g.id=e.group_id AND g.generation=e.generation AND g.host=e.host AND g.active

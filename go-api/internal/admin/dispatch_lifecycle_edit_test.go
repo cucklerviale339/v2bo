@@ -33,6 +33,43 @@ func (f *investigationIntegration) assertUserHosts(id int64, hosts ...string) {
 	}
 }
 
+func TestPostgresScopedLifecycleEditRequiresOrdinaryEntrance(t *testing.T) {
+	f := newInvestigationIntegration(t)
+	f.enableLifecycle()
+	f.pool("192.0.2.211")
+	original := f.readyToPromote(f.group("range.example"), []int64{11, 12})
+	f.execProcess(original.ID)
+	stable := f.stageGroup("stable")
+	f.exec(`INSERT INTO v2_server_vmess(id,group_id,name,host,port,server_port,rate,network,"show",created_at,updated_at) VALUES(8,'[1]','outside scope','range.example','8443',8443,'1','tcp',1,1,1)`)
+
+	entry := InvestigationOrdinaryEntry{Host: "ordinary.example", AddressGroupID: 1}
+	edit := InvestigationEdit{ID: stable.ID, Revision: stable.Revision, Name: stable.Name, Host: stable.Host, OrdinaryEntry: &entry}
+	if err := f.s.EditInvestigation(f.ctx, edit); err != nil {
+		t.Fatal(err)
+	}
+	stable = f.group(stable.Host)
+	f.assertUserHosts(11, entry.Host, "range.example")
+
+	edit.Revision, edit.Host = stable.Revision, "192.0.2.220"
+	edit.OrdinaryEntry = nil
+	if err := f.s.EditInvestigation(f.ctx, edit); !errors.Is(err, ErrDNSProbeInvalidRequest) {
+		t.Fatal("historical entrance edit accepted", err)
+	}
+	edit.Host, edit.OrdinaryEntry = "", &InvestigationOrdinaryEntry{}
+	if err := f.s.EditInvestigation(f.ctx, edit); !errors.Is(err, ErrDNSProbeInvalidRequest) {
+		t.Fatal("clearing the only entrance restored the original assignment", err)
+	}
+	edit.OrdinaryEntry = &InvestigationOrdinaryEntry{Host: "updated.ordinary.example", AddressGroupID: 1}
+	if err := f.s.EditInvestigation(f.ctx, edit); err != nil {
+		t.Fatal(err)
+	}
+	after := f.group(stable.Host)
+	if after.OrdinaryEntry == nil || after.OrdinaryEntry.Host != edit.OrdinaryEntry.Host || after.Generation != stable.Generation || after.MonitorID != stable.MonitorID {
+		t.Fatal("ordinary entry edit changed the historical group identity", after)
+	}
+	f.assertUserHosts(11, edit.OrdinaryEntry.Host, "range.example")
+}
+
 func TestPostgresLifecycleEditMembersPreservesScopeAndPersonalClocks(t *testing.T) {
 	f := newInvestigationIntegration(t)
 	f.enableLifecycle()

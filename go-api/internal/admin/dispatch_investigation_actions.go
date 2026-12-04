@@ -131,6 +131,9 @@ func (s *DBService) ConfirmInvestigation(ctx context.Context, v InvestigationAct
 	if g.ID == 0 || g.Revision != v.Revision {
 		return splitEditInvalid("分组已变化，请刷新后重试")
 	}
+	if g.OrdinaryEntry != nil {
+		return splitEditInvalid("普通节点入口单独监控，原入口探针不能确认该分组")
+	}
 	if g.ManualOnly || g.Policy == "fixed" || investigationSingleManual(g) {
 		return splitEditInvalid("此分组仅允许人工编辑")
 	}

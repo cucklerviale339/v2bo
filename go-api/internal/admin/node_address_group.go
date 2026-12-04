@@ -10,10 +10,12 @@ import (
 	"strings"
 	"time"
 
+	"forest/go-api/internal/platform/addrutil"
 	"forest/go-api/internal/subscribelink"
 )
 
 type nodeAddressGroupRow struct {
+	FixedHost   string
 	ID          int64
 	Name        string
 	Description string
@@ -45,7 +47,7 @@ func (s *DBService) ListNodeAddressGroups(ctx context.Context, id *int64) ([]Nod
 		return nil, err
 	}
 
-	query := `SELECT id, name, description, enabled, created_at, updated_at
+	query := `SELECT id, name, description, enabled, created_at, updated_at, fixed_host
 FROM v2_node_address_group`
 	args := []any{}
 	if id != nil {
@@ -137,6 +139,12 @@ WHERE id = $1`, groupID, normalized.Name, normalized.Description, enabled, now)
 		}
 		if _, err := tx.ExecContext(ctx, `DELETE FROM v2_node_address_rule WHERE group_id = $1`, groupID); err != nil {
 			return false, errors.New("保存失败")
+		}
+	}
+
+	if normalized.FixedHost != nil {
+		if _, err := tx.ExecContext(ctx, `UPDATE v2_node_address_group SET fixed_host=$2 WHERE id=$1`, groupID, *normalized.FixedHost); err != nil {
+			return false, errors.New("保存统一入口失败")
 		}
 	}
 
@@ -359,6 +367,13 @@ ORDER BY address_group_id ASC, server_type ASC, server_id ASC`, ids)
 func normalizeNodeAddressGroupSaveRequest(req NodeAddressGroupSaveRequest) (NodeAddressGroupSaveRequest, error) {
 	req.Name = strings.TrimSpace(req.Name)
 	req.Description = strings.TrimSpace(req.Description)
+	if req.FixedHost != nil {
+		host := normalizeDispatchMonitorHost(*req.FixedHost)
+		if host != "" && !addrutil.IsIPOrHostname(host) {
+			return req, errors.New("统一入口地址无效")
+		}
+		req.FixedHost = &host
+	}
 	if req.Name == "" {
 		return req, errors.New("地址组名称不能为空")
 	}
@@ -401,7 +416,7 @@ func normalizeNodeAddressGroupSaveRequest(req NodeAddressGroupSaveRequest) (Node
 
 func scanNodeAddressGroupRow(scanner interface{ Scan(...any) error }) (nodeAddressGroupRow, error) {
 	var row nodeAddressGroupRow
-	if err := scanner.Scan(&row.ID, &row.Name, &row.Description, &row.Enabled, &row.CreatedAt, &row.UpdatedAt); err != nil {
+	if err := scanner.Scan(&row.ID, &row.Name, &row.Description, &row.Enabled, &row.CreatedAt, &row.UpdatedAt, &row.FixedHost); err != nil {
 		return nodeAddressGroupRow{}, fmt.Errorf("scan node address group: %w", err)
 	}
 	return row, nil
@@ -430,6 +445,7 @@ func scanNodeAddressRuleRow(scanner interface{ Scan(...any) error }) (nodeAddres
 
 func nodeAddressGroupRecord(row nodeAddressGroupRow) NodeAddressGroupRecord {
 	return NodeAddressGroupRecord{
+		FixedHost:   row.FixedHost,
 		ID:          row.ID,
 		Name:        row.Name,
 		Description: row.Description,

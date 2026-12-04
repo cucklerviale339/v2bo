@@ -347,6 +347,22 @@ func TestPostgresDispatchPoolAndRunLifecycle(t *testing.T) {
 	if n, err = s.DeleteDispatchPool(ctx, []int64{ids[1], ids[2]}); err != nil || n != 2 {
 		t.Fatal("delete unused", n, err)
 	}
+	exec("UPDATE v2_dispatch_check_target SET enabled=FALSE WHERE id=$1", ids[3])
+	blockingIDs, err := s.SaveDispatchPool(ctx, []DispatchPoolSave{makePool("192.0.2.9", 8443)})
+	if err != nil || len(blockingIDs) != 1 {
+		t.Fatal("save enabled referenced pool record", blockingIDs, err)
+	}
+	if n, err := s.DeleteDispatchPool(ctx, []int64{ids[3], blockingIDs[0]}); n != 0 || !errors.Is(err, ErrDNSProbeInvalidRequest) {
+		t.Fatal("mixed delete must roll back when an enabled referenced record is selected", n, err)
+	}
+	if n, err := s.DeleteDispatchPool(ctx, []int64{ids[3]}); err != nil || n != 1 {
+		t.Fatal("delete a disabled referenced pool record", n, err)
+	}
+	var retainedRule int
+	if err := db.QueryRowContext(ctx, "SELECT count(*) FROM v2_insider_rule WHERE host='192.0.2.9'").Scan(&retainedRule); err != nil || retainedRule != 1 {
+		t.Fatal("deleting the pool record must preserve the rule", retainedRule, err)
+	}
+	exec("DELETE FROM v2_dispatch_check_target WHERE id=$1", blockingIDs[0])
 	// Server-side fault deletion rechecks health and references, independently
 	// of what a client observed before clicking confirmation.
 	cleanupIDs, err := s.SaveDispatchPool(ctx, []DispatchPoolSave{makePool("192.0.2.20", 443), makePool("192.0.2.21", 443), makePool("192.0.2.22", 443), makePool("192.0.2.23", 443), makePool("192.0.2.7", 9443)})

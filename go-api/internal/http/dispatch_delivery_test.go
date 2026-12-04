@@ -6,6 +6,7 @@ import (
 	"errors"
 	"net/http"
 	"net/http/httptest"
+	"slices"
 	"strings"
 	"testing"
 
@@ -105,6 +106,50 @@ func TestDispatchDeliveryCreditsOnlySuccessfulActualBody(t *testing.T) {
 				t.Fatal("false delivery", mode)
 			}
 		})
+	}
+}
+
+func TestDispatchDeliveryRecordsBothHostsForOneGroupRound(t *testing.T) {
+	old := usersvc.InvestigationDelivery{GroupID: 5, Generation: 3, Host: "old.example"}
+	ordinary := usersvc.InvestigationDelivery{GroupID: 5, Generation: 3, Host: "ordinary.example"}
+	servers := []map[string]any{
+		{"host": usersvc.InvestigationHost{GroupID: old.GroupID, Generation: old.Generation, Value: old.Host}},
+		{"host": usersvc.InvestigationHost{GroupID: ordinary.GroupID, Generation: ordinary.Generation, Value: ordinary.Host}},
+		{"host": usersvc.InvestigationHost{GroupID: ordinary.GroupID, Generation: ordinary.Generation, Value: "ORDINARY.example."}},
+	}
+	for _, tc := range []struct {
+		name string
+		body string
+		want []usersvc.InvestigationDelivery
+	}{
+		{"both", `{"proxies":[{"server":"old.example","port":443},{"server":"ordinary.example","port":443}]}`, []usersvc.InvestigationDelivery{old, ordinary}},
+		{"ordinary only", `{"proxies":[{"server":"ordinary.example","port":443}]}`, []usersvc.InvestigationDelivery{ordinary}},
+		{"old only", `{"proxies":[{"server":"old.example","port":443}]}`, []usersvc.InvestigationDelivery{old}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			service := &deliveryUser{}
+			w, finish := trackDispatchDelivery(httptest.NewRecorder(), httptest.NewRequest("GET", "/", nil), service, 42, servers)
+			if _, err := w.Write([]byte(tc.body)); err != nil {
+				t.Fatal(err)
+			}
+			finish()
+			if service.calls != 1 || !slices.Equal(service.entries, tc.want) {
+				t.Fatalf("recorded %d deliveries %v, want %v", service.calls, service.entries, tc.want)
+			}
+		})
+	}
+}
+
+func TestDispatchDeliveryTracksBothAddressesForOneGroup(t *testing.T) {
+	service := &deliveryUser{}
+	old := usersvc.InvestigationHost{Value: "original.example", GroupID: 92, Generation: 7}
+	alternate := usersvc.InvestigationHost{Value: "ordinary.example", GroupID: 92, Generation: 7}
+	nodes := []map[string]any{{"host": alternate}, {"host": old}, {"host": alternate}}
+	w, finish := trackDispatchDelivery(httptest.NewRecorder(), httptest.NewRequest("GET", "/", nil), service, 42, nodes)
+	_, _ = w.Write([]byte(`{"proxies":[{"server":"ordinary.example","port":23130},{"server":"original.example","port":23135}]}`))
+	finish()
+	if service.calls != 1 || len(service.entries) != 2 || service.entries[0].Host != alternate.Value || service.entries[1].Host != old.Value {
+		t.Fatalf("delivery lost one of the group's addresses: %+v", service)
 	}
 }
 

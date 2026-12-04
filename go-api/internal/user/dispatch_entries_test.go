@@ -123,7 +123,7 @@ func TestDispatchCatalogDoesNotFilterAccountEligibilityOrNodePermissions(t *test
 	s := &DBService{db: db}
 	s.nodeAddressSchemaOK = true
 	mock.ExpectQuery(`SELECT r.id, r.group_id`).WillReturnRows(sqlmock.NewRows([]string{"id", "group_id", "host", "ids", "ranges", "extra", "position"}))
-	mock.ExpectQuery(`SELECT b.server_type`).WillReturnRows(sqlmock.NewRows([]string{"type", "id", "group_id"}))
+	mock.ExpectQuery(`SELECT b.server_type`).WillReturnRows(sqlmock.NewRows([]string{"type", "id", "group_id", "fixed_host"}))
 	mock.ExpectQuery(`SELECT id, match_user_ids`).WillReturnRows(sqlmock.NewRows([]string{"id", "ids", "ranges", "host", "extra", "position"}))
 	for _, table := range serverFetchTables {
 		mock.ExpectQuery(regexp.QuoteMeta(fmt.Sprintf(`SELECT id, host FROM %s WHERE "show" = 1 ORDER BY id ASC`, table.table))).WillReturnRows(sqlmock.NewRows([]string{"id", "host"}).AddRow(int64(1), "shared.example"))

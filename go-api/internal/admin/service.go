@@ -243,6 +243,7 @@ type NodeAddressBindingRecord struct {
 }
 
 type NodeAddressGroupRecord struct {
+	FixedHost   string                     `json:"fixed_host,omitempty"`
 	ID          int64                      `json:"id"`
 	Name        string                     `json:"name"`
 	Description string                     `json:"description"`
@@ -266,6 +267,7 @@ type NodeAddressRuleSaveRequest struct {
 }
 
 type NodeAddressGroupSaveRequest struct {
+	FixedHost   *string
 	ID          *int64
 	Name        string
 	Description string

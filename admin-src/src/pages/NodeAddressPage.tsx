@@ -29,6 +29,7 @@ function normalizeGroup(row: any = {}) {
   return {
     ...row,
     enabled: row.enabled === undefined ? true : !!Number(row.enabled),
+    fixed_host: row.fixed_host || '',
     rules: Array.isArray(row.rules) ? row.rules.map(normalizeRule) : [],
   };
 }
@@ -262,6 +263,7 @@ export default function NodeAddressPage() {
     { title: 'ID', dataIndex: 'id', width: 80 },
     { title: '地址组名称', dataIndex: 'name', width: 180 },
     { title: '说明', dataIndex: 'description', render: (value: any) => value || '-' },
+    { title: '统一入口', dataIndex: 'fixed_host', width: 152, render: (value: string) => value || '—' },
     { title: '规则', dataIndex: 'rules', width: 260, render: (rules: any[]) => {
       const list = Array.isArray(rules) ? rules : [];
       if (!list.length) return '无规则';
@@ -289,6 +291,7 @@ export default function NodeAddressPage() {
         <Form.Item name="id" hidden><Input /></Form.Item>
         <Form.Item name="name" label="地址组名称" rules={[{ required: true, message: '请输入地址组名称' }]}><Input placeholder="请输入地址组名称" /></Form.Item>
         <Form.Item name="description" label="说明"><Input placeholder="请输入说明" /></Form.Item>
+        <Form.Item name="fixed_host" label="统一入口" tooltip="为此地址组实际下发的节点使用统一地址。留空恢复原地址规则。"><Input maxLength={253} /></Form.Item>
         <Form.List name="rules">
           {(fields, { add, remove }) => <>
             <div className="node-address-rule-head">

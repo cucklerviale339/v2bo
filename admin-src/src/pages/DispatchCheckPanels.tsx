@@ -113,7 +113,7 @@ export function DispatchPoolPanel({ active }: { active: boolean }) {
    <Button icon={<ReloadOutlined />} loading={loading} onClick={() => void load()}>刷新</Button>
    <Button icon={<CopyOutlined />} disabled={!items.some(p => p.available)} onClick={() => void copyAvailable()}>复制可用 IP</Button>
    <Button disabled={!selected.length || busy || selected.some(id => !items.find(p => p.id === id)?.enabled)} onClick={() => action(() => apiJsonPost(`${POOL}/refresh`, { ids: selected }), '已清除旧状态，等待重新测活')}>重新测活所选</Button>
-   <Popconfirm title="删除所选备用资源及测活状态？" description="有配置引用的资源不能删除；本轮删除会整体取消。" onConfirm={() => action(() => apiJsonPost(`${POOL}/delete`, { ids: selected }), '已删除所选资源')}><Button danger disabled={!selected.length || busy || selected.some(id => items.find(p => p.id === id)?.used)}>删除所选</Button></Popconfirm>
+   <Popconfirm title="删除所选备用资源及测活状态？" description="已停用的记录可直接删除。启用且有配置引用的记录请先停用。此操作仅移除备用池记录及其测活状态。" onConfirm={() => action(() => apiJsonPost(`${POOL}/delete`, { ids: selected }), '已删除所选资源')}><Button danger disabled={!selected.length || busy || items.some(p => selected.includes(p.id) && p.enabled && p.used)}>删除所选</Button></Popconfirm>
    <Button danger disabled={busy || loading || !!error || !items.some(p => p.status === 'unhealthy' && !p.used)} onClick={deleteFaulty}>删除故障 IP</Button>
    <Input.Search allowClear placeholder="搜索 IP、port、名称、ID 或来源" value={search} onChange={e => setSearch(e.target.value)} style={{ width: 280 }} />
   </Space>

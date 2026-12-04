@@ -12,8 +12,9 @@ import (
 type AddressGroupHost string
 
 type nodeAddressSelector struct {
-	bindings map[string]int64
-	rules    map[int64][]nodeAddressRule
+	bindings   map[string]int64
+	rules      map[int64][]nodeAddressRule
+	fixedHosts map[int64]string
 }
 
 type nodeAddressRule struct {
@@ -40,8 +41,9 @@ func (s *DBService) loadNodeAddressSelector(ctx context.Context) (*nodeAddressSe
 
 func loadNodeAddressSelectorFrom(ctx context.Context, q DispatchQueryer) (*nodeAddressSelector, error) {
 	selector := &nodeAddressSelector{
-		bindings: make(map[string]int64),
-		rules:    make(map[int64][]nodeAddressRule),
+		bindings:   make(map[string]int64),
+		rules:      make(map[int64][]nodeAddressRule),
+		fixedHosts: make(map[int64]string),
 	}
 
 	rows, err := q.QueryContext(ctx, `SELECT r.id, r.group_id, r.host, r.match_user_ids, r.match_user_id_ranges, r.extra_nodes, r.extra_nodes_position
@@ -90,7 +92,7 @@ ORDER BY r.group_id ASC, r.sort ASC NULLS LAST, r.id ASC`)
 		return nil, fmt.Errorf("iterate node address rules: %w", err)
 	}
 
-	bindingRows, err := q.QueryContext(ctx, `SELECT b.server_type, b.server_id, b.address_group_id
+	bindingRows, err := q.QueryContext(ctx, `SELECT b.server_type, b.server_id, b.address_group_id, g.fixed_host
 FROM v2_node_address_binding b
 JOIN v2_node_address_group g ON g.id = b.address_group_id
 WHERE g.enabled = 1
@@ -104,11 +106,15 @@ ORDER BY b.server_type ASC, b.server_id ASC`)
 		var serverType string
 		var serverID int64
 		var groupID int64
-		if err := bindingRows.Scan(&serverType, &serverID, &groupID); err != nil {
+		var fixedHost string
+		if err := bindingRows.Scan(&serverType, &serverID, &groupID, &fixedHost); err != nil {
 			return nil, fmt.Errorf("scan node address binding: %w", err)
 		}
 		if serverID > 0 && groupID > 0 {
 			selector.bindings[nodeAddressServerKey(serverType, serverID)] = groupID
+			if fixedHost != "" {
+				selector.fixedHosts[groupID] = fixedHost
+			}
 		}
 	}
 	if err := bindingRows.Err(); err != nil {
@@ -116,6 +122,13 @@ ORDER BY b.server_type ASC, b.server_id ASC`)
 	}
 
 	return selector, nil
+}
+
+func (s *nodeAddressSelector) fixedHostForNode(serverType string, serverID int64) string {
+	if s == nil {
+		return ""
+	}
+	return s.fixedHosts[s.bindings[nodeAddressServerKey(serverType, serverID)]]
 }
 
 func (s *nodeAddressSelector) Resolve(serverType string, serverID int64, user serverFetchUser) (string, bool) {

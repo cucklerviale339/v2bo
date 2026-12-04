@@ -11,6 +11,7 @@ import (
 )
 
 type nodeAddressGroupPayload struct {
+	FixedHost   *string                  `json:"fixed_host"`
 	ID          *json.Number             `json:"id"`
 	Name        string                   `json:"name"`
 	Description string                   `json:"description"`
@@ -150,6 +151,7 @@ func buildNodeAddressGroupSaveRequest(w http.ResponseWriter, payload nodeAddress
 		ID:          id,
 		Name:        payload.Name,
 		Description: payload.Description,
+		FixedHost:   payload.FixedHost,
 		Enabled:     enabled,
 		Rules:       make([]admin.NodeAddressRuleSaveRequest, 0, len(payload.Rules)),
 	}

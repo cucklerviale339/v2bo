@@ -143,7 +143,12 @@ func (s *DBService) Servers(ctx context.Context, userID int64, ua string) ([]map
 		if !keepManagedNode {
 			continue
 		}
-		applyInvestigationAssignment(item, assignments)
+		serverType, serverID := fmt.Sprint(item["type"]), mapInt64(item["id"])
+		if fixedHost := addressSelector.fixedHostForNode(serverType, serverID); fixedHost != "" {
+			item["host"] = AddressGroupHost(fixedHost)
+		} else {
+			applyInvestigationAssignment(item, assignments, addressSelector.bindings[nodeAddressServerKey(serverType, serverID)])
+		}
 
 		if rawPort, isRange := serverPortRange(item["port"]); isRange {
 			item["mport"] = rawPort

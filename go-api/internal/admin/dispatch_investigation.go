@@ -29,42 +29,43 @@ type InvestigationSettings struct {
 	GlobalMax           int64  `json:"global_max"`
 }
 type InvestigationGroup struct {
-	ID                       int64           `json:"id"`
-	RootID                   int64           `json:"root_id"`
-	ParentID                 int64           `json:"parent_id"`
-	LegacyRootID             int64           `json:"legacy_root_id"`
-	Name                     string          `json:"name"`
-	Kind                     string          `json:"kind"`
-	Host                     string          `json:"host"`
-	MonitorID                int64           `json:"monitor_id"`
-	Active                   bool            `json:"active"`
-	ManualOnly               bool            `json:"manual_only"`
-	Revision                 int64           `json:"revision"`
-	Generation               int64           `json:"generation"`
-	EpochAt                  int64           `json:"epoch_at"`
-	ReadyAt                  int64           `json:"ready_at"`
-	ConfirmedAt              int64           `json:"confirmed_at"`
-	ConfigKey                string          `json:"-"`
-	Reason                   string          `json:"reason"`
-	NoPullCount              int64           `json:"no_pull_count"`
-	UserIDs                  []string        `json:"user_ids"`
-	ExcludedUserIDs          []string        `json:"excluded_user_ids,omitempty"`
-	RouteScope               string          `json:"route_scope"`
-	LifecycleRole            string          `json:"lifecycle_role"`
-	Policy                   string          `json:"policy"`
-	NormalSince              int64           `json:"normal_since"`
-	NormalObservedAt         int64           `json:"normal_observed_at"`
-	PulledCount              int64           `json:"pulled_count"`
-	PulledUserIDs            []string        `json:"-"`
-	RosterFrozen             bool            `json:"roster_frozen"`
-	NormalCheckpoints        json.RawMessage `json:"-"`
-	NormalHistoryImported    bool            `json:"-"`
-	ObservationRepairPending bool            `json:"observation_repair_pending"`
-	PromotionBlockedCount    int64           `json:"promotion_blocked_count"`
-	PromotionBlockedUserIDs  []string        `json:"-"`
-	PromotionHoldCount       int64           `json:"promotion_hold_count"`
-	PromotionHoldUserIDs     []string        `json:"-"`
-	ConfirmationProof        json.RawMessage `json:"confirmation_proof"`
+	ID                       int64                       `json:"id"`
+	RootID                   int64                       `json:"root_id"`
+	ParentID                 int64                       `json:"parent_id"`
+	LegacyRootID             int64                       `json:"legacy_root_id"`
+	Name                     string                      `json:"name"`
+	Kind                     string                      `json:"kind"`
+	Host                     string                      `json:"host"`
+	OrdinaryEntry            *InvestigationOrdinaryEntry `json:"ordinary_entry,omitempty"`
+	MonitorID                int64                       `json:"monitor_id"`
+	Active                   bool                        `json:"active"`
+	ManualOnly               bool                        `json:"manual_only"`
+	Revision                 int64                       `json:"revision"`
+	Generation               int64                       `json:"generation"`
+	EpochAt                  int64                       `json:"epoch_at"`
+	ReadyAt                  int64                       `json:"ready_at"`
+	ConfirmedAt              int64                       `json:"confirmed_at"`
+	ConfigKey                string                      `json:"-"`
+	Reason                   string                      `json:"reason"`
+	NoPullCount              int64                       `json:"no_pull_count"`
+	UserIDs                  []string                    `json:"user_ids"`
+	ExcludedUserIDs          []string                    `json:"excluded_user_ids,omitempty"`
+	RouteScope               string                      `json:"route_scope"`
+	LifecycleRole            string                      `json:"lifecycle_role"`
+	Policy                   string                      `json:"policy"`
+	NormalSince              int64                       `json:"normal_since"`
+	NormalObservedAt         int64                       `json:"normal_observed_at"`
+	PulledCount              int64                       `json:"pulled_count"`
+	PulledUserIDs            []string                    `json:"-"`
+	RosterFrozen             bool                        `json:"roster_frozen"`
+	NormalCheckpoints        json.RawMessage             `json:"-"`
+	NormalHistoryImported    bool                        `json:"-"`
+	ObservationRepairPending bool                        `json:"observation_repair_pending"`
+	PromotionBlockedCount    int64                       `json:"promotion_blocked_count"`
+	PromotionBlockedUserIDs  []string                    `json:"-"`
+	PromotionHoldCount       int64                       `json:"promotion_hold_count"`
+	PromotionHoldUserIDs     []string                    `json:"-"`
+	ConfirmationProof        json.RawMessage             `json:"confirmation_proof"`
 }
 
 // Only an evidenced confirmed group is locked. A one-person partition still
@@ -189,7 +190,7 @@ UNION SELECT w.group_id,w.user_id FROM v2_dispatch_global_member w) m ON m.group
 SELECT g.id,g.root_id,g.parent_id,g.legacy_root_id,g.name,g.kind,g.host,g.monitor_id,g.active,g.manual_only,g.revision,g.generation,g.epoch_at,g.ready_at,g.config_key,g.reason,g.no_pull_count,COALESCE(c.confirmed_at,0),COALESCE(r.ids,'[]'::jsonb),g.route_scope,g.lifecycle_role,g.policy,g.normal_since,g.normal_checkpoints,
 (SELECT COALESCE(jsonb_agg(DISTINCT d.user_id::text),'[]'::jsonb) FROM v2_dispatch_investigation_delivery d JOIN v2_user u ON u.id=d.user_id WHERE d.group_id=g.id AND d.generation=g.generation),g.roster_frozen,g.normal_history_imported,g.observation_repair_pending,g.confirmation_proof,
 (SELECT COALESCE(jsonb_agg(DISTINCT m.user_id::text),'[]') FROM v2_dispatch_investigation_member m WHERE m.group_id=g.id AND `+investigationRiskBlocked+`),
-(SELECT COALESCE(jsonb_agg(DISTINCT m.user_id::text),'[]') FROM v2_dispatch_investigation_member m WHERE m.group_id=g.id AND `+investigationPromotionHold+`)
+(SELECT COALESCE(jsonb_agg(DISTINCT m.user_id::text),'[]') FROM v2_dispatch_investigation_member m WHERE m.group_id=g.id AND `+investigationPromotionHold+`),g.ordinary_host,g.ordinary_address_group_id
 FROM selected g LEFT JOIN roster r ON r.group_id=g.id LEFT JOIN v2_dispatch_investigation_confirmation c ON c.group_id=g.id AND c.generation=g.generation ORDER BY g.id`, args...)
 	if err != nil {
 		return nil, err
@@ -202,8 +203,12 @@ FROM selected g LEFT JOIN roster r ON r.group_id=g.id LEFT JOIN v2_dispatch_inve
 		var pulls []byte
 		var blocked []byte
 		var held []byte
-		if err = rows.Scan(&g.ID, &g.RootID, &g.ParentID, &g.LegacyRootID, &g.Name, &g.Kind, &g.Host, &g.MonitorID, &g.Active, &g.ManualOnly, &g.Revision, &g.Generation, &g.EpochAt, &g.ReadyAt, &g.ConfigKey, &g.Reason, &g.NoPullCount, &g.ConfirmedAt, &ids, &g.RouteScope, &g.LifecycleRole, &g.Policy, &g.NormalSince, &g.NormalCheckpoints, &pulls, &g.RosterFrozen, &g.NormalHistoryImported, &g.ObservationRepairPending, &g.ConfirmationProof, &blocked, &held); err != nil {
+		var ordinary InvestigationOrdinaryEntry
+		if err = rows.Scan(&g.ID, &g.RootID, &g.ParentID, &g.LegacyRootID, &g.Name, &g.Kind, &g.Host, &g.MonitorID, &g.Active, &g.ManualOnly, &g.Revision, &g.Generation, &g.EpochAt, &g.ReadyAt, &g.ConfigKey, &g.Reason, &g.NoPullCount, &g.ConfirmedAt, &ids, &g.RouteScope, &g.LifecycleRole, &g.Policy, &g.NormalSince, &g.NormalCheckpoints, &pulls, &g.RosterFrozen, &g.NormalHistoryImported, &g.ObservationRepairPending, &g.ConfirmationProof, &blocked, &held, &ordinary.Host, &ordinary.AddressGroupID); err != nil {
 			return nil, err
+		}
+		if ordinary.Host != "" && ordinary.AddressGroupID > 0 {
+			g.OrdinaryEntry = &ordinary
 		}
 		if err = json.Unmarshal(ids, &g.UserIDs); err != nil {
 			return nil, err
@@ -569,7 +574,7 @@ func (s *DBService) bootstrapInvestigation(ctx context.Context) error {
 			return err
 		}
 	}
-	rows, err := tx.QueryContext(ctx, `SELECT m.id,m.host,COALESCE(g.root_group_id,0) FROM v2_dispatch_monitor m LEFT JOIN v2_dispatch_auto_split_group g ON g.monitor_id=m.id WHERE m.enabled AND NOT m.deleted AND EXISTS(SELECT 1 FROM v2_dispatch_monitor_probe b WHERE b.monitor_id=m.id) AND NOT EXISTS(SELECT 1 FROM v2_dispatch_investigation_group i WHERE i.monitor_id=m.id) ORDER BY m.id`)
+	rows, err := tx.QueryContext(ctx, `SELECT m.id,m.host,COALESCE(g.root_group_id,0) FROM v2_dispatch_monitor m LEFT JOIN v2_dispatch_auto_split_group g ON g.monitor_id=m.id WHERE m.enabled AND NOT m.deleted AND EXISTS(SELECT 1 FROM v2_dispatch_monitor_probe b WHERE b.monitor_id=m.id) AND NOT EXISTS(SELECT 1 FROM v2_dispatch_investigation_group i WHERE i.monitor_id=m.id OR (i.active AND i.ordinary_host=m.host AND i.ordinary_address_group_id>0)) ORDER BY m.id`)
 	if err != nil {
 		return err
 	}
@@ -700,20 +705,26 @@ func investigationGroupInScope(ctx context.Context, tx *sql.Tx, scope string, ro
 	return found, rows.Err()
 }
 
+type InvestigationOrdinaryEntry struct {
+	Host           string `json:"host"`
+	AddressGroupID int64  `json:"address_group_id"`
+}
+
 type InvestigationEdit struct {
-	ID         int64     `json:"id"`
-	Revision   int64     `json:"revision"`
-	Name       string    `json:"name"`
-	Host       string    `json:"host"`
-	ManualOnly bool      `json:"manual_only"`
-	Policy     string    `json:"policy"`
-	UserIDs    *[]string `json:"user_ids,omitempty"`
+	ID            int64                       `json:"id"`
+	Revision      int64                       `json:"revision"`
+	Name          string                      `json:"name"`
+	Host          string                      `json:"host"`
+	ManualOnly    bool                        `json:"manual_only"`
+	Policy        string                      `json:"policy"`
+	UserIDs       *[]string                   `json:"user_ids,omitempty"`
+	OrdinaryEntry *InvestigationOrdinaryEntry `json:"ordinary_entry,omitempty"`
 }
 
 func (s *DBService) EditInvestigation(ctx context.Context, v InvestigationEdit) error {
 	v.Host = normalizeDispatchMonitorHost(v.Host)
 	v.Name = strings.TrimSpace(v.Name)
-	if v.ID < 1 || v.Revision < 1 || v.Name == "" || len([]rune(v.Name)) > 200 || !addrutil.IsIPOrHostname(v.Host) {
+	if v.ID < 1 || v.Revision < 1 || v.Name == "" || len([]rune(v.Name)) > 200 {
 		return splitEditInvalid("分组名称或下发地址无效")
 	}
 	if err := s.ensureInvestigation(ctx); err != nil {
@@ -743,6 +754,18 @@ func (s *DBService) EditInvestigation(ctx context.Context, v InvestigationEdit) 
 	if g.ID == 0 || g.Revision != v.Revision {
 		return splitEditInvalid("分组已变化，请刷新后重试")
 	}
+	if g.OrdinaryEntry != nil {
+		if v.Host != "" && v.Host != g.Host {
+			return splitEditInvalid("此分组只下发普通节点入口，请编辑普通节点入口")
+		}
+		if v.OrdinaryEntry != nil && strings.TrimSpace(v.OrdinaryEntry.Host) == "" {
+			return splitEditInvalid("请填写普通节点入口")
+		}
+		v.Host = g.Host
+	}
+	if !addrutil.IsIPOrHostname(v.Host) {
+		return splitEditInvalid("分组名称或下发地址无效")
+	}
 	if v.Policy == "" {
 		v.Policy = g.Policy
 	}
@@ -754,6 +777,24 @@ func (s *DBService) EditInvestigation(ctx context.Context, v InvestigationEdit) 
 	}
 	if err = lockInvestigationAddresses(ctx, tx); err != nil {
 		return err
+	}
+	if entry := v.OrdinaryEntry; entry != nil {
+		entry.Host = normalizeDispatchMonitorHost(entry.Host)
+		if entry.Host != "" || entry.AddressGroupID != 0 {
+			if g.RouteScope != "business" || (g.LifecycleRole != "stable" && g.LifecycleRole != "whitelist") {
+				return splitEditInvalid("仅业务下发的稳定组和老实人组支持指定普通节点入口")
+			}
+			if entry.AddressGroupID <= 0 || entry.Host == v.Host || !addrutil.IsIPOrHostname(entry.Host) {
+				return splitEditInvalid("请选择节点地址组，并填写不同于原入口的有效地址")
+			}
+			var bound bool
+			if err = tx.QueryRowContext(ctx, `SELECT EXISTS(SELECT 1 FROM v2_node_address_group g JOIN v2_node_address_binding b ON b.address_group_id=g.id WHERE g.id=$1 AND g.enabled=1)`, entry.AddressGroupID).Scan(&bound); err != nil {
+				return err
+			}
+			if !bound {
+				return splitEditInvalid("节点地址组未启用或没有绑定节点")
+			}
+		}
 	}
 	before, members, err := usersvc.DispatchEntriesWithInvestigationMembersFrom(ctx, tx)
 	if err != nil {
@@ -801,6 +842,11 @@ func (s *DBService) EditInvestigation(ctx context.Context, v InvestigationEdit) 
 generation=generation+CASE WHEN host<>$3 OR $8 THEN 1 ELSE 0 END,epoch_at=CASE WHEN host<>$3 OR $8 THEN $6 ELSE epoch_at END,ready_at=CASE WHEN host<>$3 OR $8 THEN 0 ELSE ready_at END,config_key=CASE WHEN host<>$3 THEN '' ELSE config_key END,
 normal_since=CASE WHEN host<>$3 OR manual_only<>$5 OR policy<>$7 THEN 0 ELSE normal_since END,normal_checkpoints=CASE WHEN host<>$3 OR manual_only<>$5 OR policy<>$7 THEN '{}'::jsonb ELSE normal_checkpoints END,observation_repair_pending=CASE WHEN host<>$3 THEN FALSE ELSE observation_repair_pending END,reason=CASE WHEN host<>$3 OR $8 THEN '人工编辑后重新观察' ELSE reason END WHERE id=$1`, g.ID, v.Name, v.Host, monitor, v.ManualOnly, now, v.Policy, memberEdit.Changed); err != nil {
 		return err
+	}
+	if entry := v.OrdinaryEntry; entry != nil {
+		if _, err = tx.ExecContext(ctx, `UPDATE v2_dispatch_investigation_group SET ordinary_host=$2,ordinary_address_group_id=$3 WHERE id=$1`, g.ID, entry.Host, entry.AddressGroupID); err != nil {
+			return err
+		}
 	}
 	if err = investigationAudit(ctx, tx, g.RootID, g.ID, "edited", 0, map[string]any{"before": g, "after": v, "added_ids": memberEdit.Added, "removed_ids": memberEdit.Removed}); err != nil {
 		return err

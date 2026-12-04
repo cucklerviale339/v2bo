@@ -48,7 +48,15 @@ func (s *DBService) DispatchEntries(ctx context.Context) ([]DispatchEntry, error
 	if err := s.ensureNodeAddressSchema(ctx); err != nil {
 		return nil, err
 	}
-	return DispatchEntriesFrom(ctx, s.db)
+	nodes, err := loadDispatchNodes(ctx, s.db)
+	if err != nil {
+		return nil, err
+	}
+	assignments, err := LoadInvestigationAssignments(ctx, s.db, 0)
+	if err != nil {
+		return nil, err
+	}
+	return monitoredDispatchEntries(ctx, nodes, assignments)
 }
 
 // DispatchEntriesFrom uses the same address selectors inside an already initialized transaction.
@@ -69,36 +77,147 @@ func DispatchEntriesWithInvestigationMembersFrom(ctx context.Context, q Dispatch
 
 // Original configured ownership, before investigation assignments split it.
 func DispatchEntriesBeforeInvestigationFrom(ctx context.Context, q DispatchQueryer) ([]DispatchEntry, error) {
-	addresses, err := loadNodeAddressSelectorFrom(ctx, q)
+	nodes, err := loadDispatchNodes(ctx, q)
 	if err != nil {
 		return nil, err
 	}
+	servers := make([]map[string]any, 0, len(nodes.servers))
+	for _, server := range nodes.servers {
+		if nodes.addresses.fixedHostForNode(fmt.Sprint(server["type"]), mapInt64(server["id"])) == "" {
+			servers = append(servers, server)
+		}
+	}
+	return configuredDispatchEntries(ctx, servers, nodes.addresses, nodes.insiders)
+}
+
+type dispatchNodes struct {
+	servers   []map[string]any
+	addresses *nodeAddressSelector
+	insiders  *insiderSelector
+}
+
+func loadDispatchNodes(ctx context.Context, q DispatchQueryer) (dispatchNodes, error) {
+	addresses, err := loadNodeAddressSelectorFrom(ctx, q)
+	if err != nil {
+		return dispatchNodes{}, err
+	}
 	insiders, err := loadInsiderSelectorFrom(ctx, q)
 	if err != nil {
-		return nil, err
+		return dispatchNodes{}, err
 	}
 	servers := make([]map[string]any, 0)
 	for _, table := range serverFetchTables {
 		rows, err := q.QueryContext(ctx, `SELECT id, host FROM `+table.table+` WHERE "show" = 1 ORDER BY id ASC`)
 		if err != nil {
-			return nil, fmt.Errorf("query dispatch node addresses: %w", err)
+			return dispatchNodes{}, fmt.Errorf("query dispatch node addresses: %w", err)
 		}
 		for rows.Next() {
 			var id int64
 			var host string
 			if err := rows.Scan(&id, &host); err != nil {
 				rows.Close()
-				return nil, err
+				return dispatchNodes{}, err
 			}
 			servers = append(servers, map[string]any{"id": id, "host": host, "type": table.serverType})
 		}
 		err = rows.Err()
 		rows.Close()
 		if err != nil {
-			return nil, err
+			return dispatchNodes{}, err
 		}
 	}
-	return configuredDispatchEntries(ctx, servers, addresses, insiders)
+	return dispatchNodes{servers, addresses, insiders}, nil
+}
+
+// Scope only the monitor's physical address inventory. Investigation actions
+// continue to use the group's original ownership and historical evidence.
+func monitoredDispatchEntries(ctx context.Context, nodes dispatchNodes, assignments []InvestigationAssignment) ([]DispatchEntry, error) {
+	scoped := map[int64]bool{}
+	for _, a := range assignments {
+		if a.OrdinaryAddressGroupID > 0 && a.OrdinaryHost != "" {
+			scoped[a.OrdinaryAddressGroupID] = true
+		}
+	}
+	if len(scoped) == 0 && len(nodes.addresses.fixedHosts) == 0 {
+		base, err := configuredDispatchEntries(ctx, nodes.servers, nodes.addresses, nodes.insiders)
+		if err != nil {
+			return nil, err
+		}
+		current, _, err := investigationCatalogForAssignments(base, assignments)
+		return current, err
+	}
+	partitions := map[int64][]map[string]any{}
+	for _, server := range nodes.servers {
+		group := nodes.addresses.bindings[nodeAddressServerKey(fmt.Sprint(server["type"]), mapInt64(server["id"]))]
+		if !scoped[group] && nodes.addresses.fixedHosts[group] == "" {
+			group = 0
+		}
+		partitions[group] = append(partitions[group], server)
+	}
+	result := map[string]*dispatchOwnership{}
+	for group, servers := range partitions {
+		if fixedHost := nodes.addresses.fixedHosts[group]; fixedHost != "" {
+			addFixedDispatchOwnership(result, fixedHost, group, nodes.addresses, nodes.insiders)
+			continue
+		}
+		base, err := configuredDispatchEntries(ctx, servers, nodes.addresses, nodes.insiders)
+		if err != nil {
+			return nil, err
+		}
+		projected := make([]InvestigationAssignment, 0, len(assignments))
+		for _, assignment := range assignments {
+			assignment.Host = assignment.hostForAddressGroup(group)
+			if assignment.Host != "" {
+				projected = append(projected, assignment)
+			}
+		}
+		entries, _, err := investigationCatalogForAssignments(base, projected)
+		if err != nil {
+			return nil, err
+		}
+		for _, e := range entries {
+			spans := make([]dispatchSpan, 0, len(e.UserIDs)+len(e.UserIDRanges))
+			for _, raw := range e.UserIDs {
+				id, _ := strconv.ParseInt(raw, 10, 64)
+				spans = append(spans, dispatchSpan{id, id})
+			}
+			for _, raw := range e.UserIDRanges {
+				if start, end, ok := userselector.ParseRange(raw); ok {
+					spans = append(spans, dispatchSpan{start, end})
+				}
+			}
+			for _, source := range e.Sources {
+				addDispatchOwnership(result, e.Host, spans, source)
+			}
+		}
+	}
+	return dispatchOwnershipEntries(result), nil
+}
+
+// A fixed entrance changes the address of the managed nodes that survive
+// existing extra-node replacement rules.
+func addFixedDispatchOwnership(result map[string]*dispatchOwnership, host string, group int64, addresses *nodeAddressSelector, insiders *insiderSelector) {
+	var insiderRules []nodeAddressRule
+	if insiders != nil {
+		for _, rule := range insiders.rules {
+			insiderRules = append(insiderRules, rule.nodeAddressRule)
+		}
+	}
+	insiderScopes, insiderCovered := dispatchRuleScopes(insiderRules)
+	var excluded []dispatchSpan
+	for _, scope := range insiderScopes {
+		if _, keep := dispatchManagedHost(scope.rule, host, true); !keep {
+			excluded = append(excluded, scope.spans...)
+		}
+	}
+	scopes, _ := dispatchRuleScopes(addresses.rules[group])
+	for _, scope := range scopes {
+		if _, keep := dispatchManagedHost(scope.rule, host, false); !keep {
+			excluded = append(excluded, subtractDispatchSpans(scope.spans, insiderCovered)...)
+		}
+	}
+	spans := subtractDispatchSpans([]dispatchSpan{{1, math.MaxInt64}}, mergeDispatchSpans(excluded))
+	addDispatchOwnership(result, host, spans, fmt.Sprintf("节点地址组 #%d", group))
 }
 
 func configuredDispatchEntries(ctx context.Context, servers []map[string]any, addresses *nodeAddressSelector, insiders *insiderSelector) ([]DispatchEntry, error) {
@@ -136,6 +255,10 @@ func configuredDispatchEntries(ctx context.Context, servers []map[string]any, ad
 		remaining := subtractDispatchSpans([]dispatchSpan{{1, math.MaxInt64}}, mergeDispatchSpans(append(append([]dispatchSpan{}, insiderCovered...), addressCovered...)))
 		addDispatchOwnership(entries, base, remaining, fmt.Sprintf("节点管理 %s #%v", server["type"], server["id"]))
 	}
+	return dispatchOwnershipEntries(entries), nil
+}
+
+func dispatchOwnershipEntries(entries map[string]*dispatchOwnership) []DispatchEntry {
 	result := make([]DispatchEntry, 0, len(entries))
 	for host, ownership := range entries {
 		entry := DispatchEntry{Host: host, UserIDs: []string{}, UserIDRanges: []string{}, Sources: []string{}}
@@ -153,7 +276,7 @@ func configuredDispatchEntries(ctx context.Context, servers []map[string]any, ad
 		result = append(result, entry)
 	}
 	sort.Slice(result, func(i, j int) bool { return result[i].Host < result[j].Host })
-	return result, nil
+	return result
 }
 
 // Mirror Resolve/ResolveRule: all exact-ID matches precede all range matches;
