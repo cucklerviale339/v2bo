@@ -4,24 +4,62 @@ import (
 	"context"
 	"database/sql"
 	"encoding/json"
-	usersvc "forest/go-api/internal/user"
+	"fmt"
 	"reflect"
+	"time"
+
+	usersvc "forest/go-api/internal/user"
 )
+
+const investigationAdmissionBatchSize = 8
 
 // Numeric business rules may admit new accounts; stable rosters must not.
 // New accounts continue in the original receiving group while its endpoint
 // remains unchanged; stage groups receive only individually qualified users.
 // A lone new account never causes an automatic IP allocation.
-func (s *DBService) admitInvestigationMembers(ctx context.Context, tx *sql.Tx, now int64, scope string) error {
+func (s *DBService) admitInvestigationMembers(ctx context.Context) error {
+	tx, err := s.beginInvestigationBootstrap(ctx)
+	if err != nil || tx == nil {
+		return err
+	}
+	defer tx.Rollback()
+	settings, err := readInvestigationSettings(ctx, tx, true)
+	if err != nil || !settings.Enabled || !settings.LifecycleEnabled {
+		return err
+	}
+	s.dispatchAutoSplitMu.Lock()
+	cursor := s.investigationAdmissionCursor
+	s.dispatchAutoSplitMu.Unlock()
+	rows, err := tx.QueryContext(ctx, `
+SELECT g.id,g.root_id,g.legacy_root_id,g.host,g.monitor_id,g.active,g.roster_frozen,g.route_scope,g.lifecycle_role,g.policy,o.origin_host
+FROM v2_dispatch_investigation_group g
+JOIN v2_dispatch_monitor m ON m.id=g.monitor_id AND m.enabled AND NOT m.deleted
+JOIN LATERAL (SELECT origin_host FROM v2_dispatch_investigation_member WHERE root_id=g.id ORDER BY user_id LIMIT 1) o ON true
+WHERE g.id=g.root_id AND g.route_scope='business' AND NOT g.manual_only AND g.policy='smart'
+ORDER BY (g.id <= $1),g.id LIMIT $2`, cursor, investigationAdmissionBatchSize)
+	if err != nil {
+		return err
+	}
+	type admissionRoot struct {
+		InvestigationGroup
+		origin string
+	}
+	var roots []admissionRoot
+	for rows.Next() {
+		var root admissionRoot
+		err = rows.Scan(&root.ID, &root.RootID, &root.LegacyRootID, &root.Host, &root.MonitorID, &root.Active, &root.RosterFrozen, &root.RouteScope, &root.LifecycleRole, &root.Policy, &root.origin)
+		if err != nil {
+			rows.Close()
+			return err
+		}
+		roots = append(roots, root)
+	}
+	err = rows.Err()
+	rows.Close()
+	if err != nil || len(roots) == 0 {
+		return err
+	}
 	base, err := usersvc.DispatchEntriesBeforeInvestigationFrom(ctx, tx)
-	if err != nil {
-		return err
-	}
-	_, effective, err := usersvc.DispatchEntriesWithInvestigationMembersFrom(ctx, tx)
-	if err != nil {
-		return err
-	}
-	groups, err := readInvestigationGroupsWhere(ctx, tx, `g.route_scope='business'`)
 	if err != nil {
 		return err
 	}
@@ -29,35 +67,31 @@ func (s *DBService) admitInvestigationMembers(ctx context.Context, tx *sql.Tx, n
 	for _, e := range base {
 		byHost[e.Host] = e
 	}
-	for _, root := range groups {
-		if root.ID != root.RootID || root.ManualOnly || root.Policy != "smart" {
-			continue
-		}
-		inScope, e := investigationGroupInScope(ctx, tx, scope, root.ID)
-		if e != nil {
-			return e
-		}
-		if !inScope {
-			continue
-		}
-		var origin string
-		err = tx.QueryRowContext(ctx, `SELECT origin_host FROM v2_dispatch_investigation_member WHERE root_id=$1 ORDER BY user_id LIMIT 1`, root.ID).Scan(&origin)
-		if err == sql.ErrNoRows {
-			continue
-		}
-		if err != nil {
+	eligibleHosts := investigationMultiRangeHosts(base)
+	now := time.Now().Unix()
+	defer func() {
+		s.dispatchAutoSplitMu.Lock()
+		s.investigationAdmissionCursor = cursor
+		s.dispatchAutoSplitMu.Unlock()
+	}()
+	for _, candidate := range roots {
+		if err := ctx.Err(); err != nil {
 			return err
 		}
+		root, origin := candidate.InvestigationGroup, candidate.origin
+		cursor = root.ID
 		entry, ok := byHost[origin]
 		if !ok {
 			continue
 		}
-		var live bool
-		if err = tx.QueryRowContext(ctx, `SELECT enabled AND NOT deleted FROM v2_dispatch_monitor WHERE id=$1`, root.MonitorID).Scan(&live); err != nil {
-			return err
-		}
-		if !live {
-			continue
+		if settings.Scope == "multi_range" {
+			inScope, err := investigationRootInHosts(ctx, tx, root.ID, eligibleHosts)
+			if err != nil {
+				return err
+			}
+			if !inScope {
+				continue
+			}
 		}
 		all, e := usersvc.DispatchAccountIDs(ctx, tx, entry)
 		if e != nil {
@@ -101,13 +135,22 @@ func (s *DBService) admitInvestigationMembers(ctx context.Context, tx *sql.Tx, n
 			target = root
 		}
 		if target.ID == 0 {
-			active := currentInvestigationGroups(groups, effective)
-			other, e := s.healthyObservation(ctx, tx, root, active)
-			if e != nil {
-				return e
+			groups, err := readInvestigationGroupsWhere(ctx, tx, `g.root_id=$1 AND g.active AND g.kind='observation' AND g.ready_at>0 AND NOT g.manual_only`, root.ID)
+			if err != nil {
+				return err
 			}
-			if other != nil {
-				target = *other
+			if len(groups) > 0 {
+				_, effective, err := usersvc.DispatchEntriesWithInvestigationMembersFrom(ctx, tx)
+				if err != nil {
+					return err
+				}
+				other, err := s.healthyObservation(ctx, tx, root, currentInvestigationGroups(groups, effective))
+				if err != nil {
+					return err
+				}
+				if other != nil {
+					target = *other
+				}
 			}
 		}
 		if target.ID == 0 && len(incoming) < 2 {
@@ -159,16 +202,22 @@ func (s *DBService) admitInvestigationMembers(ctx context.Context, tx *sql.Tx, n
 			return investigationAudit(ctx, tx, root.ID, target.ID, "members_admitted", 0, map[string]any{"user_ids": incoming, "host": target.Host, "reason": "按具体用户接收新增成员，稳定组不接收新人"})
 		}
 		if err = attempt(); err != nil {
+			if err != sql.ErrNoRows {
+				return fmt.Errorf("分组 #%d: %w", root.ID, err)
+			}
 			if _, e = tx.ExecContext(ctx, `ROLLBACK TO SAVEPOINT lifecycle_admission`); e != nil {
 				return e
 			}
-			if err != sql.ErrNoRows {
+			if _, err = tx.ExecContext(ctx, `RELEASE SAVEPOINT lifecycle_admission`); err != nil {
 				return err
 			}
+			continue
 		}
-		if _, err = tx.ExecContext(ctx, `RELEASE SAVEPOINT lifecycle_admission`); err != nil {
-			return err
+		// Each pass commits at most one admission and replays risk history once.
+		if err = tx.Commit(); err == nil {
+			s.invalidateDispatchCatalog()
 		}
+		return err
 	}
 	return nil
 }

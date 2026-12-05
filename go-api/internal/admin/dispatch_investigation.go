@@ -518,7 +518,7 @@ func (s *DBService) cleanupInvestigationDeliveries(ctx context.Context) error {
 }
 
 func (s *DBService) runInvestigationCycle(ctx context.Context) error {
-	ctx, cancel := context.WithTimeout(ctx, 20*time.Second)
+	ctx, cancel := context.WithTimeout(ctx, 3*investigationActionBudget+4*time.Second)
 	defer cancel()
 	err := s.investigationCycle(ctx)
 	s.dispatchAutoSplitMu.Lock()
@@ -542,14 +542,7 @@ func (s *DBService) investigationCycle(ctx context.Context) error {
 	if err != nil || !settings.Enabled {
 		return err
 	}
-	// Discovery can fail independently of processing already known groups.
-	// Give it one action budget so a slow discovery does not consume the cycle.
-	bootstrapCtx, cancel := context.WithTimeout(ctx, investigationActionBudget)
-	bootstrapErr := s.bootstrapInvestigation(bootstrapCtx)
-	cancel()
-	if bootstrapErr != nil {
-		bootstrapErr = fmt.Errorf("初始化入口分组: %w", bootstrapErr)
-	}
+	bootstrapErr := s.bootstrapInvestigation(ctx)
 	// Scheduling needs only IDs; each action loads its current group again under
 	// the shared lock. Do not materialize all rosters for this inventory pass.
 	rows, err := s.db.QueryContext(ctx, `SELECT id FROM v2_dispatch_investigation_group WHERE active AND NOT manual_only ORDER BY id`)
@@ -617,27 +610,53 @@ func investigationBatch(ctx context.Context, ids []int64, cursor int64, process 
 	return cursor, errors.Join(failures...)
 }
 
-// Freeze the existing account roster without consulting availability, plans or
-// permissions. The original selector remains the admission boundary forever.
 func (s *DBService) bootstrapInvestigation(ctx context.Context) error {
+	discoveryCtx, cancel := context.WithTimeout(ctx, investigationActionBudget)
+	err := s.discoverInvestigationGroups(discoveryCtx)
+	cancel()
+	if err != nil {
+		return fmt.Errorf("初始化入口分组: %w", err)
+	}
+	admissionCtx, cancel := context.WithTimeout(ctx, investigationActionBudget)
+	defer cancel()
+	if err := s.admitInvestigationMembers(admissionCtx); err != nil {
+		return fmt.Errorf("接收入口分组新成员: %w", err)
+	}
+	return nil
+}
+
+// Both phases serialize with edits, but admission cannot roll back discovery.
+func (s *DBService) beginInvestigationBootstrap(ctx context.Context) (*sql.Tx, error) {
 	s.dispatchAutoSplitMu.Lock()
 	pending := s.investigationManualPending > 0
 	s.dispatchAutoSplitMu.Unlock()
 	if pending {
-		return nil
+		return nil, nil
 	}
 	tx, err := s.db.BeginTx(ctx, nil)
 	if err != nil {
-		return err
+		return nil, err
 	}
-	defer tx.Rollback()
 	if _, err = tx.ExecContext(ctx, `SET LOCAL lock_timeout='500ms'; SET LOCAL statement_timeout='5s'`); err != nil {
-		return err
+		tx.Rollback()
+		return nil, err
 	}
 	var locked bool
 	if err = tx.QueryRowContext(ctx, `SELECT pg_try_advisory_xact_lock(7642309023)`).Scan(&locked); err != nil || !locked {
+		tx.Rollback()
+		return nil, err
+	}
+	return tx, nil
+}
+
+// Freeze the existing account roster without consulting availability, plans or
+// permissions. The original selector remains the admission boundary forever.
+func (s *DBService) discoverInvestigationGroups(ctx context.Context) error {
+	tx, err := s.beginInvestigationBootstrap(ctx)
+	if err != nil || tx == nil {
 		return err
 	}
+	defer tx.Rollback()
 	settings, err := readInvestigationSettings(ctx, tx, true)
 	if err != nil || !settings.Enabled {
 		return err
@@ -675,7 +694,7 @@ func (s *DBService) bootstrapInvestigation(ctx context.Context) error {
 	if err != nil {
 		return err
 	}
-	if len(originals) == 0 && !settings.LifecycleEnabled {
+	if len(originals) == 0 {
 		return tx.Commit()
 	}
 	entries, err := usersvc.DispatchEntriesFrom(ctx, tx)
@@ -744,41 +763,37 @@ func (s *DBService) bootstrapInvestigation(ctx context.Context) error {
 			break
 		}
 	}
-	// Discovery is driven by the original rules and stored rosters. Refresh
-	// once after the batch, before lifecycle admission reads the projection.
+	// Replay risk history once for the whole discovery batch.
 	if refreshRisk {
 		if err = postgres.RefreshDispatchRisk(ctx, tx); err != nil {
 			return fmt.Errorf("更新新分组风险记录: %w", err)
 		}
 	}
-	// A burst of new monitors can require several complete discovery passes.
-	// Already-created groups are skipped when the next pass takes its snapshot.
-	if settings.LifecycleEnabled && created < investigationDiscoveryBatchSize {
-		if err = s.admitInvestigationMembers(ctx, tx, now, settings.Scope); err != nil {
-			return err
-		}
-	}
-	if err = tx.Commit(); err == nil {
+	if err = tx.Commit(); err == nil && created > 0 {
 		s.invalidateDispatchCatalog()
 	}
 	return err
 }
 
 func investigationScopeHosts(ctx context.Context, q usersvc.DispatchQueryer, scope string) (map[string]bool, error) {
-	hosts := map[string]bool{}
 	if scope != "multi_range" {
-		return hosts, nil
+		return nil, nil
 	}
 	entries, err := usersvc.DispatchEntriesBeforeInvestigationFrom(ctx, q)
 	if err != nil {
 		return nil, err
 	}
+	return investigationMultiRangeHosts(entries), nil
+}
+
+func investigationMultiRangeHosts(entries []usersvc.DispatchEntry) map[string]bool {
+	hosts := map[string]bool{}
 	for _, e := range entries {
 		if len(e.UserIDRanges) >= 2 {
 			hosts[e.Host] = true
 		}
 	}
-	return hosts, nil
+	return hosts
 }
 
 func investigationGroupInScope(ctx context.Context, tx *sql.Tx, scope string, root int64) (bool, error) {
@@ -789,6 +804,10 @@ func investigationGroupInScope(ctx context.Context, tx *sql.Tx, scope string, ro
 	if err != nil {
 		return false, err
 	}
+	return investigationRootInHosts(ctx, tx, root, hosts)
+}
+
+func investigationRootInHosts(ctx context.Context, tx *sql.Tx, root int64, hosts map[string]bool) (bool, error) {
 	rows, err := tx.QueryContext(ctx, `SELECT DISTINCT origin_host FROM v2_dispatch_investigation_member WHERE root_id=$1`, root)
 	if err != nil {
 		return false, err

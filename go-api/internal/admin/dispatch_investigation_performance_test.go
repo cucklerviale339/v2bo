@@ -59,6 +59,49 @@ FOR EACH STATEMENT EXECUTE FUNCTION count_risk_refresh();`)
 	}
 }
 
+func TestPostgresInvestigationAdmissionMakesBoundedProgress(t *testing.T) {
+	f := newInvestigationIntegration(t)
+	f.enableLifecycle()
+	f.exec(`UPDATE v2_dispatch_monitor SET enabled=FALSE;
+INSERT INTO v2_user(id,email,password,uuid,token,group_id,plan_id,transfer_enable,created_at,updated_at)
+SELECT id,'admission-'||id||'@example.test','hash',lpad(id::text,36,'0'),lpad(id::text,32,'0'),1,1,1000000,1,1
+FROM generate_series(1000,17000) id;
+INSERT INTO v2_server_vmess(id,group_id,name,host,port,server_port,rate,network,"show",created_at,updated_at)
+SELECT 100+i,'[1]','admission','admission-'||i||'.example','443',443,'1','tcp',1,1,1
+FROM generate_series(1,12) i;
+INSERT INTO v2_dispatch_monitor(id,host,check_port,enabled,check_interval_sec,tcp_timeout_ms)
+SELECT 100+i,'admission-'||i||'.example',443,TRUE,30,500 FROM generate_series(1,12) i;
+INSERT INTO v2_dispatch_investigation_group(id,root_id,name,kind,host,monitor_id,epoch_at,created_at)
+SELECT id,id,host,'candidate',host,id,1,1 FROM v2_dispatch_monitor WHERE host LIKE 'admission-%.example';
+INSERT INTO v2_dispatch_investigation_member(root_id,origin_host,user_id,group_id)
+SELECT g.id,g.host,u.id,g.id FROM v2_dispatch_investigation_group g CROSS JOIN v2_user u
+WHERE g.host LIKE 'admission-%.example' AND (g.id<=108 OR u.id<>17000);
+INSERT INTO v2_dispatch_investigation_event(root_id,group_id,kind,created_at,payload)
+SELECT 0,0,'started',1,jsonb_build_object('host','history.example','user_ids', roster)
+FROM generate_series(1,1700), (SELECT jsonb_agg(id) roster FROM generate_series(1000,1700) id) h;
+CREATE TABLE risk_refreshes(n integer NOT NULL);
+CREATE FUNCTION count_risk_refresh() RETURNS trigger LANGUAGE plpgsql AS $$
+BEGIN INSERT INTO risk_refreshes VALUES(1); RETURN NULL; END $$;
+CREATE TRIGGER count_risk_refresh AFTER DELETE ON v2_dispatch_risk_history_issue
+FOR EACH STATEMENT EXECUTE FUNCTION count_risk_refresh();`)
+	start := time.Now()
+	for admitted := 0; admitted <= 4; admitted++ {
+		if err := f.s.bootstrapInvestigation(f.ctx); err != nil {
+			t.Fatalf("admission pass %d: %v", admitted, err)
+		}
+		var actual, replays int
+		if err := f.db.QueryRow(`SELECT
+(SELECT count(*) FROM v2_dispatch_investigation_member WHERE root_id BETWEEN 109 AND 112 AND user_id=17000),
+(SELECT count(*) FROM risk_refreshes)`).Scan(&actual, &replays); err != nil {
+			t.Fatal(err)
+		}
+		if actual != admitted || replays != admitted {
+			t.Fatalf("admission pass %d: admitted=%d, risk replays=%d", admitted, actual, replays)
+		}
+	}
+	t.Logf("checked 12 production-sized rosters and committed four admissions in %s", time.Since(start))
+}
+
 func TestPostgresDispatchAccountIDsOverlapsAndFreshValidation(t *testing.T) {
 	f := newInvestigationIntegration(t)
 	entry := usersvc.DispatchEntry{Host: "range.example", UserIDs: []string{"11", "11", "999999", "bad"}, UserIDRanges: []string{"10-14", "12-17", "bad", "17-9223372036854775807"}}
