@@ -209,6 +209,18 @@ func lifecycleNormalReason(g InvestigationGroup, now int64) string {
 	return "正常观察中，实际拉取满3天后进入稳定组"
 }
 
+func (settings InvestigationSettings) promotionAllowed(g InvestigationGroup) bool {
+	if settings.PromotionPaused != nil && *settings.PromotionPaused {
+		return false
+	}
+	if settings.PromotionObservationOnly != nil && *settings.PromotionObservationOnly {
+		// Manually merged rosters also use the observation kind. A frozen
+		// roster belongs to its current group, even under a custom name.
+		return g.Kind == "observation" && g.LifecycleRole == "ordinary" && !g.RosterFrozen
+	}
+	return true
+}
+
 // Check every actual node port using existing pool probe results. No new pool
 // states, direct administrator-side dialing, or silent port substitution.
 func (s *DBService) globalHostReady(ctx context.Context, tx *sql.Tx, host string) (bool, error) {

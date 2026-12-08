@@ -565,7 +565,7 @@ func (s *DBService) processInvestigationAction(ctx context.Context, id, revision
 			// mixed stage while still advancing unaffected users' observation.
 			return finish(correctionPending)
 		}
-		if settings.PromotionPaused != nil && *settings.PromotionPaused && g.LifecycleRole != "whitelist" {
+		if g.LifecycleRole != "whitelist" && !settings.promotionAllowed(g) {
 			return finish("正常观察中，自动晋级已暂停")
 		}
 		required := stableObserveSeconds

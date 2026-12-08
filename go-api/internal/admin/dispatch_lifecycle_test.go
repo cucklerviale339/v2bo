@@ -157,6 +157,35 @@ func TestPostgresLifecyclePromotionPauseKeepsObservation(t *testing.T) {
 	}
 }
 
+func TestPostgresLifecyclePromotionObservationOnly(t *testing.T) {
+	f := newInvestigationIntegration(t)
+	f.enableLifecycle()
+	f.pool("192.0.2.211", "192.0.2.212")
+	f.exec(`UPDATE v2_dispatch_investigation_settings SET promotion_observation_only=TRUE`)
+	g := f.readyToPromote(f.group("range.example"), []int64{11, 12})
+	assertPaused := func(host string) {
+		t.Helper()
+		group := f.group(host)
+		f.execProcess(group.ID)
+		if group = f.group(host); group.Reason != "正常观察中，自动晋级已暂停" {
+			t.Fatal("unexpected promotion status", group)
+		}
+	}
+	assertPaused(g.Host)
+	f.exec(`UPDATE v2_dispatch_investigation_group SET kind='recent' WHERE id=$1`, g.ID)
+	assertPaused(g.Host)
+	f.exec(`UPDATE v2_dispatch_investigation_group SET kind='observation',roster_frozen=TRUE WHERE id=$1`, g.ID)
+	assertPaused(g.Host)
+	f.exec(`UPDATE v2_dispatch_investigation_group SET roster_frozen=FALSE WHERE id=$1`, g.ID)
+	f.execProcess(g.ID)
+	stable := f.stageGroup("stable")
+	if !reflect.DeepEqual(stable.UserIDs, []string{"11", "12"}) {
+		t.Fatal("the observation group did not promote after satisfying eligibility", stable)
+	}
+	stable = f.readyToPromote(stable, []int64{11, 12})
+	assertPaused(stable.Host)
+}
+
 func TestPostgresLifecycleIndividualBoundariesAndSharedEntrance(t *testing.T) {
 	f := newInvestigationIntegration(t)
 	f.enableLifecycle()
