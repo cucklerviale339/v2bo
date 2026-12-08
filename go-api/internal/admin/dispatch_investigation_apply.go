@@ -293,7 +293,7 @@ SELECT group_id,generation,user_id,delivered_at FROM v2_dispatch_investigation_d
 	candidate := dispatchSplitCandidate{ID: g.MonitorID}
 	pool := []DispatchPoolSave{}
 	if needed > 0 {
-		pool, err = s.lifecyclePool(ctx, tx, g, refs, needed)
+		pool, err = s.dispatchSplitPoolLimit(ctx, tx, refs, candidate, false, nil, needed)
 		if err != nil {
 			return err
 		}
@@ -388,17 +388,6 @@ SELECT group_id,generation,user_id,delivered_at FROM v2_dispatch_investigation_d
 			}
 			if len(selected) != needed {
 				return fmt.Errorf("备用 IP 健康或占用状态发生变化")
-			}
-			if g.RouteScope == "global" {
-				for _, ip := range selected {
-					ok, e := s.globalHostReady(ctx, tx, ip.IP)
-					if e != nil {
-						return e
-					}
-					if !ok {
-						return fmt.Errorf("全站备用入口的必要端口状态发生变化")
-					}
-				}
 			}
 		}
 		if (kind != "no_pulls" && !whole) || parts[0].MergeID > 0 {

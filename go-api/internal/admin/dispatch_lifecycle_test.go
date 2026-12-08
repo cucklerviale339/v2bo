@@ -423,6 +423,33 @@ func TestPostgresLifecycleFaultSplittingStillRequiresSamePort(t *testing.T) {
 	}
 }
 
+func TestPostgresLifecycleGlobalSplitUsesSourcePort(t *testing.T) {
+	f := newInvestigationIntegration(t)
+	f.enableLifecycle()
+	g := f.group("range.example")
+	f.exec(`UPDATE v2_dispatch_investigation_group SET route_scope='global' WHERE id=$1`, g.ID)
+	f.exec(`INSERT INTO v2_dispatch_global_member(user_id,group_id,joined_at)
+SELECT user_id,group_id,1 FROM v2_dispatch_investigation_member WHERE group_id=$1`, g.ID)
+	f.exec(`DELETE FROM v2_dispatch_investigation_member WHERE group_id=$1`, g.ID)
+	f.poolAtPort(23135, "192.0.2.210")
+	f.pool("192.0.2.211", "192.0.2.212")
+	f.outage(f.group(g.Host), []int64{11, 12})
+	f.execProcess(g.ID)
+	if f.successfulEvents() != 1 {
+		t.Fatal("global group did not split with the ordinary same-port pool", f.groups())
+	}
+	var recipients int
+	if err := f.db.QueryRow(`SELECT count(*) FROM v2_dispatch_global_member w
+JOIN v2_dispatch_investigation_group g ON g.id=w.group_id AND g.active
+WHERE g.parent_id=$1 AND g.route_scope='global' AND g.host IN('192.0.2.211','192.0.2.212')`, g.ID).Scan(&recipients); err != nil {
+		t.Fatal(err)
+	}
+	if recipients != len(g.UserIDs) {
+		t.Fatal("the split must retain all global assignments", recipients)
+	}
+	f.assertUserHosts(5, "base.example")
+}
+
 func TestPostgresLifecycleStagePoolRechecksSelectedPortAndHealth(t *testing.T) {
 	for _, change := range []string{"port", "health", "disabled", "referenced"} {
 		t.Run(change, func(t *testing.T) {

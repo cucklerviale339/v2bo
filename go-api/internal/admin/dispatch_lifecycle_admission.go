@@ -165,7 +165,8 @@ ORDER BY (g.id <= $1),g.id LIMIT $2`, cursor, investigationAdmissionBatchSize)
 				if e != nil {
 					return e
 				}
-				pool, e := s.lifecyclePool(ctx, tx, root, refs, 1)
+				candidate := dispatchSplitCandidate{ID: root.MonitorID}
+				pool, e := s.dispatchSplitPoolLimit(ctx, tx, refs, candidate, false, nil, 1)
 				if e != nil {
 					return e
 				}
@@ -180,7 +181,7 @@ ORDER BY (g.id <= $1),g.id LIMIT $2`, cursor, investigationAdmissionBatchSize)
 					return e
 				}
 				target.Host = pool[0].IP
-				selected, e := s.dispatchSplitPoolLimit(ctx, tx, refs, dispatchSplitCandidate{ID: root.MonitorID}, true, pool, 1)
+				selected, e := s.dispatchSplitPoolLimit(ctx, tx, refs, candidate, true, pool, 1)
 				if e != nil {
 					return e
 				}
