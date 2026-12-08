@@ -32,6 +32,7 @@ var DispatchInvestigationSchema = append([]string{
 	// the administrator enables it. Retained evidence is imported by the worker,
 	// never by inferring health from an old group creation date.
 	`ALTER TABLE v2_dispatch_investigation_settings ADD COLUMN IF NOT EXISTS lifecycle_enabled BOOLEAN NOT NULL DEFAULT FALSE, ADD COLUMN IF NOT EXISTS lifecycle_started_at BIGINT NOT NULL DEFAULT 0`,
+	`ALTER TABLE v2_dispatch_investigation_settings ADD COLUMN IF NOT EXISTS promotion_paused BOOLEAN NOT NULL DEFAULT FALSE`,
 	`ALTER TABLE v2_dispatch_investigation_group ADD COLUMN IF NOT EXISTS route_scope TEXT NOT NULL DEFAULT 'business' CHECK(route_scope IN('business','global')), ADD COLUMN IF NOT EXISTS lifecycle_role TEXT NOT NULL DEFAULT 'ordinary' CHECK(lifecycle_role IN('ordinary','whitelist','review')), ADD COLUMN IF NOT EXISTS normal_since BIGINT NOT NULL DEFAULT 0, ADD COLUMN IF NOT EXISTS normal_checkpoints JSONB NOT NULL DEFAULT '{}', ADD COLUMN IF NOT EXISTS policy TEXT NOT NULL DEFAULT 'smart' CHECK(policy IN('smart','failover','fixed'))`,
 	`ALTER TABLE v2_dispatch_investigation_group ADD COLUMN IF NOT EXISTS roster_frozen BOOLEAN NOT NULL DEFAULT FALSE`,
 	`ALTER TABLE v2_dispatch_investigation_group ADD COLUMN IF NOT EXISTS ordinary_host TEXT NOT NULL DEFAULT '', ADD COLUMN IF NOT EXISTS ordinary_address_group_id BIGINT NOT NULL DEFAULT 0`,

@@ -20,6 +20,7 @@ import (
 type InvestigationSettings struct {
 	Enabled             bool   `json:"enabled"`
 	LifecycleEnabled    bool   `json:"lifecycle_enabled"`
+	PromotionPaused     *bool  `json:"promotion_paused"`
 	LifecycleStartedAt  int64  `json:"lifecycle_started_at"`
 	Scope               string `json:"scope"`
 	Revision            int64  `json:"revision"`
@@ -172,11 +173,11 @@ func readInvestigationSettings(ctx context.Context, q interface {
 	QueryRowContext(context.Context, string, ...any) *sql.Row
 }, lock bool) (InvestigationSettings, error) {
 	var v InvestigationSettings
-	query := `SELECT enabled,scope,revision,armed_at,entry_window_minutes,global_window_minutes,global_max,lifecycle_enabled,lifecycle_started_at FROM v2_dispatch_investigation_settings WHERE id=1`
+	query := `SELECT enabled,scope,revision,armed_at,entry_window_minutes,global_window_minutes,global_max,lifecycle_enabled,lifecycle_started_at,promotion_paused FROM v2_dispatch_investigation_settings WHERE id=1`
 	if lock {
 		query += ` FOR UPDATE`
 	}
-	err := q.QueryRowContext(ctx, query).Scan(&v.Enabled, &v.Scope, &v.Revision, &v.ArmedAt, &v.EntryWindowMinutes, &v.GlobalWindowMinutes, &v.GlobalMax, &v.LifecycleEnabled, &v.LifecycleStartedAt)
+	err := q.QueryRowContext(ctx, query).Scan(&v.Enabled, &v.Scope, &v.Revision, &v.ArmedAt, &v.EntryWindowMinutes, &v.GlobalWindowMinutes, &v.GlobalMax, &v.LifecycleEnabled, &v.LifecycleStartedAt, &v.PromotionPaused)
 	return v, err
 }
 func readInvestigationGroups(ctx context.Context, q dispatchQueryer, active bool) ([]InvestigationGroup, error) {
@@ -458,6 +459,9 @@ func (s *DBService) SaveInvestigation(ctx context.Context, v InvestigationSettin
 	if v.Scope == "" {
 		v.Scope = current.Scope
 	}
+	if v.PromotionPaused == nil {
+		v.PromotionPaused = current.PromotionPaused
+	}
 	now := time.Now().Unix()
 	armed := current.ArmedAt
 	if current.Enabled != v.Enabled || current.Scope != v.Scope {
@@ -467,7 +471,7 @@ func (s *DBService) SaveInvestigation(ctx context.Context, v InvestigationSettin
 	if v.LifecycleEnabled && (!current.LifecycleEnabled || !current.Enabled && v.Enabled) {
 		lifecycleStarted = now
 	}
-	if _, err = tx.ExecContext(ctx, `UPDATE v2_dispatch_investigation_settings SET enabled=$1,entry_window_minutes=$2,global_window_minutes=$3,global_max=$4,armed_at=$5,scope=$6,revision=revision+1,lifecycle_enabled=$7,lifecycle_started_at=$8 WHERE id=1`, v.Enabled, v.EntryWindowMinutes, v.GlobalWindowMinutes, v.GlobalMax, armed, v.Scope, v.LifecycleEnabled, lifecycleStarted); err != nil {
+	if _, err = tx.ExecContext(ctx, `UPDATE v2_dispatch_investigation_settings SET enabled=$1,entry_window_minutes=$2,global_window_minutes=$3,global_max=$4,armed_at=$5,scope=$6,revision=revision+1,lifecycle_enabled=$7,lifecycle_started_at=$8,promotion_paused=$9 WHERE id=1`, v.Enabled, v.EntryWindowMinutes, v.GlobalWindowMinutes, v.GlobalMax, armed, v.Scope, v.LifecycleEnabled, lifecycleStarted, v.PromotionPaused); err != nil {
 		return err
 	}
 	if current.Enabled != v.Enabled || current.Scope != v.Scope {

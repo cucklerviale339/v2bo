@@ -132,6 +132,31 @@ func TestPostgresLifecycleTwoStagesPreserveNodeScopeAndReceipts(t *testing.T) {
 	}
 }
 
+func TestPostgresLifecyclePromotionPauseKeepsObservation(t *testing.T) {
+	f := newInvestigationIntegration(t)
+	f.enableLifecycle()
+	f.pool("192.0.2.211", "192.0.2.212")
+	g := f.readyToPromote(f.group("range.example"), []int64{11, 12})
+	settings, err := readInvestigationSettings(f.ctx, f.db, false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	paused := true
+	settings.PromotionPaused = &paused
+	if err := f.s.SaveInvestigation(f.ctx, settings); err != nil {
+		t.Fatal(err)
+	}
+	f.execProcess(g.ID)
+	if g = f.group(g.Host); g.Reason != "正常观察中，自动晋级已暂停" || g.NormalSince == 0 {
+		t.Fatal("pause must retain observation and prevent promotion", g)
+	}
+	for _, group := range f.groups() {
+		if group.LifecycleRole != "ordinary" {
+			t.Fatal("automatic promotion ran while paused", group)
+		}
+	}
+}
+
 func TestPostgresLifecycleIndividualBoundariesAndSharedEntrance(t *testing.T) {
 	f := newInvestigationIntegration(t)
 	f.enableLifecycle()
@@ -334,12 +359,16 @@ func TestPostgresLifecycleNewStagesAdoptPoolDetectionPort(t *testing.T) {
 }
 
 func TestPostgresLifecycleFaultSplittingStillRequiresSamePort(t *testing.T) {
-	for _, policy := range []string{"smart", "failover"} {
-		t.Run(policy, func(t *testing.T) {
+	for _, tc := range []struct {
+		policy string
+		paused bool
+	}{{"smart", false}, {"failover", false}, {"smart", true}} {
+		t.Run(fmt.Sprintf("%s/paused=%t", tc.policy, tc.paused), func(t *testing.T) {
 			f := newInvestigationIntegration(t)
 			f.enableLifecycle()
+			f.exec(`UPDATE v2_dispatch_investigation_settings SET promotion_paused=$1`, tc.paused)
 			g := f.group("range.example")
-			f.exec(`UPDATE v2_dispatch_investigation_group SET policy=$2 WHERE id=$1`, g.ID, policy)
+			f.exec(`UPDATE v2_dispatch_investigation_group SET policy=$2 WHERE id=$1`, g.ID, tc.policy)
 			f.poolAtPort(23135, "192.0.2.211", "192.0.2.212")
 			f.outage(g, []int64{11, 12})
 			before := f.snapshot("v2_dispatch_investigation_member")
