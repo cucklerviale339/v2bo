@@ -17,9 +17,9 @@ func (transport ipTestTransport) RoundTrip(request *http.Request) (*http.Respons
 	return transport(request)
 }
 
-func fixtureIPLookup(t *testing.T, body string, status int, calls *atomic.Int64) ipLookup {
+func fixtureIPLookup(t *testing.T, body string, status int, calls *atomic.Int64) *ipLookup {
 	t.Helper()
-	return ipLookup{client: &http.Client{Transport: ipTestTransport(func(request *http.Request) (*http.Response, error) {
+	return &ipLookup{client: &http.Client{Transport: ipTestTransport(func(request *http.Request) (*http.Response, error) {
 		calls.Add(1)
 		if strings.Contains(request.URL.RawQuery, "token") || request.Header.Get("Authorization") != "" {
 			t.Error("credential sent to provider")
@@ -30,6 +30,49 @@ func fixtureIPLookup(t *testing.T, body string, status int, calls *atomic.Int64)
 		}
 		return &http.Response{StatusCode: status, Header: http.Header{"Retry-After": []string{"120"}}, Body: io.NopCloser(strings.NewReader(responseBody))}, nil
 	})}}
+}
+
+func TestIPLookupGeoRateLimitLeavesQueueAvailable(t *testing.T) {
+	var geoCalls, primaryCalls int
+	lookup := &ipLookup{client: &http.Client{Transport: ipTestTransport(func(request *http.Request) (*http.Response, error) {
+		if request.URL.Host == "ipwho.is" {
+			geoCalls++
+			return &http.Response{
+				StatusCode: http.StatusTooManyRequests, Header: http.Header{"Retry-After": []string{"3600"}},
+				Body: io.NopCloser(strings.NewReader("{}")),
+			}, nil
+		}
+		primaryCalls++
+		address := strings.TrimPrefix(request.URL.Path, "/json/")
+		primary := `{"status":"success","query":"` + address + `","country":"Hong Kong","countryCode":"HK","as":"AS32135 SAKURA LTD.","isp":"Sakura Ltd.","hosting":false,"proxy":false,"mobile":false}`
+		return &http.Response{StatusCode: http.StatusOK, Body: io.NopCloser(strings.NewReader(primary))}, nil
+	})}}
+	for i, address := range []string{"8.8.8.8", "1.1.1.1"} {
+		now := int64(100 + 3*i)
+		profile, delay := lookup.resolve(context.Background(), address, now)
+		if delay != 0 || profile.GeoState != "ok" || profile.RiskState != "ok" ||
+			profile.CountryCode != "HK" || profile.ASN != 32135 || profile.ExpiresAt != now+86400 {
+			t.Fatalf("geography outage stalled or lost a complete profile: %+v, delay %d", profile, delay)
+		}
+	}
+	if geoCalls != 1 || primaryCalls != 2 {
+		t.Fatalf("provider calls during cooldown: %d geo, %d primary", geoCalls, primaryCalls)
+	}
+}
+
+func TestIPLookupHonorsRiskProviderQuota(t *testing.T) {
+	lookup := &ipLookup{client: &http.Client{Transport: ipTestTransport(func(*http.Request) (*http.Response, error) {
+		header := http.Header{}
+		header.Set("X-Rl", "0")
+		header.Set("X-Ttl", "29")
+		body := `{"status":"success","query":"8.8.8.8","countryCode":"US","as":"AS15169 Google","hosting":true,"proxy":false}`
+		return &http.Response{StatusCode: http.StatusOK, Header: header, Body: io.NopCloser(strings.NewReader(body))}, nil
+	})}}
+	lookup.geoRetryAt.Store(200)
+	profile, delay := lookup.resolve(context.Background(), "8.8.8.8", 100)
+	if profile.GeoState != "ok" || profile.RiskState != "ok" || delay != 29 {
+		t.Fatalf("expected complete cached result and quota cooldown: %+v, delay %d", profile, delay)
+	}
 }
 
 func TestIPLookupPrivateAddressesNeverLeaveServer(t *testing.T) {

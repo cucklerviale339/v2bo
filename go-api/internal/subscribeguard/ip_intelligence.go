@@ -10,6 +10,7 @@ import (
 	"net/netip"
 	"strconv"
 	"strings"
+	"sync/atomic"
 	"time"
 )
 
@@ -71,13 +72,16 @@ func publicLookupIP(value string) (string, bool) {
 	return address.String(), true
 }
 
-type ipLookup struct{ client *http.Client }
-
-func newIPLookup() ipLookup {
-	return ipLookup{client: &http.Client{Timeout: 5 * time.Second, CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }}}
+type ipLookup struct {
+	client     *http.Client
+	geoRetryAt atomic.Int64
 }
 
-func (lookup ipLookup) get(ctx context.Context, url string, target any) (int64, error) {
+func newIPLookup() *ipLookup {
+	return &ipLookup{client: &http.Client{Timeout: 5 * time.Second, CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }}}
+}
+
+func (lookup *ipLookup) get(ctx context.Context, url string, target any) (int64, error) {
 	request, err := http.NewRequestWithContext(ctx, http.MethodGet, url, nil)
 	if err != nil {
 		return 0, err
@@ -86,33 +90,74 @@ func (lookup ipLookup) get(ctx context.Context, url string, target any) (int64, 
 	request.Header.Set("User-Agent", "Forest-Subscription-IP-Monitor/1.0")
 	response, err := lookup.client.Do(request)
 	if err != nil {
-		return 60, errors.New("IP provider unavailable")
+		return 0, errors.New("IP provider unavailable")
 	}
 	defer response.Body.Close()
+	ttl, _ := strconv.ParseInt(response.Header.Get("X-Ttl"), 10, 64)
 	if response.StatusCode == http.StatusTooManyRequests {
 		delay, _ := strconv.ParseInt(response.Header.Get("Retry-After"), 10, 64)
-		return max(60, min(delay, 3600)), errors.New("IP provider rate limited")
+		return min(max(60, delay, ttl), 3600), errors.New("IP provider rate limited")
+	}
+	var delay int64
+	if response.Header.Get("X-Rl") == "0" {
+		delay = min(max(ttl, 0), 3600)
 	}
 	if response.StatusCode != http.StatusOK {
-		return 60, errors.New("IP provider rejected request")
+		return delay, errors.New("IP provider rejected request")
 	}
 	body, err := io.ReadAll(io.LimitReader(response.Body, 65537))
 	if err != nil || len(body) > 65536 {
-		return 60, errors.New("IP provider response invalid")
+		return delay, errors.New("IP provider response invalid")
 	}
 	if err := json.Unmarshal(body, target); err != nil {
-		return 60, errors.New("IP provider response invalid")
+		return delay, errors.New("IP provider response invalid")
 	}
-	return 0, nil
+	return delay, nil
 }
 
-func (lookup ipLookup) resolve(ctx context.Context, ip string, now int64) (IPIntelligence, int64) {
+func (lookup *ipLookup) resolve(ctx context.Context, ip string, now int64) (IPIntelligence, int64) {
 	profile := IPIntelligence{IP: ip, GeoState: "unavailable", RiskState: "unavailable", CheckedAt: now, ExpiresAt: now + 3600}
 	address, public := publicLookupIP(ip)
 	if !public {
 		profile.GeoState, profile.RiskState, profile.ExpiresAt = "non_public", "non_public", now+86400
 		return profile, 0
 	}
+	if now >= lookup.geoRetryAt.Load() {
+		lookup.fillGeography(ctx, address, now, &profile)
+	}
+	var primary struct {
+		Status  string `json:"status"`
+		IP      string `json:"query"`
+		Country string `json:"country"`
+		Code    string `json:"countryCode"`
+		AS      string `json:"as"`
+		ISP     string `json:"isp"`
+		Hosting *bool  `json:"hosting"`
+		Proxy   *bool  `json:"proxy"`
+		Mobile  *bool  `json:"mobile"`
+	}
+	delay, err := lookup.get(ctx, "http://ip-api.com/json/"+address+"?fields=status,query,country,countryCode,as,isp,proxy,hosting,mobile", &primary)
+	if err == nil && primary.Status == "success" && sameLookupIP(primary.IP, address) {
+		if profile.GeoState != "ok" {
+			as, _, _ := strings.Cut(strings.TrimSpace(primary.AS), " ")
+			if suffix, ok := strings.CutPrefix(as, "AS"); ok {
+				if asn, err := strconv.ParseUint(suffix, 10, 32); err == nil {
+					profile.setGeography(primary.Country, primary.Code, primary.ISP, int64(asn))
+				}
+			}
+		}
+		profile.Hosting, profile.Proxy, profile.Mobile = primary.Hosting, primary.Proxy, primary.Mobile
+		if primary.Hosting != nil && primary.Proxy != nil {
+			profile.RiskState = "ok"
+		}
+	}
+	if profile.GeoState == "ok" && profile.RiskState == "ok" {
+		profile.ExpiresAt = now + 86400
+	}
+	return profile, delay
+}
+
+func (lookup *ipLookup) fillGeography(ctx context.Context, address string, now int64, profile *IPIntelligence) {
 	var geo struct {
 		IP         string `json:"ip"`
 		Success    bool   `json:"success"`
@@ -125,30 +170,22 @@ func (lookup ipLookup) resolve(ctx context.Context, ip string, now int64) (IPInt
 		} `json:"connection"`
 	}
 	delay, err := lookup.get(ctx, "https://ipwho.is/"+address+"?lang=zh-CN", &geo)
-	if err == nil && geo.Success && sameLookupIP(geo.IP, address) && validCountryCode(geo.Code) && geo.Connection.ASN > 0 && geo.Connection.ASN <= 4294967295 {
-		profile.GeoState, profile.ASN, profile.CountryCode = "ok", geo.Connection.ASN, strings.ToUpper(geo.Code)
-		profile.Country, profile.Network = cleanIPField(geo.Country), cleanIPField(geo.Connection.ISP)
-	}
-	var risk struct {
-		Status  string `json:"status"`
-		IP      string `json:"query"`
-		Hosting *bool  `json:"hosting"`
-		Proxy   *bool  `json:"proxy"`
-		Mobile  *bool  `json:"mobile"`
-	}
-	riskDelay, riskErr := lookup.get(ctx, "http://ip-api.com/json/"+address+"?fields=status,query,proxy,hosting,mobile", &risk)
-	if riskErr == nil && risk.Status == "success" && sameLookupIP(risk.IP, address) {
-		profile.Hosting, profile.Proxy, profile.Mobile = risk.Hosting, risk.Proxy, risk.Mobile
-		if risk.Hosting != nil && risk.Proxy != nil {
-			profile.RiskState = "ok"
-		}
-	}
-	if profile.GeoState == "ok" && profile.RiskState == "ok" {
-		profile.ExpiresAt = now + 86400
-	} else {
+	if err != nil {
 		delay = max(delay, 60)
 	}
-	return profile, max(delay, riskDelay)
+	if delay > 0 {
+		lookup.geoRetryAt.Store(now + delay)
+	}
+	if err == nil && geo.Success && sameLookupIP(geo.IP, address) {
+		profile.setGeography(geo.Country, geo.Code, geo.Connection.ISP, geo.Connection.ASN)
+	}
+}
+
+func (profile *IPIntelligence) setGeography(country, code, network string, asn int64) {
+	if validCountryCode(code) && asn > 0 && asn <= 4294967295 {
+		profile.GeoState, profile.ASN, profile.CountryCode = "ok", asn, strings.ToUpper(code)
+		profile.Country, profile.Network = cleanIPField(country), cleanIPField(network)
+	}
 }
 
 func sameLookupIP(value, expected string) bool {
@@ -166,7 +203,7 @@ func cleanIPField(value string) string {
 	return string(letters[:min(len(letters), 160)])
 }
 
-func (store *Store) enrichNextIP(ctx context.Context, lookup ipLookup, now int64) error {
+func (store *Store) enrichNextIP(ctx context.Context, lookup *ipLookup, now int64) error {
 	tx, err := store.db.BeginTx(ctx, nil)
 	if err != nil {
 		return err

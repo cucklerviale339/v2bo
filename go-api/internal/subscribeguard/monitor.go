@@ -167,8 +167,8 @@ func (store *Store) MonitoringStatus(ctx context.Context) (MonitorStatus, error)
 	err := store.db.QueryRowContext(ctx, `SELECT ip_enabled,revision,snapshot_at FROM v2_subscribe_monitor_control WHERE id=1`).Scan(&status.Enabled, &status.Revision, &status.SnapshotAt)
 	if err == nil {
 		err = store.db.QueryRowContext(ctx, `SELECT COUNT(*),
-COUNT(*) FILTER (WHERE profile='{}'::jsonb OR (profile->>'expires_at')::bigint <= $1),
-COUNT(*) FILTER (WHERE profile->>'geo_state'='unavailable' OR profile->>'risk_state'='unavailable'),
+COUNT(*) FILTER (WHERE last_seen>$1::bigint-86400 AND (profile='{}'::jsonb OR (profile->>'expires_at')::bigint <= $1)),
+COUNT(*) FILTER (WHERE last_seen>$1::bigint-86400 AND (profile->>'geo_state'='unavailable' OR profile->>'risk_state'='unavailable')),
 COUNT(*) FILTER (WHERE profile->>'geo_state'='ok' AND (profile->>'expires_at')::bigint>$1),
 COUNT(*) FILTER (WHERE profile->>'risk_state'='ok' AND (profile->>'expires_at')::bigint>$1),
 COALESCE(MAX((profile->>'checked_at')::bigint),0) FROM v2_subscribe_ip_intelligence`, time.Now().Unix()).Scan(&status.Cached, &status.Pending, &status.Failed, &status.GeoReady, &status.RiskReady, &status.LastChecked)

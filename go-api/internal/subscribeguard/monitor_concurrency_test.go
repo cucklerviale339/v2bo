@@ -149,7 +149,7 @@ func testIPLeaseRetry(t *testing.T, db *sql.DB, store *Store) {
 	defer releaseOnce.Do(func() { close(release) })
 	var calls atomic.Int64
 	fixture := fixtureIPLookup(t, `{"status":"success","query":"8.8.8.8","hosting":true,"proxy":false}`, 200, &calls)
-	lookup := ipLookup{client: &http.Client{Transport: ipTestTransport(func(request *http.Request) (*http.Response, error) {
+	lookup := &ipLookup{client: &http.Client{Transport: ipTestTransport(func(request *http.Request) (*http.Response, error) {
 		startedOnce.Do(func() { close(started) })
 		select {
 		case <-release:
