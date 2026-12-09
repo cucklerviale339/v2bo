@@ -9,6 +9,7 @@ import (
 	"sort"
 	"strconv"
 	"strings"
+	"time"
 
 	usersvc "forest/go-api/internal/user"
 )
@@ -19,23 +20,36 @@ type investigationMemberEdit struct {
 	ExpectedHosts  map[int64]map[string]bool
 }
 
+func editableFeedbackRoster(g InvestigationGroup) bool {
+	return g.RouteScope == "global" && g.LifecycleRole == "ordinary" && g.Kind != "confirmed" &&
+		g.ManualOnly && g.RosterFrozen && g.Policy == "fixed"
+}
+
 // Edits transfer only existing, effective business assignments. They cannot
 // turn a partial-node assignment into an all-node override. Removing a member
 // releases this group's assignments back to the original business selectors.
 func editInvestigationMembers(ctx context.Context, tx *sql.Tx, g InvestigationGroup, v *InvestigationEdit) (investigationMemberEdit, error) {
 	out := investigationMemberEdit{}
-	if v.UserIDs == nil {
+	feedback := editableFeedbackRoster(g)
+	if v.UserIDs == nil && (!feedback || v.Host == g.Host) {
 		return out, nil
 	}
-	if g.RouteScope != "business" || (g.LifecycleRole != "stable" && g.LifecycleRole != "whitelist") {
-		return out, splitEditInvalid("仅稳定组和老实人组支持编辑成员")
+	if !feedback && (g.RouteScope != "business" || (g.LifecycleRole != "stable" && g.LifecycleRole != "whitelist")) {
+		return out, splitEditInvalid("此分组不支持编辑成员")
 	}
-	if len(*v.UserIDs) == 0 || len(*v.UserIDs) > 20000 {
+	requested := g.UserIDs
+	if v.UserIDs != nil {
+		requested = *v.UserIDs
+	}
+	if len(requested) > 20000 || (!feedback && len(requested) == 0) {
+		if feedback {
+			return out, splitEditInvalid("最多可选择20000名成员")
+		}
 		return out, splitEditInvalid("请填写1至20000个具体用户ID，至少保留一名成员")
 	}
 	wanted := map[int64]bool{}
 	ids := []int64{}
-	for _, raw := range *v.UserIDs {
+	for _, raw := range requested {
 		id, err := strconv.ParseInt(strings.TrimSpace(raw), 10, 64)
 		if err != nil || id < 1 {
 			return out, splitEditInvalid("成员必须是具体用户ID，不支持ID范围")
@@ -50,7 +64,9 @@ func editInvestigationMembers(ctx context.Context, tx *sql.Tx, g InvestigationGr
 	for i, id := range ids {
 		normalized[i] = strconv.FormatInt(id, 10)
 	}
-	v.UserIDs = &normalized
+	if v.UserIDs != nil {
+		v.UserIDs = &normalized
+	}
 	if g.Kind == "confirmed" {
 		v.ManualOnly = true
 	}
@@ -71,6 +87,9 @@ func editInvestigationMembers(ctx context.Context, tx *sql.Tx, g InvestigationGr
 	}
 	if count != len(ids) {
 		return out, splitEditInvalid("成员中有不存在或已删除的用户")
+	}
+	if feedback {
+		return editFeedbackRoster(ctx, tx, g, v.Host, ids, wanted)
 	}
 	base, err := usersvc.DispatchEntriesBeforeInvestigationFrom(ctx, tx)
 	if err != nil {
@@ -157,25 +176,7 @@ func editInvestigationMembers(ctx context.Context, tx *sql.Tx, g InvestigationGr
 	for id := range wanted {
 		out.ExpectedHosts[id] = map[string]bool{}
 	}
-	byUser := map[int64][]usersvc.InvestigationAssignment{}
-	for _, a := range expectedAssignments {
-		byUser[a.UserID] = append(byUser[a.UserID], a)
-	}
-	for id, hosts := range out.ExpectedHosts {
-		for _, entry := range base {
-			if !usersvc.DispatchEntryContains(entry, id) {
-				continue
-			}
-			host := entry.Host
-			for _, a := range byUser[id] {
-				if a.OriginHost == "*" || a.OriginHost == entry.Host {
-					host = a.Host
-					break
-				}
-			}
-			hosts[host] = true
-		}
-	}
+	projectInvestigationMemberHosts(base, expectedAssignments, out.ExpectedHosts)
 	// Reset only entrants' personal clocks. Existing members keep their earned
 	// days; a returning member cannot reuse a receipt from a previous admission.
 	if _, err = tx.ExecContext(ctx, `DELETE FROM v2_dispatch_stability_receipt d USING v2_dispatch_investigation_member m WHERE m.group_id=$1 AND m.user_id NOT IN(SELECT value::bigint FROM jsonb_array_elements_text($2::jsonb)) AND d.origin_host=m.origin_host AND d.user_id=m.user_id`, g.ID, string(rawIDs)); err != nil {
@@ -212,6 +213,96 @@ func editInvestigationMembers(ctx context.Context, tx *sql.Tx, g InvestigationGr
 		}
 	}
 	return out, nil
+}
+
+func editFeedbackRoster(ctx context.Context, tx *sql.Tx, g InvestigationGroup, host string, ids []int64, wanted map[int64]bool) (investigationMemberEdit, error) {
+	out := investigationMemberEdit{ExpectedHosts: map[int64]map[string]bool{}}
+	existing := map[int64]bool{}
+	for _, id := range investigationGroupIDs(g) {
+		existing[id] = true
+		if !wanted[id] {
+			out.Removed = append(out.Removed, id)
+			out.ExpectedHosts[id] = map[string]bool{}
+		}
+	}
+	for _, id := range ids {
+		if !existing[id] {
+			out.Added = append(out.Added, id)
+		}
+		if !existing[id] || host != g.Host {
+			out.ExpectedHosts[id] = map[string]bool{}
+		}
+	}
+	out.Changed = len(out.Added)+len(out.Removed) > 0
+	if !out.Changed && host == g.Host {
+		return out, nil
+	}
+
+	now := time.Now().Unix()
+	if len(out.Added) > 0 {
+		added, _ := json.Marshal(out.Added)
+		var userID, groupID int64
+		err := tx.QueryRowContext(ctx, `SELECT user_id,group_id FROM v2_dispatch_global_member
+			WHERE user_id IN(SELECT value::bigint FROM jsonb_array_elements_text($1::jsonb)) ORDER BY user_id LIMIT 1`, string(added)).Scan(&userID, &groupID)
+		if err == nil {
+			return out, splitEditInvalid(fmt.Sprintf("用户%d已在全站分组 #%d，请先移出原分组", userID, groupID))
+		}
+		if err != sql.ErrNoRows {
+			return out, err
+		}
+		if _, err = tx.ExecContext(ctx, `INSERT INTO v2_dispatch_global_member(user_id,group_id,joined_at)
+			SELECT value::bigint,$2,$3 FROM jsonb_array_elements_text($1::jsonb)`, string(added), g.ID, now); err != nil {
+			return out, err
+		}
+	}
+	if len(out.Removed) > 0 {
+		removed, _ := json.Marshal(out.Removed)
+		if _, err := tx.ExecContext(ctx, `DELETE FROM v2_dispatch_global_member WHERE group_id=$1
+			AND user_id IN(SELECT value::bigint FROM jsonb_array_elements_text($2::jsonb))`, g.ID, string(removed)); err != nil {
+			return out, err
+		}
+		if err := resetReleasedInvestigationBusinessGroups(ctx, tx, string(removed), now); err != nil {
+			return out, err
+		}
+	}
+
+	base, err := usersvc.DispatchEntriesBeforeInvestigationFrom(ctx, tx)
+	if err != nil {
+		return out, err
+	}
+	assignments, err := usersvc.LoadInvestigationAssignments(ctx, tx, 0)
+	if err != nil {
+		return out, err
+	}
+	for i := range assignments {
+		if assignments[i].GroupID == g.ID {
+			assignments[i].Host = host
+		}
+	}
+	projectInvestigationMemberHosts(base, assignments, out.ExpectedHosts)
+	return out, nil
+}
+
+func projectInvestigationMemberHosts(base []usersvc.DispatchEntry, assignments []usersvc.InvestigationAssignment, expected map[int64]map[string]bool) {
+	byUser := map[int64][]usersvc.InvestigationAssignment{}
+	for _, a := range assignments {
+		byUser[a.UserID] = append(byUser[a.UserID], a)
+	}
+	for id, hosts := range expected {
+		for _, entry := range base {
+			if !usersvc.DispatchEntryContains(entry, id) {
+				continue
+			}
+			host := entry.Host
+			for _, a := range byUser[id] {
+				if a.OriginHost == "*" || a.OriginHost == entry.Host {
+					host = a.Host
+					break
+				}
+			}
+			hosts[host] = true
+		}
+	}
 }
 
 func verifyInvestigationMemberEdit(before, after []usersvc.DispatchEntry, expected map[int64]map[string]bool) error {

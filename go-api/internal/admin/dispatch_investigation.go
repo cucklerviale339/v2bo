@@ -31,6 +31,7 @@ type InvestigationSettings struct {
 	GlobalMax                int64  `json:"global_max"`
 }
 type InvestigationGroup struct {
+	ManualRosterUserIDs      *[]string                   `json:"manual_roster_user_ids,omitempty"`
 	ID                       int64                       `json:"id"`
 	RootID                   int64                       `json:"root_id"`
 	ParentID                 int64                       `json:"parent_id"`
@@ -195,7 +196,10 @@ SELECT m.group_id,jsonb_agg(m.user_id::text ORDER BY m.user_id) AS ids
 FROM selected g JOIN (SELECT m.group_id,m.user_id FROM v2_dispatch_investigation_member m JOIN selected sg ON sg.id=m.group_id AND sg.route_scope='business'
 UNION SELECT w.group_id,w.user_id FROM v2_dispatch_global_member w) m ON m.group_id=g.id JOIN v2_user u ON u.id=m.user_id GROUP BY m.group_id)
 SELECT g.id,g.root_id,g.parent_id,g.legacy_root_id,g.name,g.kind,g.host,g.monitor_id,g.active,g.manual_only,g.revision,g.generation,g.epoch_at,g.ready_at,g.config_key,g.reason,g.no_pull_count,COALESCE(c.confirmed_at,0),COALESCE(r.ids,'[]'::jsonb),g.route_scope,g.lifecycle_role,g.policy,g.normal_since,g.normal_checkpoints,
-(SELECT COALESCE(jsonb_agg(DISTINCT d.user_id::text),'[]'::jsonb) FROM v2_dispatch_investigation_delivery d JOIN v2_user u ON u.id=d.user_id WHERE d.group_id=g.id AND d.generation=g.generation),g.roster_frozen,g.normal_history_imported,g.observation_repair_pending,g.confirmation_proof,
+(SELECT COALESCE(jsonb_agg(DISTINCT d.user_id::text),'[]'::jsonb) FROM v2_dispatch_investigation_delivery d JOIN v2_user u ON u.id=d.user_id
+ WHERE d.group_id=g.id AND d.generation=g.generation AND
+ (g.route_scope<>'global' OR EXISTS(SELECT 1 FROM v2_dispatch_global_member w WHERE w.user_id=d.user_id AND w.group_id=g.id AND d.delivered_at>=w.joined_at))),
+g.roster_frozen,g.normal_history_imported,g.observation_repair_pending,g.confirmation_proof,
 (SELECT COALESCE(jsonb_agg(DISTINCT m.user_id::text),'[]') FROM v2_dispatch_investigation_member m WHERE m.group_id=g.id AND `+investigationRiskBlocked+`),
 (SELECT COALESCE(jsonb_agg(DISTINCT m.user_id::text),'[]') FROM v2_dispatch_investigation_member m WHERE m.group_id=g.id AND `+investigationPromotionHold+`),g.ordinary_host,g.ordinary_address_group_id,g.ordinary_entry_revision
 FROM selected g LEFT JOIN roster r ON r.group_id=g.id LEFT JOIN v2_dispatch_investigation_confirmation c ON c.group_id=g.id AND c.generation=g.generation ORDER BY g.id`, args...)
@@ -277,7 +281,7 @@ func (s *DBService) GetInvestigationCategory(ctx context.Context, page int64, ca
 	if err != nil {
 		return out, err
 	}
-	out.Groups = currentInvestigationGroups(out.Groups, members)
+	out.Groups = projectInvestigationGroups(out.Groups, members, true)
 	if out.SiteValidSubscriptionCount, err = loadInvestigationMemberCounts(ctx, s.db, out.Groups, time.Now().Unix()); err != nil {
 		return out, err
 	}
@@ -384,15 +388,25 @@ GROUP BY r.group_id`, string(raw))
 // Visibility follows current dispatch ownership. Do not alter stored groups
 // or assignments when a node/rule is temporarily disabled or reconfigured.
 func currentInvestigationGroups(groups []InvestigationGroup, members map[int64]usersvc.InvestigationMembers) []InvestigationGroup {
+	return projectInvestigationGroups(groups, members, false)
+}
+
+func projectInvestigationGroups(groups []InvestigationGroup, members map[int64]usersvc.InvestigationMembers, showManualRosters bool) []InvestigationGroup {
 	visible := make([]InvestigationGroup, 0, len(groups))
 	for _, g := range groups {
-		if members[g.ID].Host != g.Host {
+		showRoster := showManualRosters && editableFeedbackRoster(g)
+		actual := members[g.ID]
+		if actual.Host != g.Host && !showRoster {
 			continue
+		}
+		if showRoster {
+			roster := g.UserIDs
+			g.ManualRosterUserIDs = &roster
 		}
 		ids := []string{}
 		var excluded []string
 		for _, id := range investigationGroupIDs(g) {
-			if members[g.ID].IDs[id] {
+			if actual.Host == g.Host && actual.IDs[id] {
 				ids = append(ids, strconv.FormatInt(id, 10))
 			} else {
 				excluded = append(excluded, strconv.FormatInt(id, 10))
@@ -425,7 +439,7 @@ func currentInvestigationGroups(groups []InvestigationGroup, members map[int64]u
 				g.PromotionHoldCount++
 			}
 		}
-		if len(ids) > 0 {
+		if len(ids) > 0 || showRoster {
 			visible = append(visible, g)
 		}
 	}
@@ -907,6 +921,10 @@ func (s *DBService) EditInvestigation(ctx context.Context, v InvestigationEdit) 
 	if v.UserIDs == nil && investigationSingleManual(g) && !v.ManualOnly {
 		return splitEditInvalid("已确认实锤组只能人工操作")
 	}
+	feedbackRoster := editableFeedbackRoster(g)
+	if feedbackRoster && v.UserIDs != nil && (!v.ManualOnly || v.Policy != "fixed") {
+		return splitEditInvalid("编辑手动反馈成员时，请保留仅人工操作和固定下发")
+	}
 	if err = lockInvestigationAddresses(ctx, tx); err != nil {
 		return err
 	}
@@ -933,10 +951,12 @@ func (s *DBService) EditInvestigation(ctx context.Context, v InvestigationEdit) 
 		return err
 	}
 	current := currentInvestigationGroups([]InvestigationGroup{g}, members)
-	if len(current) == 0 {
-		return splitEditInvalid("分组已不参与当前下发")
+	if !feedbackRoster {
+		if len(current) == 0 {
+			return splitEditInvalid("分组已不参与当前下发")
+		}
+		g = current[0]
 	}
-	g = current[0]
 	if v.UserIDs == nil && investigationSingleManual(g) && !v.ManualOnly {
 		return splitEditInvalid("已确认实锤组只能人工操作")
 	}
@@ -972,7 +992,7 @@ func (s *DBService) EditInvestigation(ctx context.Context, v InvestigationEdit) 
 	}
 	if _, err = tx.ExecContext(ctx, `UPDATE v2_dispatch_investigation_group SET name=$2,host=$3,monitor_id=$4,manual_only=$5,policy=$7,revision=revision+1,
 generation=generation+CASE WHEN host<>$3 OR $8 THEN 1 ELSE 0 END,epoch_at=CASE WHEN host<>$3 OR $8 THEN $6 ELSE epoch_at END,ready_at=CASE WHEN host<>$3 OR $8 THEN 0 ELSE ready_at END,config_key=CASE WHEN host<>$3 THEN '' ELSE config_key END,
-normal_since=CASE WHEN host<>$3 OR manual_only<>$5 OR policy<>$7 THEN 0 ELSE normal_since END,normal_checkpoints=CASE WHEN host<>$3 OR manual_only<>$5 OR policy<>$7 THEN '{}'::jsonb ELSE normal_checkpoints END,observation_repair_pending=CASE WHEN host<>$3 THEN FALSE ELSE observation_repair_pending END,reason=CASE WHEN host<>$3 OR $8 THEN '人工编辑后重新观察' ELSE reason END WHERE id=$1`, g.ID, v.Name, v.Host, monitor, v.ManualOnly, now, v.Policy, memberEdit.Changed); err != nil {
+normal_since=CASE WHEN host<>$3 OR manual_only<>$5 OR policy<>$7 THEN 0 ELSE normal_since END,normal_checkpoints=CASE WHEN host<>$3 OR manual_only<>$5 OR policy<>$7 THEN '{}'::jsonb ELSE normal_checkpoints END,observation_repair_pending=CASE WHEN host<>$3 THEN FALSE ELSE observation_repair_pending END,reason=CASE WHEN host<>$3 OR $8 THEN '人工编辑后重新观察' ELSE reason END WHERE id=$1`, g.ID, v.Name, v.Host, monitor, v.ManualOnly, now, v.Policy, memberEdit.Changed && !feedbackRoster); err != nil {
 		return err
 	}
 	if entry := v.OrdinaryEntry; entry != nil {

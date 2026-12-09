@@ -7,10 +7,12 @@ import '../styles/investigation.css';
 
 type Settings = { enabled: boolean; lifecycle_enabled: boolean; scope: 'all' | 'multi_range'; revision: number; entry_window_minutes: number; global_window_minutes: number; global_max: number };
 type OrdinaryEntry = { host: string; address_group_id: number };
-type Group = { id: number; root_id: number; parent_id: number; name: string; kind: string; host: string; monitor_id: number; manual_only: boolean; revision: number; reason: string; user_ids: string[]; no_pull_count: number; confirmed_at?: number; route_scope: 'business' | 'global'; lifecycle_role: 'ordinary' | 'stable' | 'whitelist' | 'review'; normal_since: number; normal_observed_at: number; member_count: number; valid_subscription_count: number; pulled_count: number; policy: 'smart' | 'failover' | 'fixed'; observation_repair_pending?: boolean; promotion_blocked_count?: number; promotion_hold_count?: number; confirmation_proof?: { version?: number; user_id?: number; first_failure_at?: number }; ordinary_entry?: OrdinaryEntry };
+type Group = { id: number; root_id: number; parent_id: number; name: string; kind: string; host: string; monitor_id: number; manual_only: boolean; revision: number; reason: string; user_ids: string[]; manual_roster_user_ids?: string[]; no_pull_count: number; confirmed_at?: number; route_scope: 'business' | 'global'; lifecycle_role: 'ordinary' | 'stable' | 'whitelist' | 'review'; normal_since: number; normal_observed_at: number; member_count: number; valid_subscription_count: number; pulled_count: number; policy: 'smart' | 'failover' | 'fixed'; observation_repair_pending?: boolean; promotion_blocked_count?: number; promotion_hold_count?: number; confirmation_proof?: { version?: number; user_id?: number; first_failure_at?: number }; ordinary_entry?: OrdinaryEntry };
 type AddressGroup = { id: number; name: string; enabled: number | boolean };
 type GroupEdit = Group & { member_ids: string[]; ordinary_host?: string; ordinary_address_group_id?: number };
-const canEditMembers = (g?: Group) => g?.route_scope === 'business' && (g.lifecycle_role === 'stable' || g.lifecycle_role === 'whitelist');
+const canEditOrdinaryEntry = (g?: Group) => g?.route_scope === 'business' && (g.lifecycle_role === 'stable' || g.lifecycle_role === 'whitelist');
+const canEditMembers = (g?: Group) => g?.manual_roster_user_ids !== undefined || canEditOrdinaryEntry(g);
+const editableMemberIDs = (g?: Group) => g?.manual_roster_user_ids ?? g?.user_ids ?? [];
 const parseMemberIDs = (value: string[] = []) => [...new Set(value.map(id => id.trim()).filter(Boolean))];
 type Event = { id: number; root_id: number; group_id: number; kind: string; first_failure_at: number; created_at: number; payload: { before?: Group; pulled_ids?: number[]; unpulled_ids?: number[]; recent_ids?: number[]; older_ids?: number[]; recent_window_minutes?: number; partitions?: { name?: string; group_id: number; user_ids: number[]; kind: string; host: string; merged_into?: number }[]; confirmation?: { version: number; user_id: number }; evidence?: { controls?: Record<string, string[]>; mode?: string; cutoff_source?: string; warnings?: string[] }; reason?: string; host?: string; user_ids?: number[]; after?: any } };
 type Monitor = DispatchMonitorStatusEntry & { id: number; host: string; check_port?: number };
@@ -114,7 +116,8 @@ export default function DispatchInvestigationPanel({ active = true }: { active?:
  const [filter, setFilter] = useState('all'), [releasing, setReleasing] = useState<Group>(), [releaseIDs, setReleaseIDs] = useState('');
  const [section, setSection] = useState('ordinary'), [searches, setSearches] = useState<Record<string, string>>({});
  const [historyCategory, setHistoryCategory] = useState('screening');
- const editingMemberCount = canEditMembers(editing) ? parseMemberIDs(editingMemberIDs ?? editing?.user_ids).length : editing?.user_ids.length || 0;
+ const editingManualRoster = editing?.manual_roster_user_ids !== undefined;
+ const editingMemberCount = canEditMembers(editing) ? parseMemberIDs(editingMemberIDs ?? editableMemberIDs(editing)).length : editing?.user_ids.length || 0;
  useEffect(() => { if (editing && singletonManual(editing, editingMemberCount)) editForm.setFieldValue('manual_only', true); }, [editing, editingMemberCount]);
  const stageGroups = (role: string) => groups.filter(g => g.lifecycle_role === role);
  const ordinaryGroups = groups.filter(g => g.lifecycle_role !== 'stable' && g.lifecycle_role !== 'whitelist');
@@ -125,13 +128,13 @@ export default function DispatchInvestigationPanel({ active = true }: { active?:
   setEditing(g);
   editForm.setFieldsValue({
    ...g,
-   member_ids: [...g.user_ids],
+   member_ids: [...editableMemberIDs(g)],
    manual_only: g.manual_only || singletonManual(g),
    ordinary_host: g.ordinary_entry?.host || '',
    ordinary_address_group_id: g.ordinary_entry?.address_group_id || undefined,
   });
  };
- const editingAddressGroupScope = editing?.id && canEditMembers(editing) ? editing.id : undefined;
+ const editingAddressGroupScope = editing?.id && canEditOrdinaryEntry(editing) ? editing.id : undefined;
  useEffect(() => {
   if (!editingAddressGroupScope) return;
   let current = true;
@@ -153,10 +156,10 @@ export default function DispatchInvestigationPanel({ active = true }: { active?:
    const [res, monitorRes] = await Promise.all([apiGet(endpoint, { page, category: historyCategory }), apiGet('/dns-failover/dispatch-entries', { include_deleted: true })]);
    if (seq !== generation.current) return;
    const data = unwrapData(res), nextMonitors = unwrapList(monitorRes) as Monitor[];
-   // Ordinary-entry groups are validated by the investigation response. Their
-   // old host may no longer appear in the current dispatch monitor inventory.
+   // The investigation response keeps editable manual rosters available even
+   // when they have no active recipients in the dispatch monitor inventory.
    const currentMonitorKeys = new Set(nextMonitors.filter(m => !m.deleted).map(m => `${m.id}:${m.host}`));
-   const isCurrent = (g: Group) => !!g.ordinary_entry || currentMonitorKeys.has(`${g.monitor_id}:${g.host}`);
+   const isCurrent = (g: Group) => g.manual_roster_user_ids !== undefined || !!g.ordinary_entry || currentMonitorKeys.has(`${g.monitor_id}:${g.host}`);
    const nextGroups = ((data.groups || []) as Group[]).filter(isCurrent);
    setSiteValidSubscriptions(data.site_valid_subscription_count);
    setSettings(data.settings); setGroups(nextGroups); setEvents(data.events || []); setTotal(data.total || 0); setMonitors(nextMonitors); setError(''); setWorkerError(data.worker_error || ''); setHistoryIssue(data.risk_history_issue);
@@ -180,7 +183,7 @@ export default function DispatchInvestigationPanel({ active = true }: { active?:
    const ordinaryEntryChanged = ordinaryHost !== (editing.ordinary_entry?.host || '')
     || addressGroupID !== (editing.ordinary_entry?.address_group_id || 0);
    const memberIDs = parseMemberIDs(values.member_ids);
-   const currentMembers = new Set(editing.user_ids);
+   const currentMembers = new Set(editableMemberIDs(editing));
    const membersChanged = memberIDs.length !== currentMembers.size || memberIDs.some(id => !currentMembers.has(id));
    await apiPut(endpoint + '/groups', {
     id: editing.id,
@@ -189,10 +192,8 @@ export default function DispatchInvestigationPanel({ active = true }: { active?:
     ...(!editing.ordinary_entry ? { host: values.host } : {}),
     manual_only: singletonManual(editing, editingMemberCount) || values.manual_only,
     policy: values.policy,
-    ...(canEditMembers(editing) ? {
-     ...(membersChanged ? { user_ids: memberIDs } : {}),
-     ...(ordinaryEntryChanged ? { ordinary_entry: { host: ordinaryHost, address_group_id: addressGroupID } } : {}),
-    } : {}),
+    ...(canEditMembers(editing) && membersChanged ? { user_ids: memberIDs } : {}),
+    ...(canEditOrdinaryEntry(editing) && ordinaryEntryChanged ? { ordinary_entry: { host: ordinaryHost, address_group_id: addressGroupID } } : {}),
    });
    setEditing(undefined);
    message.success('分组已保存');
@@ -273,24 +274,24 @@ export default function DispatchInvestigationPanel({ active = true }: { active?:
    { title: '拉取 / 未拉取', render: (_, e) => e.payload.pulled_ids ? `${e.payload.pulled_ids.length} / ${e.payload.unpulled_ids?.length || 0}` : '—' },
    { title: '处理后入口', render: (_, e) => e.payload.partitions?.map((p, i) => <div key={i}>#{p.group_id} · {p.kind === 'confirmed' && !(e.payload.confirmation?.version === 1 && p.user_ids.length === 1 && p.user_ids[0] === e.payload.confirmation.user_id) ? '单人待复核' : p.name || kindName[p.kind]} · {p.user_ids.length} 人 → {p.host}{p.merged_into ? '（归并）' : ''}</div>) || e.payload.host || '—' },
   ]} expandable={{ expandedRowRender: e => <div>{e.payload.evidence?.mode && <div>执行方式：{e.payload.evidence.mode === 'manual' ? '人工立即触发' : e.payload.evidence.mode === 'observation_repair' ? '历史观察组补发' : '自动触发'} · 截止依据：{({ established_incident: '已记录故障起点', first_observed_failure: '首次观察失败', manual_snapshot: '人工操作时点', original_unpulled_partition: '原筛选未拉取分支' } as Record<string, string>)[e.payload.evidence.cutoff_source || ''] || '—'}</div>}{e.payload.evidence?.warnings?.map((warning, i) => <div key={i}>{warning}</div>)}{e.payload.before && <div>原入口：{e.payload.before.host}</div>}{e.payload.user_ids && <div>相关用户 ID：{e.payload.user_ids.join(', ')}</div>}{e.payload.pulled_ids && <><div>已拉取 ID：{e.payload.pulled_ids.join(', ') || '无'}</div><div>未拉取 ID：{e.payload.unpulled_ids?.join(', ') || '无'}</div>{e.payload.recent_ids && <><div>120分钟内拉取 ID：{e.payload.recent_ids.join(', ') || '无'}</div><div>更早拉取 ID：{e.payload.older_ids?.join(', ') || '无'}</div></>}</>}{e.payload.evidence?.controls && Object.entries(e.payload.evidence.controls).map(([probe, hosts]) => <div key={probe}>探针 #{probe} · 正常对照：{hosts.join(', ')}</div>)}{e.payload.reason && <div>{e.payload.reason}</div>}</div> }} locale={{ emptyText: '暂无记录' }} />
-  <Modal open={!!editing} title={editing?.lifecycle_role === 'stable' ? '编辑稳定组' : editing?.lifecycle_role === 'whitelist' ? '编辑老实人组' : '编辑分组'} width={canEditMembers(editing) ? 960 : 520} onCancel={() => setEditing(undefined)} onOk={saveEdit} confirmLoading={saving} okText="保存" destroyOnClose>
+  <Modal open={!!editing} title={editingManualRoster ? `编辑${editing?.name}` : editing?.lifecycle_role === 'stable' ? '编辑稳定组' : editing?.lifecycle_role === 'whitelist' ? '编辑老实人组' : '编辑分组'} width={canEditMembers(editing) ? 960 : 520} onCancel={() => setEditing(undefined)} onOk={saveEdit} confirmLoading={saving} okText="保存" destroyOnClose>
    <Form form={editForm} layout="vertical" className={canEditMembers(editing) ? 'investigation-maintenance-form' : undefined}>
     <div className="investigation-edit-fields">
      <Form.Item name="name" label="组名" rules={[{ required: true }]}><Input maxLength={200} /></Form.Item>
      {!editing?.ordinary_entry && <Form.Item name="host" label="下发地址" rules={[{ required: true }]}><Input /></Form.Item>}
      <Form.Item name="policy" label="自动策略" rules={[{ required: true }]}><Select options={Object.entries(policyNames).map(([value, label]) => ({ value, label }))} /></Form.Item>
      <Form.Item name="manual_only" label="仅人工操作" valuePropName="checked"><Switch disabled={!!editing && singletonManual(editing, editingMemberCount)} /></Form.Item>
-     {canEditMembers(editing) && <>
+     {canEditOrdinaryEntry(editing) && <>
       <Form.Item name="ordinary_host" label="普通节点入口" tooltip="本分组只覆盖所选地址组，其余节点沿用各自的入口规则。" rules={[{ required: !!editing?.ordinary_entry, whitespace: true, message: '请填写普通节点入口' }]}><Input maxLength={253} /></Form.Item>
       <Form.Item name="ordinary_address_group_id" label="普通节点地址组" dependencies={['ordinary_host']} rules={[
        ({ getFieldValue }) => ({ validator: (_, value) => !getFieldValue('ordinary_host')?.trim() || value > 0 ? Promise.resolve() : Promise.reject(new Error('请选择普通节点地址组')) }),
       ]}><Select allowClear={!editing?.ordinary_entry} loading={addressGroupsLoading} options={addressGroups.filter(group => Number(group.enabled) === 1 || group.id === editing?.ordinary_entry?.address_group_id).map(group => ({ value: group.id, label: group.name }))} /></Form.Item>
      </>}
     </div>
-    {canEditMembers(editing) && addressGroupsError && <Alert type="warning" message={addressGroupsError} showIcon />}
+    {canEditOrdinaryEntry(editing) && addressGroupsError && <Alert type="warning" message={addressGroupsError} showIcon />}
     {canEditMembers(editing) ? <div className="investigation-edit-members">
-     <Form.Item name="member_ids" label={`用户成员（${editingMemberCount} 人）`} tooltip="按具体用户保存。移出后恢复原业务下发；新增成员从成功拉取新入口后重新计时。" rules={[{ validator: (_, value) => { const ids = parseMemberIDs(value); return ids.length > 0 && ids.length <= 20000 && ids.every(id => /^[1-9]\d*$/.test(id)) ? Promise.resolve() : Promise.reject(new Error('请选择1至20000个具体用户，不支持ID范围')); } }]}><UserEmailSelect key={editing?.id} /></Form.Item>
-     <div className="investigation-edit-member-ids"><Typography.Text type="secondary">成员 ID</Typography.Text><Typography.Paragraph copyable={{ text: memberRanges(editingMemberIDs ?? editing?.user_ids ?? []) }} ellipsis={{ rows: 3, expandable: true, symbol: '展开' }}>{memberRanges(editingMemberIDs ?? editing?.user_ids ?? []) || '—'}</Typography.Paragraph></div>
+     <Form.Item name="member_ids" label={`用户成员（${editingMemberCount} 人）`} tooltip={editingManualRoster ? '输入用户 ID 或邮箱，从结果中选择后保存。移除成员后恢复其原有下发规则。' : '按具体用户保存。移出后恢复原业务下发；新增成员从成功拉取新入口后重新计时。'} rules={[{ validator: (_, value) => { const ids = parseMemberIDs(value); return (editingManualRoster || ids.length > 0) && ids.length <= 20000 && ids.every(id => /^[1-9]\d*$/.test(id)) ? Promise.resolve() : Promise.reject(new Error(editingManualRoster ? '请选择最多20000个具体用户，不支持ID范围' : '请选择1至20000个具体用户，不支持ID范围')); } }]}><UserEmailSelect key={editing?.id} selectionOnly={editingManualRoster} /></Form.Item>
+     <div className="investigation-edit-member-ids"><Typography.Text type="secondary">成员 ID</Typography.Text><Typography.Paragraph copyable={{ text: memberRanges(editingMemberIDs ?? editableMemberIDs(editing)) }} ellipsis={{ rows: 3, expandable: true, symbol: '展开' }}>{memberRanges(editingMemberIDs ?? editableMemberIDs(editing)) || '—'}</Typography.Paragraph></div>
     </div> : <Form.Item label="ID 范围"><Input.TextArea aria-label="ID 范围" readOnly value={editing ? memberRanges(editing.user_ids) || '—' : ''} autoSize={{ minRows: 2, maxRows: 5 }} /></Form.Item>}
    </Form>
   </Modal>

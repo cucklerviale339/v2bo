@@ -54,6 +54,70 @@ UPDATE v2_user SET group_id=99 WHERE id=15`)
 	}
 }
 
+func TestPostgresEditManualFeedbackRoster(t *testing.T) {
+	f := newInvestigationIntegration(t)
+	for _, host := range []string{"feedback.example", "other-feedback.example"} {
+		f.exec(`INSERT INTO v2_dispatch_monitor(host,check_port,enabled,check_interval_sec,tcp_timeout_ms) VALUES($1,18443,TRUE,30,500)`, host)
+		f.exec(`INSERT INTO v2_dispatch_investigation_group(root_id,name,kind,host,monitor_id,manual_only,roster_frozen,route_scope,policy,epoch_at,created_at)
+ SELECT 0,'手动反馈','observation',host,id,TRUE,TRUE,'global','fixed',1,1 FROM v2_dispatch_monitor WHERE host=$1`, host)
+	}
+	g := f.group("feedback.example")
+	other := f.group("other-feedback.example")
+	f.exec(`UPDATE v2_dispatch_investigation_group SET root_id=id WHERE id IN($1,$2)`, g.ID, other.ID)
+	f.exec(`INSERT INTO v2_dispatch_global_member(user_id,group_id,joined_at) VALUES(11,$1,1),(13,$2,1)`, g.ID, other.ID)
+	f.exec(`INSERT INTO v2_dispatch_investigation_delivery(group_id,generation,user_id,delivered_at) VALUES($1,$2,11,10)`, g.ID, g.Generation)
+
+	edit := func(userIDs ...string) error {
+		g := f.group(g.Host)
+		return f.s.EditInvestigation(f.ctx, InvestigationEdit{
+			ID: g.ID, Revision: g.Revision, Name: g.Name, Host: g.Host, ManualOnly: true, Policy: "fixed", UserIDs: &userIDs,
+		})
+	}
+	for _, lookup := range []UserLookupRequest{{IDs: []int64{12}}, {Keyword: "invest-12@example.test", Limit: 20}} {
+		got, err := f.s.LookupUsers(f.ctx, lookup)
+		if err != nil || len(got) != 1 || got[0].ID != 12 || got[0].Email != "invest-12@example.test" {
+			t.Fatalf("user lookup returned %+v, %v", got, err)
+		}
+	}
+	if err := edit("11", "12", "12"); err != nil {
+		t.Fatal(err)
+	}
+	got, visible := f.visibleGroup(g.ID)
+	if !visible || got.ManualRosterUserIDs == nil || !reflect.DeepEqual(*got.ManualRosterUserIDs, []string{"11", "12"}) || got.PulledCount != 1 {
+		t.Fatalf("roster or existing pull receipt lost: %+v", got)
+	}
+	f.assertUserHosts(12, g.Host)
+	f.assertUserHosts(13, other.Host)
+	if err := edit("12", "13"); err == nil {
+		t.Fatal("edit took a user from another global group")
+	}
+	if err := edit("11", "999999"); err == nil {
+		t.Fatal("edit accepted a nonexistent user")
+	}
+	f.assertUserHosts(11, g.Host)
+	f.assertUserHosts(12, g.Host)
+	f.assertUserHosts(13, other.Host)
+
+	if err := edit(); err != nil {
+		t.Fatal(err)
+	}
+	got, visible = f.visibleGroup(g.ID)
+	if !visible || got.ManualRosterUserIDs == nil || len(*got.ManualRosterUserIDs) != 0 || got.MemberCount != 0 {
+		t.Fatalf("empty feedback group cannot be edited: %+v", got)
+	}
+	f.assertUserHosts(11, "range.example")
+	f.assertUserHosts(12, "range.example")
+	if err := edit("11"); err != nil {
+		t.Fatal(err)
+	}
+	got, visible = f.visibleGroup(g.ID)
+	if !visible || got.PulledCount != 0 {
+		t.Fatalf("rejoined member inherited an old pull receipt: %+v", got)
+	}
+	f.assertUserHosts(11, g.Host)
+	f.assertUserHosts(12, "range.example")
+}
+
 func TestPostgresInvestigationRechecksOwnershipBeforeAllocatingPool(t *testing.T) {
 	f := newInvestigationIntegration(t)
 	f.pool("192.0.2.211", "192.0.2.212")

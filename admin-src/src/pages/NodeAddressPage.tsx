@@ -86,7 +86,7 @@ function mergeUserLookupOptions(current: UserLookupOption[], rows: any): UserLoo
   return Array.from(next.values());
 }
 
-export function UserEmailSelect({ value, onChange, id }: { value?: any; onChange?: (value: string[]) => void; id?: string }) {
+export function UserEmailSelect({ value, onChange, id, selectionOnly = false }: { value?: any; onChange?: (value: string[]) => void; id?: string; selectionOnly?: boolean }) {
   const selectedIDs = splitList(value);
   const selectedKey = selectedIDs.join(',');
   const [options, setOptions] = useState<UserLookupOption[]>([]);
@@ -94,6 +94,7 @@ export function UserEmailSelect({ value, onChange, id }: { value?: any; onChange
   const [searching, setSearching] = useState(false);
   const [searchAttempted, setSearchAttempted] = useState(false);
   const [searchFailed, setSearchFailed] = useState(false);
+  const [pickerOpen, setPickerOpen] = useState(false);
   const searchTimer = useRef<ReturnType<typeof window.setTimeout> | null>(null);
   const searchSequence = useRef(0);
   const hydratedIDs = useRef(new Set<string>());
@@ -163,15 +164,19 @@ export function UserEmailSelect({ value, onChange, id }: { value?: any; onChange
 
   return <Select
     id={id}
-    mode="tags"
+    className={selectionOnly ? 'investigation-roster-select' : undefined}
+    mode={selectionOnly ? 'multiple' : 'tags'}
     allowClear
     showSearch
-    filterOption={false}
+    filterOption={selectionOnly ? (_, option) => !!option && searchResultIDs.includes(option.value) && !selectedIDs.includes(option.value) : false}
+    open={selectionOnly ? pickerOpen : undefined}
+    onOpenChange={selectionOnly ? setPickerOpen : undefined}
+    onSelect={selectionOnly ? () => setPickerOpen(false) : undefined}
     tokenSeparators={[',', '，']}
     value={selectedIDs}
     options={selectOptions}
     loading={searching}
-    maxTagCount="responsive"
+    maxTagCount={selectionOnly ? undefined : 'responsive'}
     placeholder="输入邮箱搜索，或输入用户ID"
     onSearch={search}
     onChange={(values) => {

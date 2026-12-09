@@ -2,6 +2,7 @@ package admin
 
 import (
 	"context"
+	"database/sql"
 	"encoding/json"
 	"strconv"
 	"time"
@@ -62,7 +63,10 @@ func (s *DBService) ReleaseInvestigation(ctx context.Context, v InvestigationRel
 	if _, err = tx.ExecContext(ctx, `DELETE FROM v2_dispatch_global_member WHERE group_id=$1 AND user_id IN(SELECT value::bigint FROM jsonb_array_elements_text($2::jsonb))`, g.ID, string(raw)); err != nil {
 		return err
 	}
-	if _, err = tx.ExecContext(ctx, `UPDATE v2_dispatch_investigation_group SET normal_since=0,normal_checkpoints='{}',epoch_at=$3,ready_at=0,generation=generation+1,revision=revision+1 WHERE id=$1 OR (route_scope='business' AND active AND id IN(SELECT group_id FROM v2_dispatch_investigation_member WHERE user_id IN(SELECT value::bigint FROM jsonb_array_elements_text($2::jsonb))))`, g.ID, string(raw), now); err != nil {
+	if _, err = tx.ExecContext(ctx, `UPDATE v2_dispatch_investigation_group SET normal_since=0,normal_checkpoints='{}',epoch_at=$2,ready_at=0,generation=generation+1,revision=revision+1 WHERE id=$1`, g.ID, now); err != nil {
+		return err
+	}
+	if err = resetReleasedInvestigationBusinessGroups(ctx, tx, string(raw), now); err != nil {
 		return err
 	}
 	if err = investigationAudit(ctx, tx, g.RootID, g.ID, "global_released", 0, map[string]any{"user_ids": ids, "host": g.Host, "reason": "人工退出全站管理，恢复原业务规则及有效业务归属"}); err != nil {
@@ -71,5 +75,13 @@ func (s *DBService) ReleaseInvestigation(ctx context.Context, v InvestigationRel
 	if err = tx.Commit(); err == nil {
 		s.invalidateDispatchCatalog()
 	}
+	return err
+}
+
+func resetReleasedInvestigationBusinessGroups(ctx context.Context, tx *sql.Tx, userIDs string, now int64) error {
+	_, err := tx.ExecContext(ctx, `UPDATE v2_dispatch_investigation_group
+		SET normal_since=0,normal_checkpoints='{}',epoch_at=$2,ready_at=0,generation=generation+1,revision=revision+1
+		WHERE route_scope='business' AND active AND id IN(SELECT group_id FROM v2_dispatch_investigation_member
+			WHERE user_id IN(SELECT value::bigint FROM jsonb_array_elements_text($1::jsonb)))`, userIDs, now)
 	return err
 }
