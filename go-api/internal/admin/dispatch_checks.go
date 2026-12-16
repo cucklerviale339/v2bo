@@ -328,7 +328,7 @@ func (s *DBService) ListDispatchPool(ctx context.Context) ([]DispatchPoolItem, e
 			if !item.Available {
 				continue
 			}
-			status := standbyHealth(pool[item.IP], current[item.IP], []int64{item.Port})
+			_, status := standbyChecks(pool[item.IP], current[item.IP], item.Port)
 			if status != "healthy" {
 				item.Available = false
 				item.Status = "checking"
@@ -407,7 +407,10 @@ func (s *DBService) SaveDispatchPool(ctx context.Context, items []DispatchPoolSa
 			err = tx.QueryRowContext(ctx, `INSERT INTO v2_dispatch_check_target(kind,host,port,name,enabled,check_interval_sec,tcp_timeout_ms,sort,created_at,global_compatible)
    VALUES('pool',$1,$2,$3,$4,$5,$6,$7,$8,$9) RETURNING id`, x.IP, x.Port, x.Name, x.Enabled, x.CheckIntervalSec, x.TCPTimeoutMS, x.Sort, time.Now().Unix(), x.GlobalCompatible).Scan(&id)
 		} else {
-			err = tx.QueryRowContext(ctx, `UPDATE v2_dispatch_check_target SET name=$2,enabled=$3,check_interval_sec=$4,tcp_timeout_ms=$5,sort=$6,port=$8,version=version+1,global_compatible=$9
+			// Explicitly editing the selected pool target moves its check port,
+			// but never transfers the old success streak to the new port.
+			err = tx.QueryRowContext(ctx, `UPDATE v2_dispatch_check_target SET name=$2,enabled=$3,check_interval_sec=$4,tcp_timeout_ms=$5,sort=$6,port=$8,version=version+1,global_compatible=$9,
+   scope=CASE WHEN scope ? 'route_check_port' THEN jsonb_set(scope,'{route_check_port}',to_jsonb($8::integer)) ELSE scope END
    WHERE id=$1 AND kind='pool' AND host=$7 RETURNING id`, x.ID, x.Name, x.Enabled, x.CheckIntervalSec, x.TCPTimeoutMS, x.Sort, x.IP, x.Port, x.GlobalCompatible).Scan(&id)
 			if err == nil {
 				_, err = tx.ExecContext(ctx, `UPDATE v2_dispatch_check_binding SET session=session+1,sequence=0,success=NULL,latency_ms=NULL,error='',resolved_ip='',streak=0,reported_at=NULL WHERE target_id=$1`, id)

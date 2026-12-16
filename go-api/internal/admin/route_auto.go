@@ -10,6 +10,7 @@ import (
 	"time"
 
 	"forest/go-api/internal/platform/postgres"
+	u "forest/go-api/internal/user"
 )
 
 func routeLifecycleActive(ctx context.Context, q dispatchQueryer) (bool, error) {
@@ -45,7 +46,12 @@ type autoGroup struct {
 	ID, Address, Revision, Generation, Since, Receive, Epoch, GlobalVersion, NodeVersion, StationSession, ScopeSession, Armed int64
 	ReceiverSince                                                                                                             int64
 	Host, Policy, Role, BindingKey                                                                                            string
-	Ports                                                                                                                     []int64
+	// Keep the checkpoint format for an existing single-port observation.
+	// Only the actual check port belongs here. Bindings include service ports.
+	CheckPorts []int64 `json:"Ports"`
+	// BindingKey already includes the raw specification. These bounds are
+	// only for matching a receipt against the ports this node can render.
+	randomPorts map[string][2]int64
 	// These are part of promotion proofs only. Keep this unexported so the
 	// serialized observation key and unrelated outage proofs stay unchanged.
 	promotion routePromotionPolicy
@@ -70,13 +76,13 @@ func loadAutoGroup(ctx context.Context, tx *sql.Tx, id int64) (autoGroup, error)
 	if err != nil {
 		return autoGroup{}, err
 	}
-	g.Ports, g.BindingKey, err = autoServingEndpoints(ctx, tx, g.Address)
+	g.BindingKey, g.randomPorts, err = autoServingBindings(ctx, tx, g.Address)
 	return g, err
 }
 
-// Compute the serving identity and all monitored ports in one round trip.
-// Rebinding the same node within the same second still changes its version.
-func autoServingEndpoints(ctx context.Context, tx *sql.Tx, address int64) ([]int64, string, error) {
+// The serving identity changes on a rebind or a service-port edit. Validate
+// client port syntax without expanding ranges or making them probe targets.
+func autoServingBindings(ctx context.Context, tx *sql.Tx, address int64) (string, map[string][2]int64, error) {
 	var parts []string
 	for _, kind := range sortedRouteKeys(managedServerDefinitions) {
 		// Both identifiers originate in the static server registry.
@@ -88,28 +94,32 @@ func autoServingEndpoints(ctx context.Context, tx *sql.Tx, address int64) ([]int
 		}
 		parts = append(parts, query)
 	}
-	ports := map[int64]bool{}
+	valid := true
 	type binding struct {
 		Kind, Ports string
 		ID, Version int64
 	}
 	var bindings []binding
+	var ranges map[string][2]int64
 	err := scanRouteRows(ctx, tx, strings.Join(parts, " UNION ALL ")+" ORDER BY 1,2", func(row *sql.Rows) error {
 		var b binding
 		if err := row.Scan(&b.Kind, &b.ID, &b.Version, &b.Ports); err != nil {
 			return err
 		}
 		bindings = append(bindings, b)
-		raw := b.Ports
-		for _, p := range routeServingPorts(raw) {
-			ports[p] = true
+		valid = valid && u.ValidRoutePorts(b.Ports)
+		if lo, hi, ok := u.RandomServicePortBounds(b.Kind, b.Ports); ok && lo != hi {
+			if ranges == nil {
+				ranges = make(map[string][2]int64)
+			}
+			ranges[fmt.Sprintf("%s-%d", b.Kind, b.ID)] = [2]int64{lo, hi}
 		}
 		return nil
 	}, address)
-	if err != nil || len(bindings) == 0 {
-		return nil, "", err
+	if err != nil || !valid || len(bindings) == 0 {
+		return "", nil, err
 	}
-	return sortedRouteKeys(ports), entryDigest(bindings), nil
+	return entryDigest(bindings), ranges, nil
 }
 
 // Inspect groups in round-robin order, issue at most one command per poll, and
@@ -213,7 +223,7 @@ func (s *DBService) checkAutomaticRoute(ctx context.Context, tx *sql.Tx, c Route
 		return err
 	}
 	if current == nil || current.ExpectedRevision != c.ExpectedRevision || current.ExpectedGeneration != c.ExpectedGeneration ||
-		current.ReserveHost != c.ReserveHost || current.Evidence != c.Evidence || current.autoProof != c.autoProof ||
+		current.ReserveHost != c.ReserveHost || current.autoPoolPort != c.autoPoolPort || current.Evidence != c.Evidence || current.autoProof != c.autoProof ||
 		entryDigest(normalizedRouteCommand(*current)) != entryDigest(normalizedRouteCommand(c)) {
 		return errors.New("自动处理条件已变化，待下一轮重新评估")
 	}
@@ -227,18 +237,21 @@ func (s *DBService) planAutomaticRoute(ctx context.Context, tx *sql.Tx, id, at i
 	if err != nil || g.ID == 0 {
 		return nil, err
 	}
-	if len(g.Ports) == 0 || g.Ports[0] <= 0 || g.Armed <= 0 || g.Armed > at || g.Since > at {
+	if g.BindingKey == "" || g.Armed <= 0 || g.Armed > at || g.Since > at {
 		if !record {
 			return nil, nil
 		}
-		return nil, writeRouteCheckpoint(ctx, tx, g, routeCheckpoint{Reason: "未覆盖全部有效节点端口或未开始本轮观察"}, at)
+		return nil, writeRouteCheckpoint(ctx, tx, g, routeCheckpoint{Reason: "缺少有效的绑定节点或未开始本轮观察"}, at)
 	}
 	checks, err := s.routeChecks(ctx, tx, g.Host, at)
 	if err != nil {
 		return nil, err
 	}
-	checks = selectRouteChecks(checks, g.Ports)
-	health := coverageHealth(checks, g.Ports)
+	primary := primaryHealth(checks)
+	if primary.Port > 0 {
+		g.CheckPorts = []int64{primary.Port}
+	}
+	health := primary.Status
 	for _, d := range checks {
 		if d.Reported <= max(g.Armed, g.Since) {
 			health = "unknown"

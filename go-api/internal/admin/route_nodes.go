@@ -234,19 +234,6 @@ func (e *routeEdit) serverAction(ctx context.Context) error {
 	return err
 }
 
-func allScopedPorts(p *routeSnapshot) []int64 {
-	ports := map[int64]bool{}
-	for _, n := range p.nodes {
-		if !n.Visible {
-			continue
-		}
-		for _, value := range routeServingPorts(n.Port) {
-			ports[value] = true
-		}
-	}
-	return sortedRouteKeys(ports)
-}
-
 func ensureNoDuplicateBinding(ctx context.Context, tx *sql.Tx) error {
 	var bad int
 	err := tx.QueryRowContext(ctx, `SELECT count(*) FROM v2_node_address_binding b LEFT JOIN v2_node_address_group g ON g.id=b.address_group_id WHERE g.id IS NULL`).Scan(&bad)

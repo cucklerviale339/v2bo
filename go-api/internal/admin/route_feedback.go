@@ -32,7 +32,7 @@ func (e *routeEdit) feedbackAction(ctx context.Context) error {
 		if c.Name == "" || c.Group != 0 || len(c.Users) != 0 {
 			return errors.New("请填写反馈组名称及入口，建组后再添加成员")
 		}
-		if err := e.checkHost(ctx, c.Host, 0, 0, nil); err != nil || len(e.result.Blocked) > 0 {
+		if err := e.checkHost(ctx, c.Host, 0); err != nil || len(e.result.Blocked) > 0 {
 			return err
 		}
 		monitor, err := e.monitorFor(ctx, c.Host)

@@ -165,17 +165,13 @@ func loadRouteSnapshot(ctx context.Context, tx *sql.Tx, st RouteState, ua *strin
 	return p, nil
 }
 
-func (p *routeSnapshot) ports(scope int64) []int64 {
-	set := map[int64]bool{}
+func (p *routeSnapshot) hasServingNodes(scope int64) bool {
 	for _, n := range p.nodes {
-		if !n.Visible || scope > 0 && n.Address != scope || n.Independent {
-			continue
-		}
-		for _, port := range routeServingPorts(n.Port) {
-			set[port] = true
+		if n.Visible && !n.Independent && (scope == 0 || n.Address == scope) {
+			return true
 		}
 	}
-	return sortedRouteKeys(set)
+	return false
 }
 
 // Keep the combined filter for older clients. The two detailed filters

@@ -30,6 +30,7 @@ type routeEdit struct {
 	generated     bool
 	extraChanged  bool
 	resources     routeResources
+	checkedPorts  map[string]int64
 	from, to      string
 }
 
@@ -157,6 +158,9 @@ func (s *DBService) runRouteCommand(ctx context.Context, raw RouteCommand, actor
 		if err = s.checkAutomaticRoute(ctx, tx, c, st.At); err != nil {
 			return out, err
 		}
+		if err = pinAutomaticPoolPort(ctx, tx, c); err != nil {
+			return out, err
+		}
 	}
 	p, err := loadRouteSnapshot(ctx, tx, st, nil, true, 0)
 	if err != nil {
@@ -229,7 +233,7 @@ func (s *DBService) runRouteCommand(ctx context.Context, raw RouteCommand, actor
 	for k, n := range p.nodes {
 		profiles[k] = n.profile
 	}
-	edit.result.Revision = entryDigest([]any{fingerprint, actor, st.Revision, st.Epoch, st.NodeVersion, st.GlobalVersion, st.PromotionPaused, st.PromotionObservationOnly, p.scopes, groups, p.nodes, profiles, accounts, impacts, edit.result.Warnings, edit.result.Blocked})
+	edit.result.Revision = entryDigest([]any{fingerprint, actor, st.Revision, st.Epoch, st.NodeVersion, st.GlobalVersion, st.PromotionPaused, st.PromotionObservationOnly, p.scopes, groups, p.nodes, profiles, accounts, impacts, edit.checkedPorts, edit.result.Warnings, edit.result.Blocked})
 	if !apply {
 		edit.describePendingEntities()
 		return edit.result, nil

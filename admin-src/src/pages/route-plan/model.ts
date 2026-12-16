@@ -51,6 +51,7 @@ export interface Group {
   hidden: number;
   unknown: number;
   health: Health;
+  check_port?: number;
   review_at: number;
   note: string;
   revision: number;
@@ -94,6 +95,7 @@ export interface AddressReference {
   users: number;
   actual: number;
   health: Health;
+  check_port?: number;
   nodes: number;
 }
 export interface ManagedNode {

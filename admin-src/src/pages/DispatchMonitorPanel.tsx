@@ -18,6 +18,7 @@ type Entry = {
   host: string; user_ids: string[]; user_id_ranges: string[]; sources: string[];
   id: number; check_port: number; enabled: boolean; deleted: boolean; check_interval_sec: number;
   tcp_timeout_ms: number; probe_ids: number[]; states: ProbeState[];
+  pool_health?: Health;
   ports?: {port:number; health:Health; states:ProbeState[]}[];
 };
 
@@ -81,7 +82,8 @@ export default function DispatchMonitorPanel({ probes, initialHost = '', live = 
     changedPorts.current = false;
     form.resetFields();
     form.setFieldsValue({
-      check_port: entry?.id ? entry.check_port : getMonitorPort('entry'), enabled: entry?.enabled ?? true,
+      check_port: entry?.id || entry?.pool_health ? entry.check_port : getMonitorPort('entry'),
+      enabled: entry?.pool_health ? true : entry?.enabled ?? true,
       check_interval_sec: entry?.check_interval_sec ?? 30, tcp_timeout_ms: entry?.tcp_timeout_ms ?? 3000,
       probe_ids: entry?.probe_ids ?? [],
       additional_ports: active && entry ? (entry.ports || []).map(item => String(item.port)) : undefined,
@@ -104,7 +106,7 @@ export default function DispatchMonitorPanel({ probes, initialHost = '', live = 
     for (const host of editing) {
       try {
         const entry = entries.find(row => row.host === host);
-        const primary = active && batch && entry?.enabled && entry?.id ? entry.check_port : value.check_port;
+        const primary = active && batch && (entry?.pool_health || entry?.enabled && entry.id) ? entry.check_port : value.check_port;
         await apiPut(ENDPOINT, { host, ...value, check_port: primary });
       }
       catch (cause: any) { failed.push(host); failureMessage ||= cause.message || '请刷新后重试'; }
@@ -144,7 +146,7 @@ export default function DispatchMonitorPanel({ probes, initialHost = '', live = 
   const changeView = (deleted: boolean) => { setShowDeleted(deleted); setSelected([]); };
 
   return <>
-    {historyHost && <MonitoringHistoryModal host={historyHost} source="entry" onClose={() => setHistoryHost(undefined)} />}
+    {historyHost && <MonitoringHistoryModal host={historyHost} source={entries.find(row=>row.host===historyHost)?.pool_health ? 'pool' : 'entry'} onClose={() => setHistoryHost(undefined)} />}
     <div style={{ padding: 16 }}>
       <Space wrap>
         <Input.Search allowClear value={search} onChange={event => { setSearch(event.target.value); setSelected([]); }} placeholder={active ? "搜索入口或来源" : "搜索入口、ID 范围或来源"} style={{ width: 280 }} />
@@ -167,7 +169,9 @@ export default function DispatchMonitorPanel({ probes, initialHost = '', live = 
           ...(active ? [] : [{ key: 'users', label: '下发 ID / ID 范围', children: <span style={{ overflowWrap: 'anywhere' }}>{scopeLabel(entry)||"—"}</span> }]),
           { key: 'sources', label: '地址来源', children: (entry.sources || []).join('；') },
         ]} />
-        {[{port:entry.check_port, states:entry.states, health:undefined}, ...(active ? entry.ports || [] : [])].map((port, i) => <div key={port.port}>
+        {active && entry.pool_health ? <div>使用备用 IP 池的检测端口 {entry.check_port}。可在「历史」查看探测记录。</div>
+          : active && !entry.id ? <div className="rp-sub">尚未配置入口监控</div>
+          : [{port:entry.check_port, states:entry.states, health:undefined}, ...(active ? entry.ports || [] : [])].map((port, i) => <div key={port.port}>
           {active && <div className="rp-inline rp-monitor-port">
             <strong>{i ? '附加端口' : '主端口'}　{port.port}</strong>
             {port.health && <span className={'rp-health-' + port.health}>{healthLabels[port.health]}</span>}
@@ -185,14 +189,17 @@ export default function DispatchMonitorPanel({ probes, initialHost = '', live = 
       columns={[
         { title: '节点入口', dataIndex: 'host', width: 240, render: host => <Typography.Text copyable style={{ overflowWrap: 'anywhere' }}>{host}</Typography.Text> },
         { title: active ? '端口' : 'port', dataIndex: 'check_port', width: active ? 120 : 80,
-          render: (port, entry) => <div>{port || '—'}
+          render: (port, entry) => <div>{active && !entry.id && !entry.pool_health ? '—' : port || '—'}
+            {active && entry.pool_health && <div className="rp-sub">备用 IP 池</div>}
             {active && !!entry.ports?.length && <div className="rp-sub">附加 {entry.ports.length} 个
               {entry.ports.some(p => p.health === 'unhealthy') ? <span className="rp-health-unhealthy"> · 异常</span>
                 : entry.ports.some(p => p.health === 'unknown') ? ' · 待核实' : ' · 正常'}</div>}
           </div> },
-        { title: active ? '主端口监控' : '监控状态', width: 180, render: (_, entry) => <DispatchMonitorStatus entry={entry} /> },
+        { title: active ? '主端口监控' : '监控状态', width: 180, render: (_, entry) => active && entry.pool_health
+          ? <span className={'rp-health rp-health-'+entry.pool_health}>{healthLabels[entry.pool_health]}</span>
+          : <DispatchMonitorStatus entry={entry} /> },
         { title: active ? '地址来源' : '下发 ID / ID 范围', render: (_, entry) => <Typography.Paragraph ellipsis={{ rows: 2, expandable: true, symbol: '展开' }} style={{ margin: 0, minWidth: 200, maxWidth: 450 }}>{active ? (entry.sources||[]).join('、') || '—' : scopeLabel(entry)}</Typography.Paragraph> },
-        { title: '探针', width: 90, render: (_, entry) => `${entry.states.filter(state => state.online).length} / ${entry.probe_ids.length}` },
+        { title: '探针', width: 90, render: (_, entry) => entry.pool_health ? '随备用池' : `${entry.states.filter(state => state.online).length} / ${entry.probe_ids.length}` },
         { title: '操作', width: active ? 330 : 295, fixed: 'right', render: (_, entry) => <Space size={0}><Button type="link" href={(active ? '#/server/manage?host=' : '#/server/address?host=') + encodeURIComponent(entry.host)}>{active ? '查询去向' : '分配'}</Button><Button type="link" onClick={() => setHistoryHost(entry.host)}>历史</Button>
           <Button type="link" icon={<SettingOutlined />} disabled={deleting} onClick={() => configure([entry.host])}>{entry.deleted ? '恢复配置' : '配置'}</Button>
           {!entry.deleted && <Popconfirm title={`删除 ${entry.host} 的入口监控？`} description="仍有生效分配时禁止删除。仅需暂停探测时请关闭监控。" onConfirm={() => remove([entry.host])} disabled={deleting}>
@@ -203,9 +210,9 @@ export default function DispatchMonitorPanel({ probes, initialHost = '', live = 
     <Modal open={!!editing.length} title={editing.length === 1 ? `入口监控 · ${editing[0]}` : `批量配置 ${editing.length} 个入口`} onCancel={() => !saving && setEditing([])}
       onOk={save} confirmLoading={saving} okText="保存" cancelText="取消" maskClosable={!saving} closable={!saving} forceRender>
       <Form form={form} layout="vertical" preserve={false}>
-        <Form.Item name="check_port" label={active ? '主端口' : '探测 port'} extra={active && batch ? '已有启用监控的主端口和每个入口的附加端口都会保留。' : undefined} rules={[{ required: true, message: '请输入端口' }]}><InputNumber disabled={active && !!(single?.id && single.enabled)} min={1} max={65535} precision={0} onChange={value => rememberMonitorPort('entry', value)} style={{ width: '100%' }} /></Form.Item>
+        <Form.Item name="check_port" label={active ? '主端口' : '探测 port'} extra={active && batch ? '已启用的主端口、备用池检测端口和附加端口都会保留。' : single?.pool_health ? '当前由备用 IP 池检测。保存后以此处配置的入口监控为准。' : undefined} rules={[{ required: true, message: '请输入端口' }]}><InputNumber disabled={active && !!(single?.id && single.enabled)} min={1} max={65535} precision={0} onChange={value => rememberMonitorPort('entry', value)} style={{ width: '100%' }} /></Form.Item>
         {active && !batch && <Form.Item name="additional_ports" label="附加端口" dependencies={['check_port']}
-          extra="与主端口共用探针。按回车添加，逗号或空格分隔，最多 64 个。"
+          extra="附加端口用于单独排查。入口健康、切换和晋级以主端口为准。按回车添加，最多 64 个。"
           rules={[({getFieldValue}) => ({ validator: async (_, values) => {
             parseAdditionalPorts(values || [], getFieldValue('check_port'));
           } })]}>

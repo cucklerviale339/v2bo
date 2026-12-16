@@ -6,7 +6,7 @@ import (
 	"time"
 )
 
-func TestScopedRoutePortCoverage(t *testing.T) {
+func TestScopedPrimaryHealthRequiresOneTargetAndEveryProbe(t *testing.T) {
 	healthy := routeEndpoint{dispatchSplitCandidate: dispatchSplitCandidate{ProbeID: 1, Success: true}, Port: 443, Source: "entry", Known: true}
 	backup := healthy
 	backup.Port = 8443
@@ -18,29 +18,31 @@ func TestScopedRoutePortCoverage(t *testing.T) {
 	unverified.Known = false
 	waiting := backup
 	waiting.Streak = 1
+	other := healthy
+	other.ID++
 	for _, tt := range []struct {
-		name  string
-		rows  []routeEndpoint
-		ports []int64
-		want  string
+		name string
+		rows []routeEndpoint
+		want string
 	}{
-		{"no nodes", []routeEndpoint{healthy}, nil, "unknown"},
-		{"port range", []routeEndpoint{healthy}, []int64{443, 0}, "unknown"},
-		{"gap", []routeEndpoint{healthy}, []int64{443, 8443}, "unknown"},
-		{"all covered", []routeEndpoint{healthy, backup}, []int64{443, 8443, 443}, "healthy"},
-		{"backup provisional", []routeEndpoint{healthy, waiting}, []int64{443, 8443}, "unknown"},
-		{"one offline", []routeEndpoint{healthy, unverified}, []int64{443}, "unknown"},
-		{"one offline and one failed", []routeEndpoint{unverified, failed}, []int64{443, 8443}, "unhealthy"},
-		{"unrelated failure", []routeEndpoint{failed, backup}, []int64{8443}, "healthy"},
+		{"no monitor", nil, "unknown"},
+		{"one primary", []routeEndpoint{healthy}, "healthy"},
+		{"mixed ports", []routeEndpoint{healthy, backup}, "unknown"},
+		{"mixed targets", []routeEndpoint{healthy, other}, "unknown"},
+		{"backup provisional", []routeEndpoint{waiting}, "unknown"},
+		{"backup ready", []routeEndpoint{backup}, "healthy"},
+		{"one offline", []routeEndpoint{healthy, unverified}, "unknown"},
+		{"one offline and one failed", []routeEndpoint{unverified, failed}, "unhealthy"},
+		{"failure before stale", []routeEndpoint{failed, unverified}, "unhealthy"},
 	} {
 		t.Run(tt.name, func(t *testing.T) {
-			if got := coverageHealth(tt.rows, tt.ports); got != tt.want {
+			if got := primaryHealth(tt.rows); got.Status != tt.want {
 				t.Fatal(got)
 			}
 		})
 	}
-	if allFailedPorts([]routeEndpoint{failed}, []int64{443, 8443}) || allFailedPorts([]routeEndpoint{failed, unverified}, []int64{443}) ||
-		allFailedPorts([]routeEndpoint{failed, healthy}, []int64{443}) || !allFailedPorts([]routeEndpoint{failed}, []int64{443}) {
+	if allPrimaryProbesFailed(nil) || allPrimaryProbesFailed([]routeEndpoint{failed, unverified}) ||
+		allPrimaryProbesFailed([]routeEndpoint{failed, healthy}) || !allPrimaryProbesFailed([]routeEndpoint{failed}) {
 		t.Fatal("a partial or uncertain failure must not trigger an automatic switch")
 	}
 }
@@ -107,19 +109,19 @@ func TestPostgresScopedAdditionalPortKeepsPrimaryProbeAndRejectsDelayedReports(t
 			t.Fatal(e)
 		}
 		defer tx.Rollback()
-		got, e := f.s.routeHealth(f.ctx, tx, req.Host, []int64{18443, 443}, time.Now().Unix())
-		if e != nil || got != want {
+		got, e := f.s.routeHealth(f.ctx, tx, req.Host, time.Now().Unix())
+		if e != nil || got.Port != 18443 || got.Status != want {
 			t.Fatal(got, want, e)
 		}
 		lookup, e := f.s.routeHealthLookup(f.ctx, tx, time.Now().Unix())
 		if e != nil {
 			t.Fatal(e)
 		}
-		if lookup(req.Host, []int64{18443, 443}) != want || lookup(req.Host, []int64{18443}) != "healthy" || lookup("missing.example", []int64{18443}) != "unknown" {
+		if lookup(req.Host) != got || lookup("missing.example").Status != "unknown" {
 			t.Fatal("board health disagreed with transactional validation")
 		}
 	}
-	check("unknown")
+	check("healthy")
 	f.report(pid, extra, 1, 1, 0)
 	check("healthy")
 	req.AdditionalPorts = nil
@@ -130,6 +132,11 @@ func TestPostgresScopedAdditionalPortKeepsPrimaryProbeAndRejectsDelayedReports(t
 	m := f.monitors(false)[req.Host]
 	if len(m.Ports) != 1 || m.Ports[0].Port != 443 || m.Ports[0].Health != "healthy" {
 		t.Fatal(m.Ports)
+	}
+	f.exec(`UPDATE v2_dispatch_monitor_port_state SET success=false`)
+	check("healthy")
+	if f.monitors(false)[req.Host].Ports[0].Health != "unhealthy" {
+		t.Fatal("extra diagnostic failure disappeared")
 	}
 	run, err := f.s.StartDispatchRun(f.ctx, DispatchRunRequest{Hosts: []string{req.Host}})
 	if err != nil {
@@ -148,12 +155,16 @@ func TestPostgresScopedAdditionalPortKeepsPrimaryProbeAndRejectsDelayedReports(t
 	if err = f.s.SaveDispatchMonitor(f.ctx, req); err != nil {
 		t.Fatal(err)
 	}
-	check("unknown")
+	check("healthy")
 	req.AdditionalPorts = []int64{443}
 	if err = f.s.SaveDispatchMonitor(f.ctx, req); err != nil {
 		t.Fatal(err)
 	}
 	f.report(pid, extra, 2, 0, 1)
-	check("unknown")
+	check("healthy")
 	f.report(pid, primary, 2, 1, 0)
+	f.exec(`UPDATE v2_dispatch_monitor_state SET success=false`)
+	check("unhealthy")
+	f.exec(`UPDATE v2_dispatch_monitor_state SET reported_at=1`)
+	check("unknown")
 }

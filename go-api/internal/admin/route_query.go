@@ -19,7 +19,6 @@ type routeCount struct {
 	configured       bool
 	people, received map[int64]bool
 	nodes            map[string]bool
-	ports            map[int64]bool
 }
 type routeActual struct {
 	source                  routeSourceKey
@@ -54,8 +53,8 @@ func routeReceipts(ctx context.Context, tx *sql.Tx, p *routeSnapshot, since, use
  GROUP BY host,src,grp,scope,rule,user_id,node,port`
 	case board:
 		query = facts + `)
- SELECT host,src,grp,scope,rule,COALESCE(user_id,0),COALESCE(node,''),COALESCE(port,0),0,0 FROM facts
- GROUP BY host,src,grp,scope,rule,GROUPING SETS ((user_id),(node,port))`
+ SELECT host,src,grp,scope,rule,COALESCE(user_id,0),COALESCE(node,''),0,0,0 FROM facts
+ GROUP BY host,src,grp,scope,rule,GROUPING SETS ((user_id),(node))`
 	default:
 		query = facts + `)
  SELECT host,src,grp,scope,rule,user_id,'',0,count(*),max(delivered_at) FROM facts
@@ -176,7 +175,7 @@ func (s *DBService) readRouteBoard(ctx context.Context, tx *sql.Tx, p *routeSnap
 	refs := map[routeSourceKey]*routeCount{}
 	add := func(k routeSourceKey) *routeCount {
 		if refs[k] == nil {
-			refs[k] = &routeCount{people: map[int64]bool{}, received: map[int64]bool{}, nodes: map[string]bool{}, ports: map[int64]bool{}}
+			refs[k] = &routeCount{people: map[int64]bool{}, received: map[int64]bool{}, nodes: map[string]bool{}}
 		}
 		return refs[k]
 	}
@@ -194,9 +193,6 @@ func (s *DBService) readRouteBoard(ctx context.Context, tx *sql.Tx, p *routeSnap
 			}
 			src := add(routeSourceKey{u.NormalizeDispatchHost(host), source, g.ID, g.Address, 0})
 			src.configured = true
-			for _, port := range p.ports(g.Address) {
-				src.ports[port] = true
-			}
 		}
 	}
 	for _, n := range p.nodes {
@@ -212,9 +208,6 @@ func (s *DBService) readRouteBoard(ctx context.Context, tx *sql.Tx, p *routeSnap
 			}
 			src := add(routeSourceKey{host, "default", 0, address, 0})
 			src.configured = true
-			for _, port := range routeServingPorts(n.Port) {
-				src.ports[port] = true
-			}
 		}
 	}
 	if err = collectGlobalReferences(ctx, tx, add); err != nil {
@@ -247,7 +240,6 @@ func (s *DBService) readRouteBoard(ctx context.Context, tx *sql.Tx, p *routeSnap
 				}
 				c := add(routeSourceKey{u.NormalizeDispatchHost(line.Host), line.Source, line.Group, line.Address, line.Rule})
 				c.nodes[line.Node] = true
-				c.ports[line.Port] = true
 				d.refs[c] = true
 			}
 			if len(views) < 1024 {
@@ -284,7 +276,6 @@ func (s *DBService) readRouteBoard(ctx context.Context, tx *sql.Tx, p *routeSnap
 			if r.node != "" {
 				c.nodes[r.node] = true
 			}
-			c.ports[r.port] = true
 		}
 	}); err != nil {
 		return b, err
@@ -314,7 +305,8 @@ func (s *DBService) readRouteBoard(ctx context.Context, tx *sql.Tx, p *routeSnap
 		if g.Role == "feedback" {
 			g.Actual = len(actual[id])
 			g.AutoStatus = "手动反馈，仅人工管理"
-			g.Health = healthAt(g.Host, p.ports(0))
+			health := healthAt(g.Host)
+			g.Health, g.CheckPort = health.Status, health.Port
 			b.Feedback = append(b.Feedback, g)
 			continue
 		}
@@ -336,7 +328,7 @@ func (s *DBService) readRouteBoard(ctx context.Context, tx *sql.Tx, p *routeSnap
 			g.AutoStatus = "维护中，等待人工复核"
 		case g.Kind == "confirmed" || g.Policy == "fixed" || g.ManualOnly:
 			g.AutoStatus = "固定分组，人工处理"
-		case scope.Nodes == 0 || len(p.ports(g.Address)) == 0:
+		case scope.Nodes == 0 || !p.hasServingNodes(g.Address):
 			g.AutoStatus = "没有可用的绑定节点"
 		case !eligible[id]:
 			g.AutoStatus = "人工管控或故障事件待复核"
@@ -345,7 +337,8 @@ func (s *DBService) readRouteBoard(ctx context.Context, tx *sql.Tx, p *routeSnap
 		default:
 			g.AutoStatus = "按证据评估"
 		}
-		g.Health = healthAt(g.Host, p.ports(g.Address))
+		health := healthAt(g.Host)
+		g.Health, g.CheckPort = health.Status, health.Port
 		g.PromotionReason = routePromotionReason(p, g)
 		b.Groups = append(b.Groups, g)
 	}
@@ -366,8 +359,8 @@ func (s *DBService) readRouteBoard(ctx context.Context, tx *sql.Tx, p *routeSnap
 		if query != "" && !strings.Contains(k.host, query) {
 			continue
 		}
-		health := healthAt(k.host, sortedRouteKeys(c.ports))
-		b.References = append(b.References, &RouteRef{Configured: c.configured || len(c.people) > 0, Host: k.host, Source: k.source, Group: k.group, Address: k.address, Rule: k.rule, Users: len(c.people), Nodes: len(c.nodes), Actual: len(c.received), Health: health})
+		health := healthAt(k.host)
+		b.References = append(b.References, &RouteRef{Configured: c.configured || len(c.people) > 0, Host: k.host, Source: k.source, Group: k.group, Address: k.address, Rule: k.rule, Users: len(c.people), Nodes: len(c.nodes), Actual: len(c.received), Health: health.Status, CheckPort: health.Port})
 	}
 	sort.Slice(b.References, func(i, j int) bool {
 		a, z := b.References[i], b.References[j]

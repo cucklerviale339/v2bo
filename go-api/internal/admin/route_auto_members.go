@@ -21,6 +21,20 @@ type autoReceipt struct {
 	Node                                string
 }
 
+// Only the lookup key uses a common port for a randomized node. The evidence
+// and its digest always retain the actual delivered port, including on retry.
+func (g *autoGroup) receiptKey(r autoReceipt) autoReceipt {
+	r.First = 0
+	if bounds, ok := g.randomPorts[r.Node]; ok && r.Port >= bounds[0] && r.Port <= bounds[1] {
+		r.Port = bounds[0]
+	}
+	return r
+}
+
+type autoReceiptSample struct {
+	at, port int64
+}
+
 // A visible lower-layer assignment is insufficient. Match a concrete node the
 // user can receive now, with the same binding, membership and routing versions.
 func autoCurrentUser(g autoGroup, decisions []u.RouteDecision, r autoReceipt, reception bool) bool {
@@ -31,7 +45,7 @@ func autoCurrentUser(g autoGroup, decisions []u.RouteDecision, r autoReceipt, re
 // Most accounts need only the first indexed receipt. For a changed client or
 // node permission, the first proof may no longer be visible. The alternate
 // index uses the same full account, relation, binding, node and port identity.
-func currentAutoWitness(g autoGroup, decisions []u.RouteDecision, first autoReceipt, alternates map[autoReceipt]int64, reception bool) (autoReceipt, bool) {
+func currentAutoWitness(g autoGroup, decisions []u.RouteDecision, first autoReceipt, alternates map[autoReceipt]autoReceiptSample, reception bool) (autoReceipt, bool) {
 	selected := false
 	var best autoReceipt
 	for _, d := range decisions {
@@ -59,16 +73,16 @@ func currentAutoWitness(g autoGroup, decisions []u.RouteDecision, first autoRece
 		}
 		r := autoReceipt{User: d.User, Node: d.Node, Version: d.RelationVersion, Binding: d.BindingVersion, Port: d.Port}
 		if alternates == nil {
-			r.First = first.First
-			if r != first {
+			if g.receiptKey(r) != g.receiptKey(first) {
 				continue
 			}
+			r = first
 		} else {
-			at, ok := alternates[r]
+			sample, ok := alternates[g.receiptKey(r)]
 			if !ok {
 				continue
 			}
-			r.First = at
+			r.First, r.Port = sample.at, sample.port
 		}
 		if !selected || r.First < best.First || r.First == best.First && r.Node < best.Node {
 			best = r
@@ -193,11 +207,12 @@ func autoReceiptUsers(ctx context.Context, tx *sql.Tx, g autoGroup, at, from, un
 	for len(retry) > 0 {
 		batch := retry[:min(256, len(retry))]
 		retry = retry[len(batch):]
-		alternates := map[autoReceipt]int64{}
+		alternates := map[autoReceipt]autoReceiptSample{}
 		err = scanAutoWitnesses(ctx, tx, g, from, until, batch, func(r autoReceipt) {
-			when := r.First
-			r.First = 0
-			alternates[r] = when
+			key := g.receiptKey(r)
+			if prev, ok := alternates[key]; !ok || r.First < prev.at || r.First == prev.at && r.Port < prev.port {
+				alternates[key] = autoReceiptSample{at: r.First, port: r.Port}
+			}
 		})
 		if err != nil {
 			return nil, "", err
@@ -310,8 +325,8 @@ func (s *DBService) autoPromotion(ctx context.Context, tx *sql.Tx, g autoGroup, 
 	}
 nextTarget:
 	for _, target := range targets {
-		checks := selectRouteChecks(inventory[routeHealthHost(target.Host)], g.Ports)
-		if coverageHealth(checks, g.Ports) != "healthy" {
+		checks := inventory[routeHealthHost(target.Host)]
+		if primaryHealth(checks).Status != "healthy" {
 			continue
 		}
 		for _, d := range checks {
@@ -324,15 +339,16 @@ nextTarget:
 		c.Evidence = entryDigest([]any{cp.Key, cp.From, proof, target, autoCheckIdentity(checks)})
 		return c, "", nil
 	}
-	pool, err := s.autoAvailable(ctx, tx, g.Ports, at, 1)
+	pool, err := s.autoAvailable(ctx, tx, 0, at, 1)
 	if err != nil {
 		return nil, "", err
 	}
 	if len(pool) == 0 {
-		return nil, "暂无同范围健康接收组或满足全部端口的空闲备用地址", nil
+		return nil, "暂无同范围健康接收组或检测正常的空闲备用地址", nil
 	}
 	c.Action = "promote"
 	c.Host = pool[0].Host
+	c.autoPoolPort = pool[0].Pool[0].Port
 	c.Policy = role
 	c.Evidence = entryDigest([]any{cp.Key, cp.From, proof, autoPoolIdentity(pool)})
 	return c, "", nil

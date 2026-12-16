@@ -14,9 +14,12 @@ import GroupEditor from './GroupEditor';
 import Migration from './Migration';
 import {ChangeDrawer,ChangeList,HistoryDrawer} from './History';
 
-export function HealthText({value}:{value:Health}) {
+export function HealthText({value,port}:{value:Health;port?:number}) {
   const status=healthLabels[value]?value:'unknown';
-  return <span className={'rp-health rp-health-'+status}>{healthLabels[status]}</span>;
+  return <span>
+    {!!port && <span className="rp-sub" title="仅用于入口健康检测，订阅沿用节点端口">检测端口 {port} · </span>}
+    <span className={'rp-health rp-health-'+status}>{healthLabels[status]}</span>
+  </span>;
 }
 function Status({group:g,at}:{group:Group;at:number}) {
   if(!g.active)return <span className="rp-sub">{g.total===0?'历史空组':'历史分组'}</span>;
@@ -47,6 +50,7 @@ function GroupDetails({group:g,board,edit,members,openChange,close}:{
   const origins=(g.origin_ids||[]).filter(v=>v!==g.id);
   const isReceiver=board.scopes.some(s=>s.receive_group===g.id && s.id===g.address);
   const references=board.references.filter(ref=>ref.host===g.host && ref.group!==g.id);
+  const normal=board.references.find(r=>r.group===g.id&&r.host===g.normal_host);
   const deleteNote=emptyGroupProblem(g,board);
   const remove=g.total===0 && <Button danger disabled={!!deleteNote} onClick={()=>edit({address:g.address,groups:[g.id],action:'deleteEmpty'})}>删除空组</Button>;
   return <Drawer open title={current} width={660} className="rp-drawer" onClose={close}
@@ -70,12 +74,12 @@ function GroupDetails({group:g,board,edit,members,openChange,close}:{
         <div className="rp-inline">
           <h4>{g.temporary_host?'临时入口':'当前入口'}</h4>
           <strong className="rp-host rp-flex">{g.host}</strong>
-          <HealthText value={g.health}/>
+          <HealthText value={g.health} port={g.check_port}/>
         </div>
         {g.temporary_host && <div className="rp-inline">
           <h4>常用入口</h4>
           <a className="rp-host rp-flex" href={'#/dns-failover?tab=entries&host='+encodeURIComponent(g.normal_host)}>{g.normal_host}</a>
-          <HealthText value={board.references.find(r=>r.group===g.id&&r.host===g.normal_host)?.health||'unknown'}/>
+          <HealthText value={normal?.health||'unknown'} port={normal?.check_port}/>
         </div>}
         {!!references.length && <a href={'#/server/manage?host='+encodeURIComponent(g.host)}>
           此地址还有 {count(references.length)} 个配置或下发来源
@@ -190,7 +194,7 @@ function FeedbackGroups({board,initial,members,edit,close}:{
           {title:'反馈组与入口',render:(_,g)=><div className="rp-wrap">
             <strong>{groupName(g)}</strong>
             <div><a className="rp-host" href={'#/server/manage?host='+encodeURIComponent(g.host)}>{g.host}</a></div>
-            <HealthText value={g.health}/>
+            <HealthText value={g.health} port={g.check_port}/>
           </div>},
           {title:'在册',width:92,align:'right',render:(_,g)=>
             <button type="button" className="rp-textlink" onClick={()=>show(g)}>{count(g.total)} 人</button>},

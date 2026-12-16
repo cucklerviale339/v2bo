@@ -8,6 +8,7 @@ import (
 	"log"
 	"math"
 	"net/netip"
+	"slices"
 	"sort"
 	"strconv"
 	"strings"
@@ -29,6 +30,7 @@ type DispatchMonitorSaveRequest struct {
 
 type DispatchMonitor struct {
 	usersvc.DispatchEntry
+	PoolHealth       string                 `json:"pool_health,omitempty"`
 	Ports            []DispatchMonitorPort  `json:"ports,omitempty"`
 	ID               int64                  `json:"id"`
 	CheckPort        int64                  `json:"check_port"`
@@ -177,6 +179,33 @@ func (s *DBService) listDispatchMonitors(ctx context.Context, includeDeleted boo
 	}
 	if err = s.appendDispatchPorts(ctx, s.db, monitors, time.Now().Unix()); err != nil {
 		return nil, err
+	}
+	// A scoped allocation may be checked by the pool alone. Do not display
+	// the monitor editor's default 443 or turn this into a second probe task.
+	if !slices.ContainsFunc(monitors, func(m DispatchMonitor) bool { return m.ID == 0 }) {
+		return monitors, nil
+	}
+	active, err := routeLifecycleActive(ctx, s.db)
+	if err != nil {
+		return nil, err
+	}
+	if active {
+		at, _ := addressClock()
+		current, err := s.routeEndpointIndex(ctx, s.db, at, false)
+		if err != nil {
+			return nil, err
+		}
+		for i := range monitors {
+			m := &monitors[i]
+			if m.ID != 0 {
+				continue
+			}
+			checks := current[routeHealthHost(m.Host)]
+			if len(checks) > 0 && checks[0].Source == "pool" {
+				health := primaryHealth(checks)
+				m.CheckPort, m.PoolHealth = health.Port, health.Status
+			}
+		}
 	}
 	return monitors, nil
 }

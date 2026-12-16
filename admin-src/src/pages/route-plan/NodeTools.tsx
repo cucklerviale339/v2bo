@@ -134,7 +134,10 @@ function AddressLookup({board,initial,close,filter}:{board:Board;initial:string;
             <button type="button" className="rp-textlink" disabled={!r.users} onClick={()=>show(r)}>{count(r.users)} 人</button>},
           {title:<Tooltip title="近 24 小时，包含当前订阅已失效的用户。">实际响应</Tooltip>,align:'right',width:116,sorter:(a,b)=>a.actual-b.actual,
             render:(_,r)=>r.actual?<button type="button" className="rp-textlink" onClick={()=>show(r,'actual')}>{count(r.actual)} 人</button>:'无记录'},
-          {title:'健康',width:108,render:(_,r)=><span className={'rp-health rp-health-'+r.health}>{healthLabels[r.health]||'健康未知'}</span>},
+          {title:'入口健康',width:120,render:(_,r)=><div>
+            <span className={'rp-health rp-health-'+r.health}>{healthLabels[r.health]||'健康未知'}</span>
+            {!!r.check_port && <div className="rp-sub">检测端口 {r.check_port}</div>}
+          </div>},
         ]}/>
       <div className="rp-sub">{time(board.at)} · 预计按最近已知客户端计算。下表实际响应按近 24 小时的全部用户统计。{!board.complete&&'记录不完整。'}{receiptHint}</div>
     </div>

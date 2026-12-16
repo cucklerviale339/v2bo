@@ -25,6 +25,27 @@ func TestRoutePortsMatchProjection(t *testing.T) {
 	}
 }
 
+func TestRouteRandomPortBoundsMatchRenderer(t *testing.T) {
+	for _, kind := range []string{"vmess", "trojan", "vless", "shadowsocks", "anytls"} {
+		for _, raw := range []string{"60000-65535", " 65535 - 60000 "} {
+			lo, hi, ok := RandomServicePortBounds(kind, raw)
+			if !ok || lo != 60000 || hi != 65535 {
+				t.Fatal(kind, raw, lo, hi, ok)
+			}
+		}
+		for _, raw := range []string{"443", "443,8443", "443-449,8443", "60000:65535", "0-443", "443-65536", "443-xyz"} {
+			if _, _, ok := RandomServicePortBounds(kind, raw); ok {
+				t.Fatal("non-random port specification", kind, raw)
+			}
+		}
+	}
+	for _, kind := range []string{"hysteria", "tuic", "v2node", "other"} {
+		if _, _, ok := RandomServicePortBounds(kind, "60000-65535"); ok {
+			t.Fatal("a non-random protocol was credited for a range", kind)
+		}
+	}
+}
+
 func TestRoutePortsPreserveRandomRangeAndHopping(t *testing.T) {
 	s := &DBService{}
 	row := map[string]any{"id": int64(1), "port": "8000-8005"}

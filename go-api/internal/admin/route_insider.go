@@ -174,20 +174,7 @@ func (e *routeEdit) insiderAction(ctx context.Context) error {
 			}
 		}
 		if req.Host != "" && (old == nil || !old.enabled || old.host != req.Host) {
-			ports := map[int64]bool{}
-			for uid := range e.selected {
-				for _, d := range e.pre.results[uid] {
-					if d.Source != "extra" {
-						ports[d.Port] = true
-					}
-				}
-			}
-			if len(ports) == 0 {
-				for _, v := range allScopedPorts(e.pre) {
-					ports[v] = true
-				}
-			}
-			if err = e.checkHost(ctx, req.Host, 0, 0, sortedRouteKeys(ports)); err != nil {
+			if err = e.checkHost(ctx, req.Host, 0); err != nil {
 				return err
 			}
 		}

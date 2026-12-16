@@ -91,8 +91,8 @@ func (a routeResources) reserveAliases(aliases []routeAlias) {
 
 // One source for reservations and the administrative lookup. A disabled
 // explicit address remains reserved, while only active extra nodes count.
-// The caller only sees an address, a port and a rule identifier, never a URL.
-func visitGlobalReferences(ctx context.Context, q dispatchQueryer, visit func(routeSourceKey, int64)) error {
+// Only expose the parsed address and rule identifier, never a URL.
+func visitGlobalReferences(ctx context.Context, q dispatchQueryer, visit func(routeSourceKey)) error {
 	return scanRouteRows(ctx, q, `SELECT id,host,CASE WHEN enabled=1 THEN extra_nodes ELSE '' END
  FROM v2_insider_rule WHERE host<>'' OR (enabled=1 AND extra_nodes NOT IN ('','[]','null')) ORDER BY id`, func(row *sql.Rows) error {
 		var id int64
@@ -101,7 +101,7 @@ func visitGlobalReferences(ctx context.Context, q dispatchQueryer, visit func(ro
 			return err
 		}
 		if host = normRouteHost(host); host != "" {
-			visit(routeSourceKey{host: host, source: "insider", rule: id}, 0)
+			visit(routeSourceKey{host: host, source: "insider", rule: id})
 		}
 		if raw == "" || raw == "[]" || raw == "null" {
 			return nil
@@ -120,22 +120,15 @@ func visitGlobalReferences(ctx context.Context, q dispatchQueryer, visit func(ro
 			if host == "" || err != nil || port <= 0 || port > 65535 {
 				return fmt.Errorf("无法核实全局规则 #%d 的附加地址", id)
 			}
-			visit(routeSourceKey{host: host, source: "extra", rule: id}, port)
+			visit(routeSourceKey{host: host, source: "extra", rule: id})
 		}
 		return nil
 	})
 }
 
 func collectGlobalReferences(ctx context.Context, tx *sql.Tx, add func(routeSourceKey) *routeCount) error {
-	return visitGlobalReferences(ctx, tx, func(k routeSourceKey, port int64) {
-		ref := add(k)
-		ref.configured = true
-		if port > 0 {
-			if ref.ports == nil {
-				ref.ports = map[int64]bool{}
-			}
-			ref.ports[port] = true
-		}
+	return visitGlobalReferences(ctx, tx, func(k routeSourceKey) {
+		add(k).configured = true
 	})
 }
 
@@ -186,7 +179,7 @@ func routeResourceInventory(ctx context.Context, q dispatchQueryer, at int64, pr
 	if err != nil {
 		return nil, err
 	}
-	err = visitGlobalReferences(ctx, q, func(k routeSourceKey, _ int64) {
+	err = visitGlobalReferences(ctx, q, func(k routeSourceKey) {
 		name := fmt.Sprintf("内鬼管理规则 #%d", k.rule)
 		if k.source == "extra" {
 			name = fmt.Sprintf("全局规则 #%d 附加节点", k.rule)

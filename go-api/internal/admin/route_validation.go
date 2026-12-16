@@ -3,41 +3,22 @@ package admin
 import (
 	"context"
 	"fmt"
-	u "forest/go-api/internal/user"
-	"strconv"
 	"strings"
+
+	u "forest/go-api/internal/user"
 )
 
-func routeServingPorts(raw string) []int64 {
-	set := map[int64]bool{}
-	for _, piece := range strings.Split(raw, ",") {
-		if left, right, ok := strings.Cut(strings.ReplaceAll(piece, ":", "-"), "-"); ok {
-			a, firstErr := strconv.ParseUint(strings.TrimSpace(left), 10, 16)
-			b, lastErr := strconv.ParseUint(strings.TrimSpace(right), 10, 16)
-			if firstErr != nil || lastErr != nil || a == 0 || b == 0 {
-				set[0] = true
-				continue
-			}
-			lo, hi := int64(min(a, b)), int64(max(a, b))
-			// Monitors support one primary and at most 64 additional ports.
-			// Do not infer full health from the edges of a wider range.
-			if hi-lo > 64 {
-				set[0], set[lo], set[hi] = true, true, true
-			} else {
-				for port := lo; port <= hi; port++ {
-					set[port] = true
-				}
-			}
-			continue
-		}
-		n, err := strconv.ParseInt(strings.TrimSpace(piece), 10, 64)
-		if err != nil || n <= 0 || n > 65535 {
-			n = 0
-		}
-		set[n] = true
+const routeHealthWarning = "目标入口未配置主检测端口或近期证据不足。请核实后明确确认并填写原因"
+
+// A new healthy sample on the same port does not invalidate a preview.
+// A different check port for any affected destination does.
+func (e *routeEdit) recordCheckPort(host string, port int64) {
+	if e.checkedPorts == nil {
+		e.checkedPorts = map[string]int64{}
 	}
-	return sortedRouteKeys(set)
+	e.checkedPorts[routeHealthHost(host)] = port
 }
+
 func (e *routeEdit) block(s string) {
 	for _, m := range e.result.Blocked {
 		if m == s {
@@ -132,20 +113,15 @@ func (e *routeEdit) validateDestinations(ctx context.Context, next *routeSnapsho
 	if err := e.validateDefaultReservations(ctx, next); err != nil {
 		return err
 	}
-	wanted := map[string]map[int64]bool{}
+	wanted := map[string]bool{}
 	unknown := false
-	need := func(host string, ports []int64) {
+	need := func(host string) {
 		host = routeHealthHost(host)
 		if host == "" {
 			unknown = true
 			return
 		}
-		if wanted[host] == nil {
-			wanted[host] = map[int64]bool{}
-		}
-		for _, port := range ports {
-			wanted[host][port] = true
-		}
+		wanted[host] = true
 	}
 	// A user whose subscription is expired, hidden or globally overridden can
 	// still be assigned to an existing group. Validate that destination once.
@@ -172,18 +148,9 @@ func (e *routeEdit) validateDestinations(ctx context.Context, next *routeSnapsho
 			continue
 		}
 		movedTo[id] = true
-		if ports := next.ports(g.Address); len(ports) > 0 {
-			need(g.Host, ports)
+		if next.hasServingNodes(g.Address) {
+			need(g.Host)
 		}
-	}
-	portCache := map[string][]int64{}
-	portsFor := func(n *RouteNode) []int64 {
-		if v, ok := portCache[n.Port]; ok {
-			return v
-		}
-		ports := routeServingPorts(n.Port)
-		portCache[n.Port] = ports
-		return ports
 	}
 	checkedViews := map[routeViewPair]bool{}
 	for uid := range e.selected {
@@ -215,21 +182,17 @@ func (e *routeEdit) validateDestinations(ctx context.Context, next *routeSnapsho
 					if ok && !old.Unknown && old.Host == host && a != nil && a.Port == b.Port {
 						continue
 					}
-					need(host, portsFor(b))
+					need(host)
 				}
 			}
 			if ok && line.Host == old.Host && line.Port == old.Port && line.Unknown == old.Unknown && (a == nil || b == nil || a.Port == b.Port) {
 				continue
 			}
-			ports := []int64{line.Port}
-			if b != nil {
-				ports = portsFor(b)
-			}
 			if line.Unknown {
 				unknown = true
 				continue
 			}
-			need(line.Host, ports)
+			need(line.Host)
 		}
 		// Condition-dependent defaults may be different for a different ID,
 		// plan or registration date even with the same visible projection.
@@ -246,7 +209,7 @@ func (e *routeEdit) validateDestinations(ctx context.Context, next *routeSnapsho
 			continue
 		}
 		for h := range routeDefaultBranches(n.Host) {
-			need(h, portsFor(n))
+			need(h)
 		}
 	}
 	e.visitAlternativeClients(next, need)
@@ -258,18 +221,19 @@ func (e *routeEdit) validateDestinations(ctx context.Context, next *routeSnapsho
 		failures := 0
 		missing := 0
 		for _, host := range sortedRouteKeys(wanted) {
-			ports := sortedRouteKeys(wanted[host])
-			switch check(host, ports) {
+			health := check(host)
+			e.recordCheckPort(host, health.Port)
+			switch health.Status {
 			case "unhealthy":
 				if failures < 4 {
-					e.block(fmt.Sprintf("目标 %s 存在近期失败的服务端口，请先排查", host))
+					e.block(fmt.Sprintf("目标 %s 的主检测端口 %d 近期失败，请先排查", host, health.Port))
 				}
 				failures++
 			case "healthy":
 			default:
 				unknown = true
 				if missing < 8 {
-					e.warn(fmt.Sprintf("目标 %s 的服务端口 %v 缺少完整健康证据", host, ports))
+					e.warn(fmt.Sprintf("目标 %s 缺少近期入口检测证据", host))
 				}
 				missing++
 			}
@@ -282,7 +246,7 @@ func (e *routeEdit) validateDestinations(ctx context.Context, next *routeSnapsho
 		}
 	}
 	if unknown {
-		e.warn("目标入口未覆盖全部端口或近期证据不足。请核实后明确确认并填写原因")
+		e.warn(routeHealthWarning)
 		if e.actor == 0 || !e.command.AcceptUnknown || e.command.Note == "" {
 			e.block("入口健康未知，需要人工核实并填写原因")
 		}

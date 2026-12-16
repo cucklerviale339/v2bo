@@ -49,23 +49,21 @@ func (e *routeEdit) coolReleasedGroupHost(ctx context.Context, host string) erro
 	}
 	return coolEntry(ctx, e.tx, host)
 }
-func (e *routeEdit) checkHost(ctx context.Context, host string, scope int64, existing int64, ports []int64) error {
+func (e *routeEdit) checkHost(ctx context.Context, host string, existing int64) error {
 	if !addrutil.IsIPOrHostname(host) || len(host) > 253 {
 		return errors.New("请输入有效的 IP 或域名")
 	}
 	c := e.command
-	if ports == nil {
-		ports = e.pre.ports(scope)
-	}
-	health, err := e.svc.routeHealth(ctx, e.tx, host, ports, e.pre.state.At)
+	health, err := e.svc.routeHealth(ctx, e.tx, host, e.pre.state.At)
 	if err != nil {
 		return err
 	}
-	if health == "unhealthy" {
-		e.block("目标入口有近期失败证据，请先检查线路和端口")
-	}
-	if health != "healthy" && health != "unhealthy" {
-		e.warn("目标入口未覆盖全部端口或近期证据不足。请核实后明确确认并填写原因")
+	e.recordCheckPort(host, health.Port)
+	switch health.Status {
+	case "unhealthy":
+		e.block(fmt.Sprintf("目标 %s 的主检测端口 %d 近期失败，请先排查", host, health.Port))
+	case "unknown":
+		e.warn(routeHealthWarning)
 		if e.actor == 0 || !c.AcceptUnknown || c.Note == "" {
 			e.block("入口健康未知，需要人工核实并填写原因")
 		}
@@ -116,7 +114,7 @@ func (e *routeEdit) newGroup(ctx context.Context, role string, parent *RouteGrou
 	if !validGroupPolicy(policy) {
 		return 0, errors.New("分组策略无效")
 	}
-	if err := e.checkHost(ctx, c.Host, c.Address, 0, nil); err != nil {
+	if err := e.checkHost(ctx, c.Host, 0); err != nil {
 		return 0, err
 	}
 	if len(e.result.Blocked) > 0 {
@@ -151,7 +149,7 @@ func (e *routeEdit) setHost(ctx context.Context, g *RouteGroup, host string, tem
 		}
 		return nil
 	}
-	if err := e.checkHost(ctx, host, g.Address, g.ID, nil); err != nil {
+	if err := e.checkHost(ctx, host, g.ID); err != nil {
 		return err
 	}
 	if len(e.result.Blocked) > 0 {
@@ -331,7 +329,7 @@ func (e *routeEdit) groupAction(ctx context.Context) error {
 				}
 			}
 			if c.Action == "keep" {
-				if err = e.checkHost(ctx, g.TemporaryHost, g.Address, g.ID, nil); err != nil {
+				if err = e.checkHost(ctx, g.TemporaryHost, g.ID); err != nil {
 					return err
 				}
 				_, err = e.tx.ExecContext(ctx, `UPDATE v2_dispatch_investigation_group SET host=temporary_host,monitor_id=temporary_monitor_id,temporary_host='',temporary_monitor_id=0,revision=revision+1 WHERE id=$1`, id)

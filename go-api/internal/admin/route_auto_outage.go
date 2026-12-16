@@ -40,19 +40,12 @@ func autoPriorFault(ctx context.Context, tx *sql.Tx, g autoGroup, first int64) (
 	return prior, err
 }
 
-func allFailedPorts(checks []routeEndpoint, ports []int64) bool {
-	if len(checks) == 0 || len(ports) == 0 {
+func allPrimaryProbesFailed(checks []routeEndpoint) bool {
+	if primaryHealth(checks).Status != "unhealthy" {
 		return false
 	}
-	available := map[int64]bool{}
 	for _, d := range checks {
 		if !d.Known || d.Success || d.ProbeID <= 0 {
-			return false
-		}
-		available[d.Port] = true
-	}
-	for _, port := range ports {
-		if port <= 0 || port > 65535 || !available[port] {
 			return false
 		}
 	}
@@ -158,14 +151,14 @@ func autoFailureSpan(samples []DispatchHistorySample, d routeEndpoint, at, cutof
 }
 
 func (s *DBService) autoOutage(ctx context.Context, tx *sql.Tx, g autoGroup, checks []routeEndpoint, at int64) (*RouteCommand, string, error) {
-	if !allFailedPorts(checks, g.Ports) {
-		return nil, "部分线路或端口缺少一致失败证据，仅告警", nil
+	if !allPrimaryProbesFailed(checks) {
+		return nil, "主检测端口的各探针未一致确认故障，仅告警", nil
 	}
 	cutoff := max(g.Armed, g.Since)
 	var first int64
 	samplingSlop := int64(60)
 	identities := map[string]bool{}
-	probes := map[int64]map[string]bool{}
+	probes := map[string]bool{}
 	isolated := g.Policy == "smart" && g.Role != "review"
 	for _, d := range checks {
 		samplingSlop = max(samplingSlop, d.Interval+(d.Timeout+999)/1000)
@@ -184,17 +177,12 @@ func (s *DBService) autoOutage(ctx context.Context, tx *sql.Tx, g autoGroup, che
 			first = start
 		}
 		identities[autoResolvedIP(g.Host, d.IP)] = true
-		if probes[d.Port] == nil {
-			probes[d.Port] = map[string]bool{}
-		}
 		if line := autoResolvedIP("", d.ProbeIP); line != "" {
-			probes[d.Port][line] = true
+			probes[line] = true
 		}
 	}
-	for _, p := range probes {
-		if len(p) < 2 {
-			isolated = false
-		}
+	if len(probes) < 2 {
+		isolated = false
 	}
 	if len(identities) != 1 || identities[""] {
 		isolated = false
@@ -214,12 +202,13 @@ func (s *DBService) autoOutage(ctx context.Context, tx *sql.Tx, g autoGroup, che
 	if err != nil {
 		return nil, "", err
 	}
-	pool, err := s.availableWithResources(ctx, tx, g.Ports, at, 2, resources)
+	port := checks[0].Port
+	pool, err := s.availableWithResources(ctx, tx, port, at, 2, resources)
 	if err != nil {
 		return nil, "", err
 	}
 	if len(pool) == 0 {
-		return nil, "没有覆盖全部端口且健康的空闲备用地址，仅告警", nil
+		return nil, "没有同检测端口的健康空闲备用地址，仅告警", nil
 	}
 	if len(pool) < 2 {
 		isolated = false
@@ -274,8 +263,8 @@ func (s *DBService) autoOutage(ctx context.Context, tx *sql.Tx, g autoGroup, che
 			return nil, "", err
 		}
 	}
-	c := &RouteCommand{Action: "temporary", Group: g.ID, Host: pool[0].Host, Hours: 24,
-		Note:      "全部受监控端口持续故障，临时保通并保留原组和常用地址，待人工复核",
+	c := &RouteCommand{Action: "temporary", Group: g.ID, Host: pool[0].Host, Hours: 24, autoPoolPort: port,
+		Note:      "入口主检测端口持续故障，临时保通并保留原组和常用地址，待人工复核",
 		autoProof: autoFailureProof{First: first, Isolated: isolated, Role: g.Role}}
 	if ready {
 		c.Action = "split"

@@ -54,22 +54,16 @@ func TestRouteKnownGlobalResultWinsOverMissingClient(t *testing.T) {
 	}
 }
 
-func TestRoutePortListValidationAndMonitorCoverage(t *testing.T) {
+func TestRoutePortListValidation(t *testing.T) {
 	for _, raw := range []string{"", "0", "90000", "443,0", "1,,2", "443,abc", "-1", "443-0", "3-4-5", "1:65536"} {
 		if u.ValidRoutePorts(raw) {
 			t.Fatal("invalid list accepted", raw)
 		}
 	}
-	for _, raw := range []string{"443", "443,8443", " 443, 8443:8445 ", "60000-65535"} {
+	for _, raw := range []string{"443", "443,8443", " 443, 8443:8445 ", "443,445:443, 8443", "60000-65535"} {
 		if !u.ValidRoutePorts(raw) {
 			t.Fatal("valid list rejected", raw)
 		}
-	}
-	if got := routeServingPorts("443,445:443, 8443"); !slices.Equal(got, []int64{443, 444, 445, 8443}) {
-		t.Fatal(got)
-	}
-	if got := routeServingPorts("60000-65535"); !slices.Equal(got, []int64{0, 60000, 65535}) {
-		t.Fatal("large ranges must stay unknown", got)
 	}
 }
 

@@ -18,6 +18,7 @@ const routeRetired = "此操作已迁移，请从备用监控的谁是卧底或�
 
 type RouteCommand struct {
 	autoProof          autoFailureProof
+	autoPoolPort       int64
 	Mode               string        `json:"mode"`
 	Revision           string        `json:"revision"`
 	Request            string        `json:"request"`
@@ -125,6 +126,7 @@ type RouteGroup struct {
 	Hidden          int     `json:"hidden"`
 	Unknown         int     `json:"unknown"`
 	Health          string  `json:"health"`
+	CheckPort       int64   `json:"check_port,omitempty"`
 	ReviewAt        int64   `json:"review_at"`
 	Note            string  `json:"note"`
 	Revision        int64   `json:"revision"`
@@ -182,6 +184,7 @@ type RouteRef struct {
 	Users      int    `json:"users"`
 	Actual     int    `json:"actual"`
 	Health     string `json:"health"`
+	CheckPort  int64  `json:"check_port,omitempty"`
 	Nodes      int    `json:"nodes"`
 }
 type RouteRuleCount struct {

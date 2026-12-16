@@ -48,7 +48,7 @@ func (p *routeSnapshot) possibleAddresses(id int64, n *RouteNode, override u.Rou
 	return candidates
 }
 
-func (e *routeEdit) visitAlternativeClients(next *routeSnapshot, need func(string, []int64)) {
+func (e *routeEdit) visitAlternativeClients(next *routeSnapshot, need func(string)) {
 	global := e.command.Action == "insider" || e.command.Action == "insiderDelete"
 	feedback := e.feedbackEdit()
 	if !global && !feedback && len(e.moves) == 0 && len(e.affectedNodes) == 0 {
@@ -80,7 +80,6 @@ func (e *routeEdit) visitAlternativeClients(next *routeSnapshot, need func(strin
 		if edited && prev != nil && n.Address == prev.Address && n.Port == prev.Port && n.Host == prev.Host && n.Visible == prev.Visible && n.profile == prev.profile && e.command.Action == "bind" {
 			continue
 		}
-		ports := routeServingPorts(n.Port)
 		checked := map[string]bool{}
 		visit := func(uid int64) {
 			a := next.users[uid]
@@ -117,7 +116,7 @@ func (e *routeEdit) visitAlternativeClients(next *routeSnapshot, need func(strin
 					}
 				}
 				if !unchanged {
-					need(host, ports)
+					need(host)
 					checked[host] = true
 				}
 			}

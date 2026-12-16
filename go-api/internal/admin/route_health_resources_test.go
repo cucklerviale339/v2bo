@@ -71,7 +71,7 @@ func TestPostgresScopedPoolExcludesRetiredAndOccupiedResources(t *testing.T) {
 			t.Fatal(test, shared, cooling)
 		}
 	}
-	pool, err := f.s.autoAvailable(f.ctx, tx, []int64{18443}, at, 5)
+	pool, err := f.s.autoAvailable(f.ctx, tx, 18443, at, 5)
 	if err != nil || len(pool) != 1 || pool[0].Host != "192.0.2.84" {
 		t.Fatal("unexpected automatic reserve", pool, err)
 	}
@@ -99,11 +99,11 @@ func TestPostgresScopedPoolExcludesRetiredAndOccupiedResources(t *testing.T) {
 	}
 }
 
-func TestPostgresScopedPoolRequiresAllProbesAndEveryPort(t *testing.T) {
+func TestPostgresScopedPoolRequiresAllProbesOnSelectedPort(t *testing.T) {
 	f, _ := newScopedAutoFixture(t)
 	f.pool("192.0.2.231")
 	f.poolAtPort(443, "192.0.2.231")
-	check := func(want int) {
+	check := func(port int64, want int) {
 		t.Helper()
 		at, _ := addressClock()
 		tx, e := f.db.BeginTx(f.ctx, nil)
@@ -111,19 +111,26 @@ func TestPostgresScopedPoolRequiresAllProbesAndEveryPort(t *testing.T) {
 			t.Fatal(e)
 		}
 		defer tx.Rollback()
-		out, e := f.s.autoAvailable(f.ctx, tx, []int64{443, 18443}, at, 2)
+		out, e := f.s.autoAvailable(f.ctx, tx, port, at, 2)
 		if e != nil || len(out) != want {
 			t.Fatal(out, want, e)
 		}
 	}
-	check(1)
+	check(0, 1) // two targets on one address cannot serve two groups
+	check(443, 1)
+	check(18443, 1)
+	check(9443, 0)
 	f.exec(`UPDATE v2_dispatch_check_binding b SET success=false FROM v2_dispatch_check_target t
    WHERE t.id=b.target_id AND t.port=443`)
-	check(0)
+	check(443, 0)
+	check(18443, 1)
+	check(0, 1)
 	f.exec(`UPDATE v2_dispatch_check_binding SET success=true`)
 	second := f.probe("offline peer")
 	f.exec(`UPDATE v2_dns_probe SET last_heartbeat_at=1 WHERE id=$1`, second)
-	check(0)
+	check(443, 0)
+	check(18443, 0)
+	check(0, 0)
 	pool, err := f.s.ListDispatchPool(f.ctx)
 	if err != nil || len(pool) != 2 {
 		t.Fatal(err, pool)

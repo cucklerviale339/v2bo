@@ -719,21 +719,39 @@ func serverPortInt(value any) (int64, bool) {
 	}
 }
 
-func randomPortInRange(raw string) (int64, bool) {
+// RandomServicePortBounds exposes only the ranges the subscription renderer
+// actually samples. Lists, hopping specs and other protocols remain exact.
+func RandomServicePortBounds(kind, raw string) (int64, int64, bool) {
+	if strings.Contains(raw, "-") {
+		for _, table := range serverFetchTables {
+			if table.serverType == kind && table.randomizePort {
+				return randomPortBounds(raw)
+			}
+		}
+	}
+	return 0, 0, false
+}
+
+func randomPortBounds(raw string) (int64, int64, bool) {
 	parts := strings.SplitN(raw, "-", 2)
 	if len(parts) != 2 {
-		return 0, false
+		return 0, 0, false
 	}
 	start, err := strconv.ParseInt(strings.TrimSpace(parts[0]), 10, 64)
 	if err != nil {
-		return 0, false
+		return 0, 0, false
 	}
 	end, err := strconv.ParseInt(strings.TrimSpace(parts[1]), 10, 64)
 	if err != nil || start < 1 || start > 65535 || end < 1 || end > 65535 {
-		return 0, false
+		return 0, 0, false
 	}
-	if end < start {
-		start, end = end, start
+	return min(start, end), max(start, end), true
+}
+
+func randomPortInRange(raw string) (int64, bool) {
+	start, end, ok := randomPortBounds(raw)
+	if !ok {
+		return 0, false
 	}
 	if start == end {
 		return start, true
