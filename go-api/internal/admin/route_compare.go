@@ -28,9 +28,13 @@ func routeLabel(v comparedRoute) string {
 	if v.Host == "" {
 		return "不下发"
 	}
-	s := map[string]string{"extra": "额外节点", "insider": "全局指定", "default": "节点默认", "group": "分组"}[v.Source]
+	s := map[string]string{"extra": "额外节点", "insider": "全局指定", "default": "节点默认", "group": "分组", "feedback": "手动反馈"}[v.Source]
 	if v.Group != 0 {
-		s = fmt.Sprintf("分组 #%d", v.Group)
+		if v.Source == "feedback" {
+			s = fmt.Sprintf("手动反馈 #%d", v.Group)
+		} else {
+			s = fmt.Sprintf("分组 #%d", v.Group)
+		}
 	} else if v.Rule != 0 {
 		s += fmt.Sprintf(" #%d", v.Rule)
 	}
@@ -68,6 +72,9 @@ func (e *routeEdit) compare(next *routeSnapshot) error {
 	for key, old := range p.links {
 		after, ok := next.links[key]
 		target, moving := e.moves[key.user]
+		if !ok && c.Action == "feedbackRemove" && moving && key.scope == 0 && target == 0 && old.group == c.Group {
+			continue
+		}
 		if !ok || ((!moving || key.scope != c.Address) && old != after) || (moving && key.scope == c.Address && (after.group != target || old.version == after.version)) {
 			return errors.New("变更超出确认的成员范围，操作已撤回")
 		}
@@ -80,7 +87,7 @@ func (e *routeEdit) compare(next *routeSnapshot) error {
 		}
 	}
 	for uid, target := range e.moves {
-		if a, exists := next.links[routeKey{c.Address, uid}]; !exists || a.group != target {
+		if a, exists := next.links[routeKey{c.Address, uid}]; (!exists && c.Action != "feedbackRemove") || a.group != target {
 			return errors.New("成员未按预期交接")
 		}
 	}
@@ -147,7 +154,12 @@ func (e *routeEdit) compare(next *routeSnapshot) error {
 			a, existed := old[key]
 			b, exists := now[key]
 			if !global && !e.affectedNodes[key] {
-				if !e.selected[uid] || !existed || !exists || a.Scope != c.Address || b.Scope != c.Address || a.Source == "insider" || b.Source == "insider" || a.Source == "extra" || b.Source == "extra" {
+				scopeOk := a.Scope == c.Address && b.Scope == c.Address
+				if e.feedbackEdit() {
+					n := p.nodes[key]
+					scopeOk = n != nil && !n.Independent && a.Scope == b.Scope && (a.Source == "feedback" || b.Source == "feedback")
+				}
+				if !e.selected[uid] || !existed || !exists || !scopeOk || a.Source == "insider" || b.Source == "insider" || a.Source == "extra" || b.Source == "extra" {
 					return fmt.Errorf("用户 #%d 节点 %s 的结果超出本次选择，操作已撤回", uid, key)
 				}
 			}
@@ -200,6 +212,10 @@ func (e *routeEdit) compare(next *routeSnapshot) error {
 			if moved {
 				item.Before = assignmentLabel(p.links[routeKey{c.Address, uid}].group)
 				item.After = assignmentLabel(e.moves[uid])
+				if e.feedbackEdit() {
+					item.Before = e.from
+					item.After = e.to
+				}
 			} else {
 				item.Before = e.from
 				item.After = e.to

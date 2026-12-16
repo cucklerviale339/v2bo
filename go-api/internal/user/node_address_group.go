@@ -27,6 +27,7 @@ type nodeAddressRule struct {
 	ExtraNodes         []string
 	ExtraNodesPosition string
 	ExtraNodeSource    string
+	ExcludeIndependent bool
 }
 
 func (s *DBService) loadNodeAddressSelector(ctx context.Context) (*nodeAddressSelector, error) {

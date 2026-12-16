@@ -123,7 +123,7 @@ func (c *routeInventory) observe(id int64, routes []RouteDecision) {
 			continue
 		}
 		switch r.Source {
-		case "group":
+		case "group", "feedback":
 			m := c.members[r.Group]
 			if m.IDs == nil {
 				m = InvestigationMembers{Host: r.Host, IDs: map[int64]bool{}}
@@ -131,7 +131,7 @@ func (c *routeInventory) observe(id int64, routes []RouteDecision) {
 			}
 			m.IDs[id] = true
 			if c.groupNames[r.Group] == "" {
-				c.groupNames[r.Group] = fmt.Sprintf("谁是卧底 #%d", r.Group)
+				c.groupNames[r.Group] = routeMonitorGroupName(r.Group, r.Source == "feedback")
 			}
 			c.add(r.Host, c.groupNames[r.Group], id)
 		case "insider":
@@ -149,13 +149,20 @@ func (c *routeInventory) observe(id int64, routes []RouteDecision) {
 	}
 }
 
+func routeMonitorGroupName(id int64, feedback bool) string {
+	if feedback {
+		return fmt.Sprintf("反馈组 #%d", id)
+	}
+	return fmt.Sprintf("谁是卧底 #%d", id)
+}
+
 // Preserve monitored destinations during maintenance and while a group has
 // no current eligible recipient. Never infer members from a shared address.
 func routeCatalog(ctx context.Context, q DispatchQueryer) ([]DispatchEntry, map[int64]InvestigationMembers, error) {
 	c := newRouteInventory()
 	err := withRouteRead(ctx, q, func(q DispatchQueryer) error {
-		rows, err := q.QueryContext(ctx, `SELECT id,host,temporary_host FROM v2_dispatch_investigation_group
-WHERE active AND route_scope='business' AND address_id>0 ORDER BY id`)
+		rows, err := q.QueryContext(ctx, `SELECT id,host,temporary_host,route_scope='global' FROM v2_dispatch_investigation_group g
+WHERE (active AND route_scope='business' AND address_id>0) OR (`+feedbackTargetSQL+`) ORDER BY id`)
 		if err != nil {
 			return err
 		}
@@ -163,7 +170,8 @@ WHERE active AND route_scope='business' AND address_id>0 ORDER BY id`)
 		for rows.Next() {
 			var id int64
 			var regular, temporary string
-			if err := rows.Scan(&id, &regular, &temporary); err != nil {
+			var feedback bool
+			if err := rows.Scan(&id, &regular, &temporary, &feedback); err != nil {
 				return err
 			}
 			regular, temporary = NormalizeDispatchHost(regular), NormalizeDispatchHost(temporary)
@@ -175,7 +183,8 @@ WHERE active AND route_scope='business' AND address_id>0 ORDER BY id`)
 				current = temporary
 				c.add(regular, fmt.Sprintf("谁是卧底 #%d 原地址", id), 0)
 			}
-			c.add(current, fmt.Sprintf("谁是卧底 #%d", id), 0)
+			c.groupNames[id] = routeMonitorGroupName(id, feedback)
+			c.add(current, c.groupNames[id], 0)
 			c.members[id] = InvestigationMembers{Host: current, IDs: map[int64]bool{}}
 		}
 		if err := rows.Err(); err != nil {
@@ -203,7 +212,7 @@ func routeSubscriptionCounts(ctx context.Context, q DispatchQueryer, at int64, c
 					continue
 				}
 				count++
-				if r.Source == "group" {
+				if r.Source == "group" || r.Source == "feedback" {
 					if byGroup[r.Group] == nil {
 						byGroup[r.Group] = map[int64]bool{}
 					}

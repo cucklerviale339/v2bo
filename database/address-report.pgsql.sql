@@ -177,7 +177,10 @@ BEGIN
  IF EXISTS (SELECT FROM v2_entry_routing WHERE id=1 AND enabled) THEN
   INSERT INTO v2_entry_timeline(address_id,user_id,root_id,origin_host,prior_group,next_group,prior_host,next_host,kind)
   SELECT a.address_id,a.user_id,NEW.root_id,'',NEW.id,NEW.id,prev,dest,reason
-  FROM v2_entry_assignment a WHERE a.group_id=NEW.id AND a.address_id=NEW.address_id;
+  FROM v2_entry_assignment a WHERE a.group_id=NEW.id AND a.address_id=NEW.address_id
+  UNION ALL
+  SELECT 0,f.user_id,NEW.root_id,'*',NEW.id,NEW.id,prev,dest,reason
+  FROM v2_entry_feedback_member f WHERE f.group_id=NEW.id AND NEW.address_id=0;
   RETURN NULL;
  END IF;
  INSERT INTO v2_entry_timeline(user_id,root_id,origin_host,prior_group,next_group,prior_host,next_host,kind)
@@ -286,6 +289,10 @@ CREATE TABLE IF NOT EXISTS v2_entry_routing (
  revision bigint NOT NULL DEFAULT 1, report jsonb NOT NULL DEFAULT '{}'
 );
 INSERT INTO v2_entry_routing(id) VALUES(1) ON CONFLICT DO NOTHING;
+ALTER TABLE v2_entry_routing ADD COLUMN IF NOT EXISTS roles_adopted boolean NOT NULL DEFAULT false;
+ALTER TABLE v2_entry_routing ADD COLUMN IF NOT EXISTS promotion_paused boolean NOT NULL DEFAULT false;
+ALTER TABLE v2_entry_routing ADD COLUMN IF NOT EXISTS promotion_observation_only boolean NOT NULL DEFAULT false;
+ALTER TABLE v2_insider_rule ADD COLUMN IF NOT EXISTS exclude_independent boolean NOT NULL DEFAULT false;
 ALTER TABLE v2_node_address_binding ADD COLUMN IF NOT EXISTS version bigint NOT NULL DEFAULT 1;
 ALTER TABLE v2_dispatch_investigation_group ADD COLUMN IF NOT EXISTS address_id integer NOT NULL DEFAULT 0;
 CREATE UNIQUE INDEX IF NOT EXISTS entry_group_address_unique ON v2_dispatch_investigation_group(address_id,id);
@@ -295,12 +302,25 @@ CREATE TABLE IF NOT EXISTS v2_entry_assignment(
  PRIMARY KEY(address_id,user_id),
  FOREIGN KEY(address_id,group_id) REFERENCES v2_dispatch_investigation_group(address_id,id) DEFERRABLE INITIALLY DEFERRED
 );
+-- A migrated address may only have applied on one branch of an existing
+-- node expression. There is still just one assignment per account and scope.
+ALTER TABLE v2_entry_assignment ADD COLUMN IF NOT EXISTS default_hosts text NOT NULL DEFAULT '';
 CREATE INDEX IF NOT EXISTS entry_assignment_by_user ON v2_entry_assignment(user_id,address_id);
 CREATE INDEX IF NOT EXISTS entry_assignment_by_group ON v2_entry_assignment(group_id,address_id,user_id) WHERE group_id IS NOT NULL;
 CREATE TABLE IF NOT EXISTS v2_entry_scope_policy(
  address_id integer PRIMARY KEY REFERENCES v2_node_address_group(id), receive_group bigint NOT NULL DEFAULT 0,
  armed_at bigint NOT NULL DEFAULT 0,enabled boolean NOT NULL DEFAULT false
 );
+ALTER TABLE v2_entry_scope_policy ADD COLUMN IF NOT EXISTS promotion_paused boolean NOT NULL DEFAULT false;
+
+-- One manual overlay per account. Never replace its independent scoped links.
+CREATE TABLE IF NOT EXISTS v2_entry_feedback_member (
+ user_id bigint PRIMARY KEY CHECK(user_id>0),
+ group_id bigint NOT NULL REFERENCES v2_dispatch_investigation_group(id),
+ version bigint NOT NULL DEFAULT 1,updated_at bigint NOT NULL
+);
+CREATE INDEX IF NOT EXISTS entry_feedback_by_group ON v2_entry_feedback_member(group_id,user_id);
+
 CREATE TABLE IF NOT EXISTS v2_entry_restriction(
  user_id bigint NOT NULL,source_group bigint NOT NULL,confirmed_at bigint NOT NULL,released_at bigint NOT NULL DEFAULT 0,
  PRIMARY KEY(user_id,source_group)
@@ -370,7 +390,11 @@ BEGIN
    DELETE FROM v2_entry_group_identity WHERE id=OLD.id;
   ELSE
    IF current_setting('forest.route_delete_empty',true) IS DISTINCT FROM 'on'
-    OR OLD.address_id<=0 OR OLD.route_scope<>'business' OR OLD.temporary_host<>''
+    OR NOT ((OLD.address_id>0 AND OLD.route_scope='business') OR
+     (OLD.address_id=0 AND OLD.route_scope='global' AND OLD.lifecycle_role='ordinary' AND OLD.kind<>'confirmed'
+      AND OLD.manual_only AND OLD.roster_frozen AND OLD.policy='fixed'))
+    OR OLD.temporary_host<>''
+    OR EXISTS(SELECT FROM v2_entry_feedback_member WHERE group_id=OLD.id)
     OR EXISTS(SELECT FROM v2_entry_scope_policy WHERE receive_group=OLD.id)
     OR EXISTS(SELECT FROM v2_entry_maintenance WHERE group_id=OLD.id)
     OR EXISTS(SELECT FROM v2_entry_assignment WHERE group_id=OLD.id)
@@ -429,6 +453,21 @@ BEGIN
  IF bad THEN RAISE EXCEPTION '成员目标缺失、已停用或不属于当前范围'; END IF;
  RETURN NULL;
 END $$;
+CREATE OR REPLACE FUNCTION check_feedback_target() RETURNS trigger LANGUAGE plpgsql AS $$
+DECLARE target bigint;
+BEGIN
+ IF TG_TABLE_NAME='v2_entry_feedback_member' THEN
+  target:=NEW.group_id;
+ ELSE
+  target:=NEW.id;
+ END IF;
+ IF EXISTS(SELECT FROM v2_entry_feedback_member f JOIN v2_dispatch_investigation_group g ON g.id=f.group_id
+  WHERE f.group_id=target AND NOT(g.active AND g.address_id=0 AND g.route_scope='global'
+   AND g.lifecycle_role='ordinary' AND g.kind<>'confirmed' AND g.manual_only AND g.roster_frozen
+   AND g.policy='fixed' AND g.host<>'' AND g.temporary_host='' AND g.ordinary_host=''))
+ THEN RAISE EXCEPTION '反馈名单只能指向启用的手动反馈组'; END IF;
+ RETURN NULL;
+END $$;
 CREATE OR REPLACE FUNCTION freeze_retired_routes() RETURNS trigger LANGUAGE plpgsql AS $$
 BEGIN
  IF (SELECT enabled FROM v2_entry_routing WHERE id=1 FOR SHARE) THEN
@@ -452,7 +491,7 @@ BEGIN
 END $$;
 DO $$ DECLARE t text;
 BEGIN
- FOREACH t IN ARRAY ARRAY['v2_entry_assignment','v2_node_address_binding'] LOOP
+ FOREACH t IN ARRAY ARRAY['v2_entry_assignment','v2_entry_feedback_member','v2_node_address_binding'] LOOP
   IF NOT EXISTS(SELECT FROM pg_trigger WHERE tgrelid=t::regclass AND tgname='stamp_scoped_version') THEN
    EXECUTE format('CREATE TRIGGER stamp_scoped_version BEFORE INSERT OR UPDATE ON %I FOR EACH ROW EXECUTE FUNCTION stamp_scoped_route()',t);
   END IF;
@@ -462,11 +501,23 @@ BEGIN
    EXECUTE format('CREATE TRIGGER retired_route_guard BEFORE INSERT OR UPDATE OR DELETE ON %I FOR EACH ROW EXECUTE FUNCTION freeze_retired_routes()',t);
   END IF;
  END LOOP;
- FOREACH t IN ARRAY ARRAY['v2_node_address_group','v2_node_address_binding','v2_insider_rule','v2_entry_assignment','v2_entry_scope_policy','v2_entry_restriction','v2_entry_maintenance'] LOOP
+ FOREACH t IN ARRAY ARRAY['v2_node_address_group','v2_node_address_binding','v2_insider_rule','v2_entry_assignment','v2_entry_feedback_member','v2_entry_scope_policy','v2_entry_restriction','v2_entry_maintenance'] LOOP
   IF NOT EXISTS(SELECT FROM pg_trigger WHERE tgrelid=t::regclass AND tgname='scoped_route_guard') THEN
    EXECUTE format('CREATE TRIGGER scoped_route_guard BEFORE INSERT OR UPDATE OR DELETE ON %I FOR EACH ROW EXECUTE FUNCTION protect_scoped_writes()',t);
   END IF;
  END LOOP;
+ IF NOT EXISTS(SELECT FROM pg_trigger WHERE tgrelid='v2_entry_feedback_member'::regclass AND tgname='entry_feedback_fk_assignment') THEN
+  CREATE CONSTRAINT TRIGGER entry_feedback_fk_assignment AFTER INSERT OR UPDATE ON v2_entry_feedback_member
+   DEFERRABLE INITIALLY DEFERRED FOR EACH ROW EXECUTE FUNCTION check_feedback_target();
+  CREATE CONSTRAINT TRIGGER entry_feedback_fk_target AFTER UPDATE OF active,address_id,route_scope,lifecycle_role,kind,manual_only,roster_frozen,policy,host,temporary_host,ordinary_host
+   ON v2_dispatch_investigation_group DEFERRABLE INITIALLY DEFERRED FOR EACH ROW
+   -- Only a previous feedback target can invalidate an existing roster.
+   -- Legacy business-group repairs must not queue a constraint event before
+   -- their remaining ALTER TABLE statements. New roster rows are checked above.
+   WHEN (OLD.address_id=0 AND OLD.route_scope='global' AND OLD.active AND OLD.manual_only
+      AND OLD.roster_frozen AND OLD.policy='fixed' AND OLD.lifecycle_role='ordinary' AND OLD.kind<>'confirmed')
+   EXECUTE FUNCTION check_feedback_target();
+ END IF;
  IF NOT EXISTS(SELECT FROM pg_trigger WHERE tgrelid='v2_entry_assignment'::regclass AND tgname='entry_scope_fk_assignment') THEN
   CREATE CONSTRAINT TRIGGER entry_scope_fk_assignment AFTER INSERT OR UPDATE ON v2_entry_assignment
    DEFERRABLE INITIALLY DEFERRED FOR EACH ROW EXECUTE FUNCTION active_route_target();
@@ -516,6 +567,7 @@ BEGIN
   updated_at=extract(epoch FROM clock_timestamp())::integer
  FROM kept WHERE kept.id=rule.id;
  DELETE FROM v2_entry_assignment a USING removed_users d WHERE a.user_id=d.id;
+ DELETE FROM v2_entry_feedback_member a USING removed_users d WHERE a.user_id=d.id;
  DELETE FROM v2_entry_restriction r USING removed_users d WHERE r.user_id=d.id;
  UPDATE v2_entry_routing SET revision=revision+1 WHERE id=1;
  PERFORM set_config('forest.route_command',coalesce(previous,''),true);
@@ -525,6 +577,14 @@ DO $$ DECLARE t text; cols text;
 BEGIN
  IF NOT EXISTS(SELECT FROM pg_trigger WHERE tgrelid='v2_dispatch_investigation_group'::regclass AND tgname='entry_active_group_guard') THEN
   CREATE TRIGGER entry_active_group_guard BEFORE INSERT OR DELETE OR UPDATE OF address_id,active,host,temporary_host,ordinary_host,route_scope,policy,kind,monitor_id,manual_only
+   ON v2_dispatch_investigation_group FOR EACH ROW EXECUTE FUNCTION protect_route_destinations();
+ END IF;
+ IF NOT EXISTS(SELECT FROM pg_trigger WHERE tgrelid='v2_entry_routing'::regclass AND tgname='entry_promotion_guard') THEN
+  CREATE TRIGGER entry_promotion_guard BEFORE UPDATE OF promotion_paused,promotion_observation_only,roles_adopted
+   ON v2_entry_routing FOR EACH ROW EXECUTE FUNCTION protect_route_destinations();
+ END IF;
+ IF NOT EXISTS(SELECT FROM pg_trigger WHERE tgrelid='v2_dispatch_investigation_group'::regclass AND tgname='entry_role_guard') THEN
+  CREATE TRIGGER entry_role_guard BEFORE UPDATE OF lifecycle_role,roster_frozen,ordinary_address_group_id
    ON v2_dispatch_investigation_group FOR EACH ROW EXECUTE FUNCTION protect_route_destinations();
  END IF;
  IF EXISTS(SELECT FROM pg_attribute WHERE attrelid=to_regclass('v2_user') AND attname='id' AND NOT attisdropped)

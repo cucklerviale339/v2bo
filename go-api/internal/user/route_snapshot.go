@@ -21,6 +21,7 @@ const (
 	routeReport routeReadMode = iota
 	routeRequest
 	routeLegacy
+	routeRequestUnderlying
 )
 
 // Real requests pass the actual UA (including the empty string). Only an
@@ -45,8 +46,15 @@ func RequestRouteDecisionsWithoutInsider(ctx context.Context, q DispatchQueryer,
 	return compareRoutes(ctx, q, at, ids, ua, routeRequest, true)
 }
 
-// RouteDecisionsWithoutInsider exposes the underlying member or default
-// destinations for administrative review only. Visibility is unchanged.
+// RequestRouteDecisionsWithoutOverrides exposes the original business
+// membership or node default, ignoring both global layers. Keep the same
+// download eligibility, node permissions and independent restrictions.
+func RequestRouteDecisionsWithoutOverrides(ctx context.Context, q DispatchQueryer, at int64, ids []int64, ua *string) ([]RouteDecision, error) {
+	return compareRoutes(ctx, q, at, ids, ua, routeRequestUnderlying, true)
+}
+
+// RouteDecisionsWithoutInsider retains feedback memberships, ignoring only
+// insider rules (including independent exclusions carried by those rules).
 func RouteDecisionsWithoutInsider(ctx context.Context, q DispatchQueryer, at int64, ids []int64, ua *string) ([]RouteDecision, error) {
 	return compareRoutes(ctx, q, at, ids, ua, routeReport, true)
 }
@@ -172,7 +180,7 @@ func (d *routeDataset) load(ctx context.Context, q DispatchQueryer, ids []int64,
 	if len(d.accounts) == 0 {
 		return nil
 	}
-	d.insiders, err = loadInsiderSelectorFrom(ctx, q)
+	d.insiders, err = readInsiderSelector(ctx, q, mode != routeLegacy)
 	if err != nil {
 		return err
 	}
@@ -210,7 +218,7 @@ func (d *routeDataset) load(ctx context.Context, q DispatchQueryer, ids []int64,
 	if !needMembers {
 		return nil
 	}
-	return d.readMembers(ctx, q, ids)
+	return d.readMembers(ctx, q, ids, mode != routeRequestUnderlying)
 }
 
 func readRouteAccounts(ctx context.Context, q DispatchQueryer, nodes []routeNode, at int64, ids []int64, ua *string, mode routeReadMode) ([]routeAccount, error) {
@@ -249,7 +257,7 @@ func readRouteAccounts(ctx context.Context, q DispatchQueryer, nodes []routeNode
 	// Keep the same boundaries on both sides of a migration comparison.
 	where := validSubscriberSQL
 	restriction := `EXISTS(SELECT 1 FROM v2_entry_restriction x WHERE x.user_id=u.id AND x.released_at=0)`
-	if mode == routeRequest || mode == routeLegacy {
+	if mode == routeRequest || mode == routeLegacy || mode == routeRequestUnderlying {
 		where = RouteDownloadableSQL()
 	}
 	if mode == routeLegacy {
@@ -331,15 +339,37 @@ func (d *routeDataset) readBindings(ctx context.Context, q DispatchQueryer) erro
 	return rows.Err()
 }
 
-func (d *routeDataset) readMembers(ctx context.Context, q DispatchQueryer, ids []int64) error {
+// The zero scope belongs to a manual feedback group. Never write it into a
+// node's binding or replace the user's actual scoped membership with it.
+const feedbackScope int64 = 0
+
+// This mirrors the database constraint on feedback memberships. If the
+// referenced group is invalid, keep the membership with a missing target so
+// an affected request fails instead of silently exposing a lower address.
+const feedbackTargetSQL = `g.active AND g.address_id=0 AND g.route_scope='global'
+ AND g.lifecycle_role='ordinary' AND g.kind<>'confirmed' AND g.manual_only AND g.roster_frozen
+ AND g.policy='fixed' AND g.host<>'' AND g.temporary_host='' AND g.ordinary_host=''`
+
+func (d *routeDataset) readMembers(ctx context.Context, q DispatchQueryer, ids []int64, withFeedback bool) error {
 	query := `SELECT a.user_id,a.address_id,COALESCE(a.group_id,0),a.version,
-COALESCE(g.generation,0),COALESCE(NULLIF(g.temporary_host,''),g.host,'')
+COALESCE(g.generation,0),COALESCE(NULLIF(g.temporary_host,''),g.host,''),a.default_hosts
 FROM v2_entry_assignment a LEFT JOIN v2_dispatch_investigation_group g
- ON g.address_id=a.address_id AND g.id=a.group_id AND g.active AND g.route_scope='business'`
+ ON g.address_id=a.address_id AND g.id=a.group_id AND g.active AND g.route_scope='business'
+WHERE a.address_id>0`
 	var args []any
 	if ids != nil {
-		query += ` WHERE a.user_id=ANY($1::bigint[])`
+		query += ` AND a.user_id=ANY($1::bigint[])`
 		args = append(args, ids)
+	}
+	if withFeedback {
+		query += `
+UNION ALL
+SELECT f.user_id,0,f.group_id,f.version,COALESCE(g.generation,0),COALESCE(g.host,''),''
+FROM v2_entry_feedback_member f LEFT JOIN v2_dispatch_investigation_group g
+ ON g.id=f.group_id AND ` + feedbackTargetSQL
+		if ids != nil {
+			query += ` WHERE f.user_id=ANY($1::bigint[])`
+		}
 	}
 	rows, err := q.QueryContext(ctx, query, args...)
 	if err != nil {
@@ -350,7 +380,7 @@ FROM v2_entry_assignment a LEFT JOIN v2_dispatch_investigation_group g
 	for rows.Next() {
 		var k routeMemberKey
 		var m routeMember
-		if err := rows.Scan(&k.account, &k.address, &m.group, &m.version, &m.generation, &m.host); err != nil {
+		if err := rows.Scan(&k.account, &k.address, &m.group, &m.version, &m.generation, &m.host, &m.defaults); err != nil {
 			return err
 		}
 		if _, seen := d.members[k]; seen {

@@ -158,7 +158,7 @@ func (e *routeEdit) validateDestinations(ctx context.Context, next *routeSnapsho
 		}
 		visible := false
 		for _, line := range next.results[uid] {
-			if line.Source == "group" && line.Group == id && !line.Unknown {
+			if (line.Source == "group" || line.Source == "feedback") && line.Group == id && !line.Unknown {
 				visible = true
 				break
 			}

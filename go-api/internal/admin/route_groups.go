@@ -94,6 +94,9 @@ func (e *routeEdit) newGroup(ctx context.Context, role string, parent *RouteGrou
 		return 0, errors.New("请选择所属节点范围")
 	}
 	policy := c.Policy
+	if c.Action == "stageCreate" {
+		policy = "smart"
+	}
 	name := c.Name
 	var source, root int64
 	if parent != nil {
@@ -101,7 +104,7 @@ func (e *routeEdit) newGroup(ctx context.Context, role string, parent *RouteGrou
 		root = parent.Root
 		policy = parent.Policy
 		if name == "" {
-			name = map[string]string{"ordinary": "观察组", "review": "复核组", "stable": "稳定组", "whitelist": "白名单组"}[role]
+			name = map[string]string{"ordinary": "观察组", "review": "复核组", "stable": "稳定组", "whitelist": "老实人组"}[role]
 		}
 	}
 	if name == "" {
@@ -126,7 +129,7 @@ func (e *routeEdit) newGroup(ctx context.Context, role string, parent *RouteGrou
 	var id int64
 	err = e.tx.QueryRowContext(ctx, `INSERT INTO v2_dispatch_investigation_group
  (root_id,parent_id,name,kind,host,monitor_id,manual_only,epoch_at,created_at,route_scope,lifecycle_role,policy,roster_frozen,address_id,reason)
- VALUES($1,$2,$3,'observation',$4,$5,$6,$7,$7,'business',$8,$9,true,$10,$11) RETURNING id`, root, source, name, c.Host, monitor, policy == "fixed", e.pre.state.At, role, policy, c.Address, c.Note).Scan(&id)
+ VALUES($1,$2,$3,'observation',$4,$5,$6,$7,$7,'business',$8,$9,($8<>'ordinary' OR $9<>'smart'),$10,$11) RETURNING id`, root, source, name, c.Host, monitor, policy == "fixed", e.pre.state.At, role, policy, c.Address, c.Note).Scan(&id)
 	if err != nil {
 		return 0, err
 	}
@@ -276,6 +279,9 @@ func (e *routeEdit) groupAction(ctx context.Context) error {
 		g, err := e.group(id, true)
 		if err != nil {
 			return err
+		}
+		if g.Role == "feedback" && c.Action != "host" && c.Action != "rename" {
+			return errors.New("手动反馈组仅支持改名、换址、名单管理及删除空组")
 		}
 		switch c.Action {
 		case "hold", "archive", "host", "policy":

@@ -2,6 +2,7 @@ package admin
 
 import (
 	"fmt"
+	"sort"
 	"strings"
 
 	u "forest/go-api/internal/user"
@@ -46,6 +47,18 @@ func (e *routeEdit) accountDigests(next *routeSnapshot) []any {
 	p := e.pre
 	before, after := map[*u.RouteDecision]string{}, map[*u.RouteDecision]string{}
 	accounts := make([]any, 0, len(e.selected))
+	// Include even hidden and currently ineligible destinations in a feedback
+	// preview. They are the routes that become effective on withdrawal.
+	type relation struct{ Scope, Group, Version int64 }
+	var covered map[int64][]relation
+	if e.feedbackEdit() {
+		covered = map[int64][]relation{}
+		for k, v := range p.links {
+			if k.scope != 0 && e.selected[k.user] {
+				covered[k.user] = append(covered[k.user], relation{k.scope, v.group, v.version})
+			}
+		}
+	}
 	for _, id := range sortedRouteKeys(e.selected) {
 		a := p.users[id]
 		v := p.links[routeKey{e.command.Address, id}]
@@ -66,7 +79,9 @@ func (e *routeEdit) accountDigests(next *routeSnapshot) []any {
 				after[ptr] = post
 			}
 		}
-		accounts = append(accounts, []any{id, a.valid, a.downloadable, a.reason, a.planID, a.createdAt, a.groupID, a.restricted, v.group, v.version, prev, post})
+		links := covered[id]
+		sort.Slice(links, func(i, j int) bool { return links[i].Scope < links[j].Scope })
+		accounts = append(accounts, []any{id, links, a.valid, a.downloadable, a.reason, a.planID, a.createdAt, a.groupID, a.restricted, v.group, v.version, prev, post})
 	}
 	return accounts
 }

@@ -15,19 +15,20 @@ import (
 )
 
 type globalMatch struct {
-	id      int64
-	exact   []string
-	ranges  []string
-	enabled bool
-	host    string
+	excludeIndependent bool
+	id                 int64
+	exact              []string
+	ranges             []string
+	enabled            bool
+	host               string
 }
 
 func loadGlobalMatches(ctx context.Context, tx *sql.Tx) ([]globalMatch, error) {
 	var out []globalMatch
-	err := scanRouteRows(ctx, tx, `SELECT id,match_user_ids,match_user_id_ranges,enabled=1,host FROM v2_insider_rule ORDER BY id`, func(row *sql.Rows) error {
+	err := scanRouteRows(ctx, tx, `SELECT id,match_user_ids,match_user_id_ranges,enabled=1,host,exclude_independent FROM v2_insider_rule ORDER BY id`, func(row *sql.Rows) error {
 		var r globalMatch
 		var ids, ranges string
-		if err := row.Scan(&r.id, &ids, &ranges, &r.enabled, &r.host); err != nil {
+		if err := row.Scan(&r.id, &ids, &ranges, &r.enabled, &r.host, &r.excludeIndependent); err != nil {
 			return err
 		}
 		r.exact = parseAdminStringList(ids)
@@ -147,6 +148,18 @@ func (e *routeEdit) insiderAction(ctx context.Context) error {
 	if req.Enabled != nil {
 		enabled = *req.Enabled
 	}
+	// Clients predating this flag must not unintentionally broaden access.
+	exclude := old != nil && old.excludeIndependent
+	if r.ExcludeIndependent != nil {
+		exclude = *r.ExcludeIndependent
+	}
+	if old != nil && old.excludeIndependent != exclude {
+		if exclude {
+			e.warn("命中本规则时将隐藏独立节点")
+		} else {
+			e.warn("将取消此规则对独立节点的隐藏，请核对新增可见节点")
+		}
+	}
 	next := globalMatch{id: id, exact: req.MatchUserIDs, ranges: req.MatchUserIDRanges, enabled: enabled == 1, host: req.Host}
 	if err = addSelectors(next); err != nil {
 		return err
@@ -207,11 +220,11 @@ func (e *routeEdit) insiderAction(ctx context.Context) error {
 	}
 	now := e.pre.state.At
 	e.to = req.Host
-	args := []any{req.Name, encodeNodeAddressStringList(req.MatchUserIDs), encodeNodeAddressStringList(req.MatchUserIDRanges), req.Host, encoded, req.ExtraNodesPosition, enabled, now}
+	args := []any{req.Name, encodeNodeAddressStringList(req.MatchUserIDs), encodeNodeAddressStringList(req.MatchUserIDRanges), req.Host, encoded, req.ExtraNodesPosition, enabled, now, exclude}
 	if id == 0 {
-		return e.tx.QueryRowContext(ctx, `INSERT INTO v2_insider_rule(name,match_user_ids,match_user_id_ranges,host,extra_nodes,extra_nodes_position,enabled,created_at,updated_at)VALUES($1,$2,$3,$4,$5,$6,$7,$8,$8) RETURNING id`, args...).Scan(&e.result.Group)
+		return e.tx.QueryRowContext(ctx, `INSERT INTO v2_insider_rule(name,match_user_ids,match_user_id_ranges,host,extra_nodes,extra_nodes_position,enabled,created_at,updated_at,exclude_independent)VALUES($1,$2,$3,$4,$5,$6,$7,$8,$8,$9) RETURNING id`, args...).Scan(&e.result.Group)
 	}
 	e.result.Group = id
-	_, err = e.tx.ExecContext(ctx, `UPDATE v2_insider_rule SET name=$1,match_user_ids=$2,match_user_id_ranges=$3,host=$4,extra_nodes=$5,extra_nodes_position=$6,enabled=$7,updated_at=$8,members='[]',sort=NULL WHERE id=$9`, append(args, id)...)
+	_, err = e.tx.ExecContext(ctx, `UPDATE v2_insider_rule SET name=$1,match_user_ids=$2,match_user_id_ranges=$3,host=$4,extra_nodes=$5,extra_nodes_position=$6,enabled=$7,updated_at=$8,members='[]',sort=NULL,exclude_independent=$9 WHERE id=$10`, append(args, id)...)
 	return err
 }

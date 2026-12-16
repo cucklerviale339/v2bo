@@ -24,7 +24,7 @@ func expectRouteBindings(mock sqlmock.Sqlmock) {
 }
 func expectRouteMembers(mock sqlmock.Sqlmock) {
 	mock.ExpectQuery("SELECT a.user_id,a.address_id,COALESCE.*FROM v2_entry_assignment").
-		WillReturnRows(sqlmock.NewRows([]string{"user_id", "address", "group", "version", "generation", "host"}).AddRow(42, 10, 18, 19, 20, "scoped.example"))
+		WillReturnRows(sqlmock.NewRows([]string{"user_id", "address", "group", "version", "generation", "host", "default_hosts"}).AddRow(42, 10, 18, 19, 20, "scoped.example", ""))
 }
 
 func TestScopedRouteReadAndUnderlyingAssignmentShareTheSameSelector(t *testing.T) {
@@ -39,12 +39,12 @@ func TestScopedRouteReadAndUnderlyingAssignmentShareTheSameSelector(t *testing.T
 			mock.ExpectQuery("SELECT 'shadowsocks' AS kind").WillReturnRows(sqlmock.NewRows([]string{"kind", "id", "name", "host", "group_id", "port", "independent"}).AddRow("trojan", 3, "Test", "default.example", "[5]", "443", false))
 			expectRouteVersions(mock)
 			expectRouteAccount(mock)
-			rules := mock.ExpectQuery("SELECT id, match_user_ids, match_user_id_ranges, host, extra_nodes, extra_nodes_position FROM v2_insider_rule")
+			rules := mock.ExpectQuery("SELECT id, match_user_ids, match_user_id_ranges, host, extra_nodes, extra_nodes_position, exclude_independent FROM v2_insider_rule")
 			if mode == "failed" {
 				rules.WillReturnError(errors.New("read failed"))
 				mock.ExpectRollback()
 			} else {
-				rules.WillReturnRows(sqlmock.NewRows([]string{"id", "ids", "ranges", "host", "extras", "position"}).AddRow(9, "[42]", "[]", "global.example", "[]", "replace"))
+				rules.WillReturnRows(sqlmock.NewRows([]string{"id", "ids", "ranges", "host", "extras", "position", "exclude_independent"}).AddRow(9, "[42]", "[]", "global.example", "[]", "replace", false))
 				expectRouteBindings(mock)
 				if mode == "underlying" {
 					expectRouteMembers(mock)
@@ -111,7 +111,7 @@ func TestScopedServersReadsForestAndChecksInOneSnapshot(t *testing.T) {
 		}
 		mock.ExpectQuery(`SELECT \* FROM ` + table.table + ` WHERE "show"=1`).WillReturnRows(rows)
 	}
-	mock.ExpectQuery("SELECT id, match_user_ids.* FROM v2_insider_rule").WillReturnRows(sqlmock.NewRows([]string{"id", "ids", "ranges", "host", "extras", "position"}))
+	mock.ExpectQuery("SELECT id, match_user_ids.* FROM v2_insider_rule").WillReturnRows(sqlmock.NewRows([]string{"id", "ids", "ranges", "host", "extras", "position", "exclude_independent"}))
 	expectRouteBindings(mock)
 	expectRouteMembers(mock)
 	mock.ExpectQuery("SELECT k,v FROM v2_runtime_kv").WillReturnRows(sqlmock.NewRows([]string{"k", "v"}).AddRow("SERVER_TROJAN_LAST_CHECK_AT_3", "1200"))
@@ -228,7 +228,7 @@ func TestScopedExtraModesLoadMembershipOnlyWhenNeeded(t *testing.T) {
 			}
 			defer db.Close()
 			d := &routeDataset{now: 200, nodes: []routeNode{{key: "trojan-3", name: "Test", host: "default.example", port: 443, permissions: []int64{5}}}, accounts: []routeAccount{{serverFetchUser: serverFetchUser{ID: 42, GroupID: 5}, uaKnown: true}}}
-			mock.ExpectQuery("SELECT id, match_user_ids.* FROM v2_insider_rule").WillReturnRows(sqlmock.NewRows([]string{"id", "ids", "ranges", "host", "extras", "position"}).AddRow(9, "[42]", "[]", "", `["trojan://fixture@extra.example:443#Extra"]`, tc.position))
+			mock.ExpectQuery("SELECT id, match_user_ids.* FROM v2_insider_rule").WillReturnRows(sqlmock.NewRows([]string{"id", "ids", "ranges", "host", "extras", "position", "exclude_independent"}).AddRow(9, "[42]", "[]", "", `["trojan://fixture@extra.example:443#Extra"]`, tc.position, false))
 			expectRouteBindings(mock)
 			if tc.group {
 				expectRouteMembers(mock)

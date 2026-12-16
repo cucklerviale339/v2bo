@@ -26,6 +26,78 @@ const group={
   health:'healthy',review_at:0,unknown:0,
 };
 
+test('feedback is an explicit global roster, never an ordinary scope, receiver or merge source',()=>{
+  const feedback={...group,id:520,role:'feedback',address:0,total:0};
+  const board={address:group.address,scopes:[{id:group.address}],events:[],feedback:[feedback]};
+  assert.equal(model.memberKind(feedback),'手动反馈组');
+  assert.equal(model.describeSource({source:'feedback',group:520}),'反馈组 #520');
+  assert.equal(model.feedbackRoute(520),'/dns-failover?tab=groups&feedback=520');
+  assert.equal(model.canReceive(feedback),false);
+  assert.ok(model.mergeProblem([feedback,{...feedback,id:521,total:1}]));
+  assert.equal(model.emptyGroupProblem(feedback,board),'');
+  assert.ok(model.emptyGroupProblem({...feedback,total:1},board));
+  assert.ok(model.emptyGroupProblem(feedback,{...board,feedback:[]}));
+  assert.ok(model.emptyGroupProblem({...feedback,role:'ordinary'},board));
+  assert.equal(model.canPasteSelection({address:0}),false);
+  assert.equal(model.canPasteSelection({address:0},true),true);
+  assert.equal(model.canPasteSelection({address:0,valid:1},true),true);
+  for(const query of [{address:1},{},{address:0,group:520},{address:0,q:'x'},{address:0,filter:'actual'}])
+    assert.equal(model.canPasteSelection(query,true),false);
+  const ref={address:3,host:'feedback.example',group:520,source:'feedback'};
+  assert.deepEqual(model.referenceMemberQuery(ref),{...ref,rule:undefined});
+  assert.equal(model.referenceMemberQuery({...ref,address:0}).unbound,1);
+});
+
+test('manual stage transfers require an eligible same-scope source and a separate stage destination',()=>{
+  const stable={...group,role:'stable',id:92};
+  const trusted={...group,role:'whitelist',id:474};
+  const groups=[stable,trusted,group,{...stable,id:11,address:8},{...trusted,id:13,active:false},
+    {...stable,id:15,kind:'confirmed'},{...stable,id:16,review_at:1},{...stable,id:18,temporary_host:'a.example.org'}];
+  assert.deepEqual(model.stageTargets(groups,group),[stable,trusted]);
+  assert.deepEqual(model.stageTargets(groups,stable),[trusted]);
+  for(const values of [{role:'feedback'},{role:'review'},{address:0},{kind:'confirmed'},{active:false},{review_at:1}])
+    assert.deepEqual(model.stageTargets(groups,{...group,...values}),[]);
+  assert.deepEqual(model.stageTargets(groups),[]);
+  assert.equal(model.memberKind(stable),'稳定组');
+  assert.equal(model.memberKind(trusted),'老实人组');
+  assert.equal(model.matchesGroup(trusted,'老实人组'),true);
+  assert.equal(model.matchesGroup({...group,roster_frozen:true},'名单冻结'),true);
+  assert.equal(model.memberKind({...group,name:'3天稳定',roster_frozen:true}),'观察中');
+  assert.equal(model.canReceive(stable),false);
+  assert.equal(model.canReceive(trusted),false);
+});
+
+test('promotions, legacy guards and real multipliers do not depend on group naming',()=>{
+  assert.equal(model.sitePromotion({promotion_paused:true,promotion_observation_only:true}),'paused');
+  assert.equal(model.sitePromotion({promotion_paused:false,promotion_observation_only:true}),'observation');
+  assert.equal(model.sitePromotion({promotion_observation_only:false}),'all');
+  assert.equal(model.nodeRate({name:'X5',rate:'2.5'}),'2.5×');
+  assert.equal(model.nodeRate({name:'X3'}),'未提供倍率');
+  assert.equal(model.nodeRate({rate:'5×'}),'5×');
+  const rule={name:'保留',enabled:true,match_user_ids:['1'],host:'r.example'};
+  for(const value of [true,false,undefined]){
+    const saved=model.normalizeInsider({...rule,exclude_independent:value},'host');
+    assert.equal(saved.exclude_independent,value);
+  }
+  assert.match(migration.comparisonNotes.feedback_release,/下载资格.*忽略内鬼规则和反馈/);
+});
+
+test('a reviewed feedback deletion requires an explicit matching global address and zero roster',()=>{
+  const command={action:'deleteEmpty',address:0,groups:[520]};
+  const row={address:0,id:520,name:'反馈',host:'feedback.example'};
+  const data={action:command.action,address:0,deleted_groups:[row],items:[],revision:'r',
+    total:0,changed:0,same:0,later:0,conflicts:0,skipped:0,blocked:[],warnings:[]};
+  for(const committed of [true,false]){
+    const value={...data,committed,id:committed?10:0};
+    assert.ok(model.commandResponse(value,command,committed));
+    for(const address of [undefined,null,-1,0.5]){
+      assert.throws(()=>model.commandResponse({...value,address,deleted_groups:[{...row,address}]},{...command,address},committed));
+    }
+    assert.throws(()=>model.commandResponse({...value,deleted_groups:[{...row,address:3}]},command,committed));
+    assert.throws(()=>model.commandResponse({...value,address:3},command,committed));
+  }
+});
+
 test('legacy entry routes remain compatible until activation and then lead to one owner',()=>{
   const old='/server/address?allocation=34';
   assert.equal(model.canonicalRoute(old,false),old);

@@ -7,19 +7,19 @@ import type {Action,Bucket,Command,Impact,Preview} from './model';
 
 type OpenReview = {command:Command;description?:string;done?:()=>void};
 export type Review = (command:Command,description?:string,done?:()=>void)=>void;
-export function useReview(onCommit?:(command:Command)=>void) {
+export function useReview(onCommit?:(command:Command,result:Preview)=>void) {
   const [current,setCurrent]=useState<OpenReview>();
   const launch:Review=(command,description,done)=>setCurrent(prev=>prev??{command,description,done});
-  const dialog=current && <ReviewDialog {...current} close={()=>setCurrent(undefined)} committed={()=>{
+  const dialog=current && <ReviewDialog {...current} close={()=>setCurrent(undefined)} committed={result=>{
     setCurrent(undefined);
     current.done?.();
-    onCommit?.(current.command);
+    onCommit?.(current.command,result);
   }} />;
   return {launch,dialog};
 }
 
-const destructive:Action[]=['deleteEmpty','scopeArchive','release','serverDelete','insiderDelete'];
-const shareable:Action[]=['nodeHost','create','host','temporary','merge','return','keep','split','promote',
+const destructive:Action[]=['deleteEmpty','scopeArchive','release','feedbackRemove','serverDelete','insiderDelete'];
+const shareable:Action[]=['nodeHost','feedbackCreate','feedbackAdd','feedbackRemove','stageMove','stageCreate','create','host','temporary','merge','return','keep','split','promote',
   'serverSave','serverUpdate','bind','insider','insiderDelete','move','release','restore'];
 const benefits:Partial<Record<Action,string>>={
   carrier:'更新探针的线路归属，供多个入口同时异常时判断故障范围。不会更改订阅地址或探针连接。',
@@ -28,7 +28,13 @@ const benefits:Partial<Record<Action,string>>={
   nodeHost:'仅调整所选节点的默认地址，不改分组和全局指定地址。',
   mark:'暂停受影响的自动调整。标记只改变故障归因，请在事件记录中另行恢复。',
   dismiss:'保留当前分配，关闭后不再自动撤回此事件。',
-  release:'解除后仍执行全局规则，剩余节点分别使用各自默认地址。',
+  release:'仅解除当前范围的分组。内鬼规则和反馈继续生效，其他未分配的普通节点走节点默认。',
+  feedbackCreate:'先建立空的反馈组。加入成员后覆盖普通节点并保留各范围分组。',
+  feedbackAdd:'覆盖全部有权普通节点，包括未绑定的节点。保留各范围分组与独立节点，内鬼规则仍优先。',
+  feedbackRemove:'只退出反馈。内鬼规则继续生效，其他节点按当前有效分组或默认地址下发。',
+  stageMove:'按人工判断转入选定的阶段组。仅调整本范围，其他范围保留原归属。',
+  stageCreate:'创建空的阶段组，按自动处理策略管理。全站或本范围暂停时仍保持暂停。',
+  promotion:'只改变自动晋级判断，不改变接收、监控和故障处理设置。',
   host:'保留原有成员和阶段。实际换址后重新累计本轮观察时长。',
   merge:'源组全部在册成员一起迁入，包括被覆盖和订阅无效的成员。',
   temporary:'常用入口和成员保留，复核到期时提醒，不能保证自动回切。',
@@ -110,7 +116,7 @@ export function impactText(command:Command) {
   return names.filter(Boolean).join(' · ');
 }
 
-function ReviewDialog({command,description,close,committed}:OpenReview & {close:()=>void;committed:()=>void}) {
+function ReviewDialog({command,description,close,committed}:OpenReview & {close:()=>void;committed:(result:Preview)=>void}) {
   const [draft,setDraft]=useState(command);
   const [tick,setTick]=useState(0);
   const [preview,setPreview]=useState<Preview>();
@@ -157,10 +163,10 @@ function ReviewDialog({command,description,close,committed}:OpenReview & {close:
       if(!id.current) id.current=requestID();
       const result=await sendCommand(draft,{revision:preview.revision,request:id.current});
       if(!live.current)return;
-      const newGroup=['create','split'].includes(command.action) && result.group;
+      const newGroup=['create','split','feedbackCreate','stageCreate'].includes(command.action) && result.group;
       const done=command.action==='deleteEmpty'?'已删除 '+count(command.groups.length)+' 个空组':'已提交';
       message.success(done+(newGroup?' · 新分组 #'+newGroup:'')+(result.id?' · 变更 #'+result.id:''));
-      committed();
+      committed(result);
     } catch(e) {
       if(live.current)setError(errorMessage(e));
     } finally {
@@ -180,6 +186,10 @@ function ReviewDialog({command,description,close,committed}:OpenReview & {close:
   const cancel=()=>{if(!lock.current)close();};
   const danger=destructive.includes(draft.action);
   const deleting=draft.action==='deleteEmpty';
+  const benefit=draft.action==='host' && draft.address===0?
+    '更换反馈组的普通节点入口。保留原分组，独立节点不受影响，内鬼规则仍优先。':
+    draft.action==='insider' && draft.insider?.exclude_independent?
+      '命中此规则时隐藏独立节点，按整份订阅核对普通节点及额外节点。各范围的成员归属保留。':benefits[draft.action];
   return <Modal title={deleting?'删除 '+count(draft.groups.length)+' 个空组？':'核对影响 · '+title} open width={deleting?540:850} className="rp-modal" zIndex={1410} onCancel={cancel}
     maskClosable={!applying} closable={!applying} keyboard={!applying}
     footer={<div className="rp-review-actions">
@@ -201,7 +211,7 @@ function ReviewDialog({command,description,close,committed}:OpenReview & {close:
             <div className="rp-wrap">{impactText(draft)}</div>}
         </div>}
         {draft.action==='restore' && !!draft.users?.length && <div className="rp-warning">本次仅恢复已单独核对的 {count(draft.users.length)} 人。</div>}
-        {benefits[draft.action] && <div className="rp-sub">{benefits[draft.action]}</div>}
+        {benefit && <div className="rp-sub">{benefit}</div>}
         {draft.note && <div className="rp-sub">备注 · {draft.note}</div>}
       </div>
       {loading && <div className="rp-info" role="status">{deleting?'正在核对在册成员及关联任务…':'正在计算受影响的成员与节点…'}</div>}
@@ -219,7 +229,7 @@ function ReviewDialog({command,description,close,committed}:OpenReview & {close:
               {options.shared && <Checkbox checked={share} onChange={e=>setShare(e.target.checked)}>允许与现有引用共享此地址</Checkbox>}
               <Input.TextArea rows={2} maxLength={240} showCount placeholder="填写人工核实依据与原因" value={note} onChange={e=>setNote(e.target.value)}/>
               <Space wrap>
-                <Button disabled={(accept||share)&&!note.trim()} onClick={()=>{
+                <Button disabled={(accept||share||draft.action==='stageMove'||draft.action==='stageCreate')&&!note.trim()} onClick={()=>{
                   setPreview(undefined);
                   setDraft({...draft,accept_unknown:accept,shared:share,note:note.trim()});
                 }}>按上述条件重新预览</Button>

@@ -7,6 +7,7 @@ import {useRouteQuery,Wait} from './data';
 import type {EditCommand} from './Members';
 import {Impacts} from './Review';
 
+const isFeedback=(change:Change)=>change.address===0 && (change.action.startsWith('feedback') || ['rename','host','deleteEmpty'].includes(change.action));
 export function ChangeList({rows,open,label='暂无变更记录'}:{rows:Change[];open:(id:number)=>void;label?:string}) {
   return <Table<Change> size="small" rowKey="id" dataSource={rows} locale={{emptyText:label}} scroll={{x:570}}
     pagination={{pageSize:10,hideOnSinglePage:true,showSizeChanger:false}}
@@ -14,7 +15,7 @@ export function ChangeList({rows,open,label='暂无变更记录'}:{rows:Change[]
       {title:'时间',width:125,render:(_,r)=><div>{time(r.at)}<div className="rp-sub">{r.actor?'管理员 #'+r.actor:'系统'}</div></div>},
       {title:'操作',render:(_,r)=><div className="rp-wrap">
         <button type="button" className="rp-textlink" onClick={()=>open(r.id)}>{actionName(r.action)} · #{r.id}</button>
-        {!!r.group && <div className="rp-sub">{r.action.startsWith('insider')?'规则':'分组'} #{r.group}{!!r.event && ' · 来源事件 #'+r.event}</div>}
+        {!!r.group && <div className="rp-sub">{r.action.startsWith('insider')?'规则':isFeedback(r)?'反馈组':'分组'} #{r.group}{!!r.event && ' · 来源事件 #'+r.event}</div>}
         {r.note && <div className="rp-sub">{r.note}</div>}
       </div>},
       {title:'本次变化',width:130,render:(_,r)=>r.action==='deleteEmpty' ?
@@ -33,12 +34,13 @@ export function ChangeDrawer({id,board,locate,edit,close}:{
   const items=detail.data?.items||[];
   const temporary=change?.action==='temporary' && !change.actor;
   const crossScope=!!change?.address && change.address!==board.address;
-  const known=board.scopes.some(row=>row.id===change?.address);
+  const feedback=!!change && isFeedback(change);
+  const known=feedback || board.scopes.some(row=>row.id===change?.address);
   const canAct=change && !crossScope && !change.closed_at && (change.recoverable || temporary);
   const canRestore=canAct && change.recoverable && (change.action!=='split'||!!change.marked_at);
   const act=(action:'mark'|'restore'|'dismiss')=>edit({action,address:change.address,event:id});
-  const scopeLabel=change?.address?scopeName(change.address,board.scopes)+(change.group && !deleted.length?' · 分组 #'+change.group:''):'';
-  const available=(id:number)=>known && (crossScope || !id || board.groups.some(g=>g.id===id));
+  const scopeLabel=feedback?'全站反馈'+(change.group && !deleted.length?' · 反馈组 #'+change.group:''):change?.address?scopeName(change.address,board.scopes)+(change.group && !deleted.length?' · 分组 #'+change.group:''):'';
+  const available=(id:number)=>known && (crossScope || !id || (feedback?board.feedback||[]:board.groups).some(g=>g.id===id));
   return <Drawer open title={'变更 #'+id} width={800} zIndex={1250} className="rp-drawer" onClose={close}
     footer={canAct && <Space wrap>
       {!change.marked_at && <Button onClick={()=>act('mark')}>标记服务器故障</Button>}

@@ -26,7 +26,7 @@ type RouteDeletedGroup struct {
 
 func (e *routeEdit) deleteEmpty(ctx context.Context) error {
 	c := e.command
-	if e.actor <= 0 || c.Address <= 0 || len(c.Groups) == 0 || c.Group != 0 || c.Target != 0 ||
+	if e.actor <= 0 || c.Address < 0 || len(c.Groups) == 0 || c.Group != 0 || c.Target != 0 ||
 		len(c.Users) != 0 || len(c.Nodes) != 0 || c.Event != 0 || c.Insider != nil || c.Server != nil ||
 		c.Host != "" || c.Name != "" || c.Policy != "" || c.Hours != 0 || c.Enabled || c.Shared {
 		return errors.New("删除空组必须明确选择一个节点范围及该范围内的分组，不可附带其他操作")
@@ -47,7 +47,7 @@ func (e *routeEdit) deleteEmpty(ctx context.Context) error {
 		if g.Total != 0 {
 			return fmt.Errorf("分组 #%d 仍有 %d 名在册成员，不能删除", id, g.Total)
 		}
-		if e.pre.scopes[c.Address].ReceiveGroup == id {
+		if c.Address > 0 && e.pre.scopes[c.Address].ReceiveGroup == id {
 			return fmt.Errorf("分组 #%d 仍为自动接收目标，请先调整接收设置", id)
 		}
 		e.result.DeletedGroups = append(e.result.DeletedGroups, RouteDeletedGroup{
@@ -88,7 +88,8 @@ func (e *routeEdit) deleteEmpty(ctx context.Context) error {
 		return err
 	}
 	res, err := e.tx.ExecContext(ctx, `DELETE FROM v2_dispatch_investigation_group g
- WHERE g.id=ANY($1::bigint[]) AND g.address_id=$2 AND g.route_scope='business' AND g.temporary_host=''
+ WHERE g.id=ANY($1::bigint[]) AND g.address_id=$2 AND ((g.address_id>0 AND g.route_scope='business') OR `+routeFeedbackSQL+`) AND g.temporary_host=''
+ AND NOT EXISTS(SELECT FROM v2_entry_feedback_member f WHERE f.group_id=g.id)
  AND NOT EXISTS(SELECT FROM v2_entry_assignment a WHERE a.group_id=g.id)
  AND NOT EXISTS(SELECT FROM v2_entry_maintenance m WHERE m.group_id=g.id)
  AND NOT EXISTS(SELECT FROM v2_entry_scope_policy p WHERE p.receive_group=g.id)`, c.Groups, c.Address)

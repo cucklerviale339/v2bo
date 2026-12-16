@@ -164,6 +164,12 @@ func InvestigationMembersForGroup(ctx context.Context, q DispatchQueryer, group 
 }
 
 func loadInvestigationAssignments(ctx context.Context, q DispatchQueryer, userID int64, hosts []string, group int64) ([]InvestigationAssignment, error) {
+	return readInvestigationAssignments(ctx, q, userID, hosts, group, false)
+}
+
+// Only a migration audit needs the old business rows hidden by a global
+// assignment. Keep them separate from the legacy request's winning rows.
+func readInvestigationAssignments(ctx context.Context, q DispatchQueryer, userID int64, hosts []string, group int64, coveredOnly bool) ([]InvestigationAssignment, error) {
 	args := []any{userID}
 	filter, globalFilter := "", ""
 	if group > 0 {
@@ -185,21 +191,26 @@ func loadInvestigationAssignments(ctx context.Context, q DispatchQueryer, userID
 	if userID > 0 {
 		selection = " WHERE s.user_id=$1"
 	}
-	rows, err := q.QueryContext(ctx, `WITH scoped AS MATERIALIZED (
+	query := `WITH scoped AS MATERIALIZED (
  SELECT s.user_id,s.link_id,','||string_agg(s.address_id::text,',' ORDER BY s.address_id)||',' AS addresses
- FROM v2_entry_scope_member s`+selection+` GROUP BY GROUPING SETS ((s.user_id,s.link_id),(s.user_id))
+ FROM v2_entry_scope_member s` + selection + ` GROUP BY GROUPING SETS ((s.user_id,s.link_id),(s.user_id))
  )
  SELECT m.group_id,m.root_id,m.user_id,m.origin_host,COALESCE(NULLIF(g.temporary_host,''),g.host),g.generation,g.ordinary_address_group_id,g.ordinary_host,g.ordinary_entry_revision,m.entry_version,COALESCE(b.addresses,'')
  FROM v2_dispatch_investigation_group g JOIN v2_dispatch_investigation_member m ON g.id=m.group_id JOIN v2_user u ON u.id=m.user_id
  LEFT JOIN scoped b ON b.user_id=m.user_id AND b.link_id=m.link_id
- WHERE g.active AND g.route_scope='business' AND ($1::bigint=0 OR m.user_id=$1)`+filter+`
-AND NOT EXISTS(SELECT 1 FROM v2_dispatch_global_member w JOIN v2_dispatch_investigation_group wg ON wg.id=w.group_id AND wg.active WHERE w.user_id=m.user_id)
+ WHERE g.active AND g.route_scope='business' AND ($1::bigint=0 OR m.user_id=$1)` + filter
+	const covered = `EXISTS(SELECT 1 FROM v2_dispatch_global_member w JOIN v2_dispatch_investigation_group wg ON wg.id=w.group_id AND wg.active WHERE w.user_id=m.user_id)`
+	if coveredOnly {
+		query += " AND " + covered
+	} else {
+		query += " AND NOT " + covered + `
 UNION ALL
 SELECT g.id,g.root_id,w.user_id,'*',COALESCE(NULLIF(g.temporary_host,''),g.host),g.generation,0,'',0,w.entry_version,COALESCE(b.addresses,'')
  FROM v2_dispatch_global_member w JOIN v2_user u ON u.id=w.user_id JOIN v2_dispatch_investigation_group g ON g.id=w.group_id
  LEFT JOIN scoped b ON b.user_id=w.user_id AND b.link_id IS NULL
- WHERE g.active AND g.route_scope='global' AND ($1::bigint=0 OR w.user_id=$1)`+globalFilter+`
-ORDER BY 2,3,4,1`, args...)
+ WHERE g.active AND g.route_scope='global' AND ($1::bigint=0 OR w.user_id=$1)` + globalFilter
+	}
+	rows, err := q.QueryContext(ctx, query+" ORDER BY 2,3,4,1", args...)
 	if err != nil {
 		return nil, err
 	}

@@ -73,7 +73,7 @@ func existingMonitorConfig(ctx context.Context, tx *sql.Tx, req DispatchMonitorS
 	if port != req.CheckPort {
 		var held bool
 		if err = tx.QueryRowContext(ctx, `SELECT EXISTS(SELECT FROM v2_dispatch_investigation_group
-            WHERE active AND address_id>0 AND (host=$1 OR temporary_host=$1))
+            g WHERE active AND (address_id>0 OR `+routeFeedbackSQL+`) AND (host=$1 OR temporary_host=$1))
             OR EXISTS(SELECT FROM v2_entry_maintenance WHERE host=$1)`, req.Host).Scan(&held); err != nil {
 			return 0, false, err
 		}

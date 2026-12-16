@@ -211,7 +211,7 @@ func (s *DBService) runRouteCommand(ctx context.Context, raw RouteCommand, actor
 	var groups []any
 	for _, k := range sortedRouteKeys(p.groups) {
 		g := p.groups[k]
-		groups = append(groups, []any{k, g.Address, g.Revision, g.Generation, g.Active, g.Host, g.ReviewAt, g.Policy})
+		groups = append(groups, []any{k, g.Address, g.Revision, g.Generation, g.Active, g.Host, g.ReviewAt, g.Policy, g.Kind, g.Role, g.RosterFrozen})
 	}
 	if len(edit.result.DeletedGroups) > 0 {
 		groups = append(groups, edit.result.DeletedGroups)
@@ -229,7 +229,7 @@ func (s *DBService) runRouteCommand(ctx context.Context, raw RouteCommand, actor
 	for k, n := range p.nodes {
 		profiles[k] = n.profile
 	}
-	edit.result.Revision = entryDigest([]any{fingerprint, actor, st.Revision, st.Epoch, st.NodeVersion, st.GlobalVersion, groups, p.nodes, profiles, accounts, impacts, edit.result.Warnings, edit.result.Blocked})
+	edit.result.Revision = entryDigest([]any{fingerprint, actor, st.Revision, st.Epoch, st.NodeVersion, st.GlobalVersion, st.PromotionPaused, st.PromotionObservationOnly, p.scopes, groups, p.nodes, profiles, accounts, impacts, edit.result.Warnings, edit.result.Blocked})
 	if !apply {
 		edit.describePendingEntities()
 		return edit.result, nil
@@ -258,6 +258,29 @@ func (e *routeEdit) mutate(ctx context.Context) error {
 		return e.nodeAction(ctx)
 	case "insider", "insiderDelete":
 		return e.insiderAction(ctx)
+	case "promotion":
+		switch {
+		case c.Address > 0 && e.pre.scopes[c.Address].PromotionPaused:
+			e.from = "暂停晋级"
+		case c.Address > 0:
+			e.from = "跟随全站"
+		case e.pre.state.PromotionPaused:
+			e.from = "暂停晋级"
+		case e.pre.state.PromotionObservationOnly:
+			e.from = "仅普通观察组"
+		default:
+			e.from = "按阶段晋级"
+		}
+		e.to = map[string]string{"inherit": "跟随全站", "observation": "仅普通观察组", "all": "按阶段晋级", "paused": "暂停晋级"}[c.Policy]
+		return applyRoutePromotion(ctx, e.tx, e.pre, c)
+	case "stageCreate":
+		if c.Address <= 0 || c.Group != 0 || c.Target != 0 || c.Event != 0 || c.Note == "" || len(c.Groups)+len(c.Users)+len(c.Nodes) != 0 || (c.Policy != "stable" && c.Policy != "whitelist") || c.Insider != nil || c.Server != nil || c.Enabled || c.Hours != 0 {
+			return errors.New("请选择节点范围、阶段及建组原因。阶段组须先建空组，再按证据或人工核对转入")
+		}
+		_, err := e.newGroup(ctx, c.Policy, nil)
+		return err
+	case "feedbackCreate", "feedbackAdd", "feedbackRemove":
+		return e.feedbackAction(ctx)
 	case "carrier":
 		var name string
 		if c.Target <= 0 {
@@ -290,7 +313,7 @@ func (e *routeEdit) mutate(ctx context.Context) error {
 			if err != nil {
 				return err
 			}
-			if g.Role != "ordinary" || g.Kind == "confirmed" || g.Policy != "smart" {
+			if g.Role != "ordinary" || g.Kind == "confirmed" || g.Policy != "smart" || g.ManualOnly {
 				return errors.New("自动接收组须为本范围的普通自动处理组")
 			}
 		}
@@ -298,7 +321,7 @@ func (e *routeEdit) mutate(ctx context.Context) error {
   ON CONFLICT(address_id) DO UPDATE SET enabled=EXCLUDED.enabled,receive_group=EXCLUDED.receive_group,
   armed_at=CASE WHEN v2_entry_scope_policy.enabled IS DISTINCT FROM EXCLUDED.enabled OR v2_entry_scope_policy.receive_group<>EXCLUDED.receive_group THEN EXCLUDED.armed_at ELSE v2_entry_scope_policy.armed_at END`, c.Address, c.Enabled, c.Target, e.pre.state.At)
 		return err
-	case "create", "split", "promote", "move", "merge", "release", "restore", "mark", "dismiss":
+	case "create", "split", "promote", "move", "stageMove", "merge", "release", "restore", "mark", "dismiss":
 		return e.memberAction(ctx)
 	case "deleteEmpty":
 		return e.deleteEmpty(ctx)
@@ -321,7 +344,7 @@ func (e *routeEdit) group(id int64, allowHeld bool) (*RouteGroup, error) {
 
 func (e *routeEdit) record(ctx context.Context, request, fingerprint string, next *routeSnapshot) error {
 	c, p := e.command, e.pre
-	change := RouteChange{Address: e.result.Address, Group: e.result.Group, Action: c.Action, At: p.state.At, Note: c.Note, Actor: e.actor, Users: e.result.Total, Changed: e.result.Changed, From: e.from, To: e.to, Event: c.Event, Recoverable: len(e.moves) > 0 && c.Action != "restore" && c.Action != "merge"}
+	change := RouteChange{Address: e.result.Address, Group: e.result.Group, Action: c.Action, At: p.state.At, Note: c.Note, Actor: e.actor, Users: e.result.Total, Changed: e.result.Changed, From: e.from, To: e.to, Event: c.Event, Recoverable: c.Address > 0 && len(e.moves) > 0 && c.Action != "restore" && c.Action != "merge"}
 	sources := map[int64]bool{}
 	for uid := range e.moves {
 		if id := p.links[routeKey{c.Address, uid}].group; id != 0 {

@@ -282,6 +282,323 @@ const scopeBoard={
   changes:[],events:[],references:[],nodes:[],issues:[],snapshot:42,at:55,
 };
 
+const feedbackGroup={...scopeGroup,id:520,address:0,name:'线路反馈',review_at:0,role:'feedback',policy:'fixed',total:13,actual:8};
+const r4Board={...scopeBoard,feedback:[feedbackGroup],nodes:[
+  {key:'node-12',name:'CN2',address:2,rate:'5',visible:true},
+  {key:'node-44',name:'独立',address:0,rate:'1',independent:true},
+],promotion_observation_only:true,scopes:[{id:2,name:'X5',nodes:1,enabled:true,promotion_paused:true}]};
+
+test('all-site feedback selection requires an explicit flag on zero and rejects accidental ordinary requests',async()=>{
+  const calls=[];
+  const api={apiJsonPost:async(path,body)=>{
+    calls.push({path,body});
+    return {data:{ids:[12],assigned:1,missing:[]}};
+  }};
+  const client=await component('data.tsx',{'./model':model,'../../lib/api':api});
+  await assert.rejects(client.readSelection(0,true,['12']),/节点范围/);
+  await assert.rejects(client.readSelection(2,true,['12'],true),/节点范围/);
+  const result=await client.readSelection(0,true,['12'],true);
+  assert.equal(result.assigned,1);
+  assert.deepEqual(plain(calls),[{path:'/server/routePlan/selection',body:{address:0,valid:true,items:['12'],feedback:true}}]);
+});
+
+async function boardFixture(board,path='/dns-failover?tab=groups'){
+  const h=hooks(),react={...h.react},reviews=[];
+  let committed;
+  const MembersView=()=>null,Editor=()=>null;
+  const ui=await component('GroupBoard.tsx',{
+    react,'./model':model,'./data':{useRouteQuery:()=>({data:board,refresh:()=>{}})},
+    './Members':{default:MembersView},'./Review':{useReview:fn=>{committed=fn;return {launch:(...args)=>reviews.push(args)};}},
+    './GroupEditor':{default:Editor},'./Migration':{default:()=>null},'./History':{ChangeList:()=>null},
+  });
+  const render=()=>h.render(()=>ui.default({path,active:true}));
+  const feedback=()=>{
+    const child=childrenOf(render()).find(node=>node.type?.name==='FeedbackGroups');
+    const local=hooks();
+    Object.assign(react,local.react);
+    try{return local.render(()=>child.type(child.props));}finally{Object.assign(react,h.react);}
+  };
+  return {render,feedback,reviews,MembersView,Editor,commit:(command,result)=>committed(command,result)};
+}
+
+test('scope counts open separate winning-action rosters while old boards retain combined coverage',async()=>{
+  const breakdown={valid:1584,covered:34,feedback_covered:11,expected:1521,defaults:24,unknown:5,hidden:0};
+  for(const [filter,title,n] of [['insider','内鬼覆盖',23],['feedback','反馈覆盖',11]]) {
+    const f=await boardFixture({...r4Board,breakdown});
+    f.render();
+    const total=button(f.render(),title);
+    assert.ok(total);
+    assert.ok(labelOf(total).includes(String(n)));
+    total.props.onClick();
+    assert.deepEqual(plain(byType(f.render(),f.MembersView).props.view.query),{address:2,filter});
+  }
+  assert.deepEqual(plain(model.coverageRows({covered:12})),[['covered','全局覆盖',12]]);
+  assert.equal(model.coverageRows(breakdown).reduce((n,row)=>n+row[2],0),34);
+});
+
+test('conditional defaults appear in the group filter and the default listing warns about retained memberships',async()=>{
+  const antd=require('antd');
+  const board={...r4Board,groups:[{...scopeGroup,id:8,review_at:0,defaults:3,covered:2,feedback_covered:1}]};
+  for(const group of [8,undefined]){
+    const h=hooks(),actions=[];
+    const ui=await component('Members.tsx',{react:h.react,'./model':model,
+      './data':{useRouteQuery:()=>({data:{items:[{id:7,conditional:true}],total:1}})}});
+    const view={query:{address:2,group,filter:'default'}};
+    const render=()=>h.render(()=>ui.default({view,board,edit:c=>actions.push(c),close:()=>{}}));
+    assert.match(labelOf(render()),/转组保留节点条件/);
+    if(group){
+      const status=childrenOf(render()).find(n=>n.props?.['aria-label']==='成员状态');
+      const options=status.props.options.map(o=>o.value);
+      for(const key of ['default','feedback','insider'])assert.ok(options.includes(key));
+      assert.ok(!options.includes('covered'));
+    } else {
+      byType(render(),antd.Table).props.rowSelection.onChange([7]);
+      button(render().props.footer,'新建并加入').props.onClick();
+      assert.equal(actions[0].checkTransfer,true);
+    }
+  }
+});
+
+test('one board opens the feedback drawer from a direct or historical link even without ordinary scopes',async()=>{
+  const antd=require('antd');
+  const empty={...feedbackGroup,id:521,total:0};
+  for(const query of ['feedback=520','investigation=520']){
+    const f=await boardFixture({...r4Board,feedback:[feedbackGroup,empty]},'/dns-failover?tab=groups&'+query);
+    f.render();
+    const table=byType(f.feedback(),antd.Table).props;
+    assert.deepEqual(plain(table.dataSource.map(g=>g.id)),[520]);
+    const act=table.columns.at(-1).render(null,feedbackGroup);
+    assert.equal(button(act,'删除'),undefined);
+    assert.equal(button(act,'拆分'),undefined);
+    button(act,'加入成员').props.onClick();
+    const view=byType(f.render(),f.MembersView).props.view;
+    assert.deepEqual(plain(view.query),{address:0});
+    assert.deepEqual(plain(view.feedback),{action:'feedbackAdd',group:520});
+    byType(f.render(),f.MembersView).props.close();
+    button(act,'退出反馈').props.onClick();
+    assert.deepEqual(plain(byType(f.render(),f.MembersView).props.view.query),{address:0,group:520,filter:''});
+    const expected=table.columns.find(c=>c.title==='预计下发').render(null,feedbackGroup);
+    button(expected,'0 人').props.onClick();
+    assert.equal(byType(f.render(),f.MembersView).props.view.query.filter,'expected');
+    byType(f.render(),f.MembersView).props.close();
+    button(act,'换址').props.onClick();
+    assert.deepEqual(plain(byType(f.render(),f.Editor).props.intent),{action:'host',address:0,group:520});
+  }
+  const lookup=await boardFixture(r4Board);
+  byType(lookup.render(),antd.Input.Search).props.onChange({target:{value:'#520'}});
+  button(lookup.render(),'#520 线路反馈').props.onClick();
+  assert.deepEqual(plain(byType(lookup.feedback(),antd.Table).props.dataSource.map(g=>g.id)),[520]);
+  const f=await boardFixture({...r4Board,address:0,groups:[],scopes:[],feedback:[empty]});
+  button(f.render(),'全站反馈').props.onClick();
+  const table=byType(f.feedback(),antd.Table).props;
+  button(table.columns.at(-1).render(null,empty),'删除').props.onClick();
+  assert.deepEqual(plain(f.reviews[0][0]),{action:'deleteEmpty',address:0,groups:[521]});
+  button(f.feedback(),'新建反馈组').props.onClick();
+  assert.deepEqual(plain(byType(f.render(),f.Editor).props.intent),{action:'feedbackCreate',address:0});
+});
+
+test('a newly created empty stage or feedback group opens at its confirmed ID even when hidden from the ordinary list',async()=>{
+  const antd=require('antd');
+  const board={...r4Board,groups:[...r4Board.groups,{...r4Board.groups[1],role:'stable',id:92,total:0}],
+    feedback:[feedbackGroup,{...feedbackGroup,id:613,total:0}]};
+  const f=await boardFixture(board);
+  f.render();
+  f.commit({action:'stageCreate',address:2},{group:92});
+  const drawer=childrenOf(f.render()).find(i=>i.type?.name==='GroupDetails');
+  assert.equal(drawer.props.group.id,92);
+  drawer.props.close();
+  button(f.render(),'全站反馈').props.onClick();
+  f.render();
+  f.commit({action:'feedbackCreate',address:0},{group:613});
+  assert.deepEqual(plain(byType(f.feedback(),antd.Table).props.dataSource.map(g=>g.id)),[613]);
+});
+
+test('scope bindings show configured rates, and site and scope promotion controls open independent intents',async()=>{
+  const f=await boardFixture(r4Board),antd=require('antd');
+  const control=button(f.render(),'个节点');
+  assert.match(labelOf(control),/5×/);
+  control.props.onClick();
+  const child=childrenOf(f.render()).find(node=>node.type?.name==='ScopeNodes');
+  assert.deepEqual(plain(byType(child.type(child.props),antd.Table).props.dataSource.map(n=>n.key)),['node-12']);
+  child.props.close();
+  const menu=byType(f.render(),antd.Dropdown).props.menu.items.find(v=>v.key==='promotion');
+  assert.match(menu.children[0].label,/本范围.*暂停/);
+  assert.match(menu.children[1].label,/全站.*普通观察组/);
+  for(const [i,expected] of [[0,{action:'promotion',address:2,policy:'paused'}],[1,{action:'promotion',address:0,policy:'observation'}]]){
+    menu.children[i].onClick();
+    const editor=byType(f.render(),f.Editor);
+    assert.deepEqual(plain(editor.props.intent),expected);
+    editor.props.close();
+  }
+});
+
+test('feedback search and exit accept only feedback commands and keep historical responses read-only',async()=>{
+  const antd=require('antd');
+  for(const adding of [true,false]){
+    const h=hooks(),edits=[],reads=[];
+    const data={useRouteQuery:(_,query,enabled)=>{
+      reads.push({query,enabled});
+      return {data:{items:[{id:17,valid:true}],total:1}};
+    }};
+    const ui=await component('Members.tsx',{react:h.react,'./model':model,'./data':data});
+    const action=adding?'feedbackAdd':'feedbackRemove';
+    const view={title:'手动反馈',query:adding?{address:0}:{address:0,group:520},feedback:{action,group:520}};
+    const render=()=>h.render(()=>ui.default({view,board:r4Board,edit:c=>edits.push(c),close:()=>{}}));
+    const before=render();
+    if(adding){
+      assert.ok(button(before,'粘贴名单'));
+      assert.equal(button(before,'跨页选中'),undefined);
+      assert.equal(reads.at(-1).enabled,false);
+      const search=byType(before,antd.Input.Search).props;
+      search.onChange({target:{value:'user@example.org'}});
+      search.onSearch('user@example.org');
+    }else{
+      assert.equal(button(before,'粘贴名单'),undefined);
+      assert.equal(reads.at(-1).query.group,520);
+    }
+    const table=byType(render(),antd.Table).props;
+    assert.equal(reads.at(-1).query.address,0);
+    if(adding)assert.equal(reads.at(-1).query.q,'user@example.org');
+    table.rowSelection.onChange([17]);
+    const footer=render().props.footer;
+    assert.doesNotMatch(labelOf(footer),/拆分|解除分配|调整阶段|转移成员/);
+    button(footer,adding?'加入反馈组':'退出反馈组').props.onClick();
+    assert.deepEqual(plain(edits),[{action,group:520,address:0,users:[17]}]);
+    if(!adding){
+      byType(render(),antd.Select).props.onChange('actual');
+      assert.ok(!render().props.footer);
+      assert.equal(byType(render(),antd.Table).props.rowSelection,undefined);
+    }
+  }
+});
+
+async function editorFixture(intent,values={},board=r4Board){
+  const h=hooks(),antd=require('antd'),reviews=[];
+  const Form=Object.assign(function Form(){},{Item:antd.Form.Item,
+    useForm:()=>[{validateFields:async()=>values}],useWatch:key=>values[key]});
+  const ui=await component('GroupEditor.tsx',{react:h.react,antd:{...antd,Form},'./model':model});
+  const render=()=>h.render(()=>ui.default({intent,board,review:(...args)=>reviews.push(args),close:()=>{}}));
+  const item=name=>childrenOf(render()).find(i=>i.type===Form.Item && i.props.name===name);
+  return {render,item,reviews};
+}
+
+test('separate stage transfers carry a scoped source, an eligible destination and a reason through review',async()=>{
+  const h=hooks(),antd=require('antd'),actions=[];
+  const ordinary=r4Board.groups[1];
+  const board={...r4Board,groups:[ordinary,{...ordinary,id:92,role:'stable'},{...ordinary,id:474,role:'whitelist'},
+    {...ordinary,id:52,role:'stable',address:3},{...ordinary,id:99,role:'stable',review_at:4}]};
+  const ui=await component('Members.tsx',{react:h.react,'./model':model,
+    './data':{useRouteQuery:()=>({data:{items:[{id:7}],total:1}})}});
+  const draw=()=>h.render(()=>ui.default({view:{query:{address:2,group:8}},board,edit:c=>actions.push(c),close:()=>{}}));
+  byType(draw(),antd.Table).props.rowSelection.onChange([7]);
+  button(draw().props.footer,'调整阶段').props.onClick();
+  assert.deepEqual(plain(actions),[{address:2,group:8,action:'stageMove',users:[7]}]);
+  const values={note:' ',target:474};
+  const f=await editorFixture(actions[0],values,board);
+  const targets=byType(f.item('target'),antd.Select).props.options;
+  assert.deepEqual(plain(targets.map(t=>t.value)),[92,474]);
+  assert.match(targets[1].label,/老实人组/);
+  assert.ok(f.item('note').props.rules[0].required);
+  await f.render().props.onOk();
+  assert.equal(f.reviews.length,0);
+  values.note='人工核对';
+  values.target=52;
+  await f.render().props.onOk();
+  assert.equal(f.reviews.length,0);
+  values.target=474;
+  await f.render().props.onOk();
+  assert.deepEqual(plain(f.reviews[0][0]),{address:2,group:8,action:'stageMove',users:[7],note:'人工核对',target:474});
+});
+
+test('new stage rosters start empty and never pass a manual policy or an implicit member transfer',async()=>{
+  const antd=require('antd');
+  const values={name:'  阶段 A ',host:'a.example.org',policy:'fixed',note:''};
+  const f=await editorFixture({action:'create',address:2},values);
+  const select=byType(f.render(),antd.Select);
+  assert.deepEqual(plain(select.props.options.map(o=>o.value)),['ordinary','stable','whitelist']);
+  assert.ok(f.item('policy'));
+  select.props.onChange('stable');
+  assert.ok(!f.item('policy'));
+  assert.ok(f.item('note').props.rules[0].required);
+  await f.render().props.onOk();
+  assert.equal(f.reviews.length,0);
+  values.note='引入稳定阶段';
+  await f.render().props.onOk();
+  assert.deepEqual(plain(f.reviews[0][0]),{action:'stageCreate',address:2,policy:'stable',note:'引入稳定阶段',
+    name:'阶段 A',host:'a.example.org'});
+  const batch=await editorFixture({action:'create',address:2,users:[2]},values);
+  assert.doesNotMatch(labelOf(batch.render()),/先创建空组/);
+  assert.equal(childrenOf(batch.render()).find(i=>i.props.label==='分组阶段'),undefined);
+  const feedback=await editorFixture({action:'feedbackCreate',address:0},{name:'反馈',host:'f.example.org'});
+  assert.ok(!feedback.item('policy'));
+  await feedback.render().props.onOk();
+  assert.deepEqual(plain(feedback.reviews[0][0]),{action:'feedbackCreate',address:0,name:'反馈',host:'f.example.org'});
+});
+
+test('promotion policies do not grant a scope the power to relax site restrictions',async()=>{
+  const antd=require('antd');
+  for(const [address,choices,next,invalid] of [[0,['observation','all','paused'],'paused','inherit'],[2,['inherit','paused'],'inherit','all']]){
+    const values={policy:invalid};
+    const f=await editorFixture({action:'promotion',address,policy:address?'paused':'observation'},values);
+    assert.deepEqual(plain(byType(f.item('policy'),antd.Select).props.options.map(o=>o.value)),choices);
+    assert.equal(f.item('enabled'),undefined);
+    await f.render().props.onOk();
+    assert.equal(f.reviews.length,0);
+    values.policy=next;
+    await f.render().props.onOk();
+    assert.deepEqual(plain(f.reviews[0][0]),{action:'promotion',address,policy:next});
+    assert.match(f.reviews[0][1],address?/跟随全站/:/暂停自动晋级/);
+  }
+});
+
+test('an individual shows actual override, feedback after ignoring insiders, and the original scoped destination',async()=>{
+  const h=hooks();
+  const row={id:7,valid:true,feedback_group:520,routes:[{source:'insider',rule:3,host:'i.example'}],
+    under_routes:[{source:'feedback',group:520,host:'f.example'}],base_routes:[{source:'group',group:482,host:'b.example'}]};
+  const ui=await component('Members.tsx',{react:h.react,'./model':model,
+    './data':{useRouteQuery:()=>({data:{items:[row]}})}});
+  const render=()=>h.render(()=>ui.UserRouteDrawer({id:7,scopes:[],nodes:[],close:()=>{}}));
+  const screen=render();
+  assert.match(labelOf(screen),/全站反馈组 #520.*忽略全部内鬼规则.*忽略内鬼规则和反馈/);
+  const decisions=childrenOf(screen).filter(i=>i.type?.name==='DecisionList');
+  assert.deepEqual(decisions.map(i=>i.props.routes[0].host),['i.example','f.example','b.example']);
+  assert.equal(byType(decisions[1].type(decisions[1].props),'a').props.href,'#/dns-failover?tab=groups&feedback=520');
+  row.routes=row.under_routes;
+  assert.match(labelOf(render()),/退出反馈后的下层去向/);
+  assert.doesNotMatch(labelOf(render()),/忽略全部内鬼规则/);
+});
+
+test('a feedback-release migration review distinguishes downloadable accounts, stage transfers and old guards',async()=>{
+  const h=hooks(),antd=require('antd');
+  const report={epoch:7,effective:{changed:0},feedback_release:{changed:0,members:13},stage_entries:2,
+    feedback_groups:1,feedback_members:13,independent_guards:3,promotion_observation_only:true,
+    scope_groups:[{group:520,address:0,role:'feedback',roster_frozen:true,users:13},
+      {group:92,address:2,role:'stable',stage_entry:true,users:18}]};
+  const ui=await component('Migration.tsx',{react:h.react,'./model':model,
+    './migrationModel':await component('migrationModel.ts'),'./Members':{UserRouteDrawer:'UserRouteDrawer'},
+    './data':{useRouteQuery:()=>({data:report})},'../../lib/clipboard':{copyText:async()=>{}}});
+  const panel=ui.default({board:r4Board,close:()=>{}}).props.children;
+  const render=()=>h.render(()=>panel.type(panel.props));
+  button(render(),'退出反馈后').props.onClick();
+  assert.match(labelOf(render()),/下载资格.*核对 13 人/);
+  const child=childrenOf(render()).find(i=>i.type?.name==='GroupTransfers');
+  const details=child.type(child.props);
+  assert.match(labelOf(details),/全站反馈 13 人.*旧内鬼规则 3 条.*普通观察组/);
+  const table=byType(details,antd.Table).props;
+  assert.equal(table.columns[0].render(null,report.scope_groups[0]).props.href,'#/dns-failover?tab=groups&feedback=520');
+  assert.equal(table.columns[3].render(null,report.scope_groups[1]),'已用作组入口');
+  report.direct_groups=2;
+  report.direct_members=500;
+  assert.match(labelOf(child.type(child.props)),/2 个固定组.*500 条现有归属/);
+  assert.match(labelOf(table.columns[1].render(null,{origin_rule:11,address:2})),/原直发规则 #11/);
+  Object.assign(report,{condition_members:24});
+  assert.match(labelOf(child.type(child.props)),/24 条按节点条件生效的归属/);
+  Object.assign(report,{adopt_roles:true,restored_scopes:7,feedback_members:11,direct_groups:1,direct_members:1,condition_members:0});
+  assert.match(labelOf(child.type(child.props)),/7 人恢复原组.*1 人由原直发规则转入固定组.*3 人保留节点默认/);
+  assert.match(labelOf(render()),/接续升级核对.*差异不代表当前订阅改道/);
+  assert.doesNotMatch(labelOf(render()),/退役旧规则/);
+});
+
 test('a single validity-aware POST checks up to fifty thousand entries without fetching paginated member lists',async()=>{
   const calls=[];
   const items=Array.from({length:50000},(_,i)=>String(i+1));

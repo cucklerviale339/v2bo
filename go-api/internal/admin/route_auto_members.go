@@ -3,13 +3,16 @@ package admin
 import (
 	"context"
 	"database/sql"
+	"fmt"
 
+	"forest/go-api/internal/platform/postgres"
 	u "forest/go-api/internal/user"
 )
 
 // Confirmation and unresolved historical evidence are independent of current
 // subscription eligibility. They never become a route to automatic promotion.
 const autoUnrestricted = ` NOT EXISTS(SELECT FROM v2_entry_restriction b WHERE b.user_id=m.user_id AND b.released_at=0)
+ AND NOT EXISTS(SELECT FROM v2_entry_feedback_member f WHERE f.user_id=m.user_id)
  AND NOT EXISTS(SELECT FROM v2_dispatch_risk_member rm JOIN v2_dispatch_risk_case rc ON rc.event_id=rm.event_id
  WHERE rm.user_id=m.user_id AND rc.resolved_event_id=0 AND rm.cleared_event_id=0) `
 
@@ -32,7 +35,7 @@ func currentAutoWitness(g autoGroup, decisions []u.RouteDecision, first autoRece
 	selected := false
 	var best autoReceipt
 	for _, d := range decisions {
-		if d.Replacement {
+		if d.Replacement || d.Source == "feedback" {
 			return autoReceipt{}, false
 		}
 		if d.Address != g.Address || d.Source == "extra" {
@@ -232,14 +235,47 @@ func (s *DBService) autoPromotion(ctx context.Context, tx *sql.Tx, g autoGroup, 
 	if role == "" {
 		return nil, "", nil
 	}
+	if g.promotion.reason(g.Role) != "" {
+		// The board reads the live policy separately. Storing a pause in the
+		// last health checkpoint would keep reporting it after a resume.
+		return nil, "", nil
+	}
 	if cp.From <= 0 || cp.Checked-cp.From < duration {
 		return nil, "持续观察中，等待稳定时间达标", nil
+	}
+	issue, err := postgres.ReadDispatchRiskHistoryIssue(ctx, tx)
+	if err != nil {
+		return nil, "", err
+	}
+	if issue != nil {
+		return nil, fmt.Sprintf("筛选历史事件 #%d 待修复，暂缓自动晋级", issue.EventID), nil
 	}
 	// A first successful response starts the individual's timer. Joining a group
 	// that was already healthy for days cannot promote a new member immediately.
 	ids, proof, err := autoReceiptUsers(ctx, tx, g, at, cp.From, cp.Checked-duration)
 	if err != nil {
 		return nil, "", err
+	}
+	if len(ids) > 0 {
+		// Evidence-based confirmations survive later manual moves. The legacy
+		// review hold belongs to the person, not to a particular source group.
+		var allowed []int64
+		err = scanRouteRows(ctx, tx, `SELECT m.user_id FROM unnest($1::bigint[]) AS m(user_id)
+ WHERE NOT `+investigationRiskBlocked+` ORDER BY m.user_id`, func(row *sql.Rows) error {
+			var id int64
+			if err := row.Scan(&id); err != nil {
+				return err
+			}
+			allowed = append(allowed, id)
+			return nil
+		}, ids)
+		if err != nil {
+			return nil, "", err
+		}
+		if len(allowed) == 0 {
+			return nil, "已达到时长的成员仍有历史确认或复核限制，不自动晋级", nil
+		}
+		ids = allowed
 	}
 	if len(ids) == 0 {
 		days := "三天"
@@ -263,7 +299,7 @@ func (s *DBService) autoPromotion(ctx context.Context, tx *sql.Tx, g autoGroup, 
 	}
 	c := &RouteCommand{Group: g.ID, Users: ids, Note: "本轮连续稳定满三天，按个人实际下发记录转入稳定组"}
 	if role == "whitelist" {
-		c.Note = "稳定组连续稳定满七天，按个人实际下发记录转入白名单"
+		c.Note = "稳定组入口连续正常满七天，按个人实际下发记录转入老实人组"
 	}
 	var inventory map[string][]routeEndpoint
 	if len(targets) > 0 {

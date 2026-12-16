@@ -19,12 +19,12 @@ export function ruleFromEditor(input: Insider): Insider {
 
 function summary(rule: Insider) {
   const mode = insiderMode(rule);
-  const action = mode === 'host' ? '全部节点使用 ' + rule.host :
+  const action = mode === 'host' ? (rule.exclude_independent ? '普通节点使用 ' : '全部节点使用 ') + rule.host :
     mode === 'replace' ? '覆盖原节点' : '原节点沿用原下发方式';
   const extras = rule.extra_nodes.length ? (mode === 'replace' ? '额外节点 ' : '前置节点 ') + count(rule.extra_nodes.length) + ' 个' : '';
   return [
     (rule.enabled ? '启用' : '停用') + (rule.id ? ' #' + rule.id : '') + ' ' + rule.name,
-    action, extras,
+    action, extras, rule.exclude_independent ? '命中时隐藏独立节点' : '',
     rule.match_user_ids.length ? '指定用户 ' + count(rule.match_user_ids.length) + ' 人' : '',
     rule.match_user_id_ranges.length ? 'ID 范围 ' + count(rule.match_user_id_ranges.length) + ' 段' : '',
   ].filter(Boolean).join(' · ');

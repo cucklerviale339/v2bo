@@ -34,7 +34,7 @@ func TestRouteRejectOrphanedInverseAndManualDetour(t *testing.T) {
 	a := routeRecovery{action: "split", change: 2, previous: 1, following: 2, oldVersion: 1, newVersion: 2}
 	b := routeRecovery{action: "split", change: 3, previous: 2, following: 3, oldVersion: 2, newVersion: 3, restored: 5, closed: 8}
 	c := routeRecovery{action: "restore", change: 5, sourceEvent: 3, previous: 3, following: 2, oldVersion: 3, newVersion: 4, actor: 111}
-	current := routeAssignment{2, 4}
+	current := routeAssignment{group: 2, version: 4}
 	if reason := validateRouteChain([]routeRecovery{a, b, c}, current, 2); reason != "" {
 		t.Fatal(reason)
 	}

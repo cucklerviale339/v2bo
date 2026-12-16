@@ -13,7 +13,7 @@ func (e *routeEdit) skip(uid int64, bucket, reason string) {
 }
 func (e *routeEdit) memberAction(ctx context.Context) error {
 	c := e.command
-	if c.Address == 0 && c.Event == 0 {
+	if c.Address == 0 && !(c.Action == "mark" || c.Action == "dismiss" || c.Action == "restore") {
 		return errors.New("请选择节点范围")
 	}
 	if c.Action == "restore" || c.Action == "mark" || c.Action == "dismiss" {
@@ -108,7 +108,7 @@ func (e *routeEdit) memberAction(ctx context.Context) error {
 				}
 			}
 		}
-	case "move":
+	case "move", "stageMove":
 		if len(c.Users) == 0 {
 			return errors.New("请选择需要分配的成员")
 		}
@@ -119,8 +119,12 @@ func (e *routeEdit) memberAction(ctx context.Context) error {
 		if g.Kind == "confirmed" {
 			return errors.New("转组不能用于新增已确认身份")
 		}
-		if e.actor != 0 && g.Role != "ordinary" {
-			return errors.New("不能手工跳过观察期，稳定组或白名单仅接受符合条件的晋级")
+		if c.Action == "stageMove" {
+			if err = e.checkStageTransfer(ctx, g); err != nil {
+				return err
+			}
+		} else if e.actor != 0 && g.Role != "ordinary" {
+			return errors.New("稳定组或老实人组请使用单独的阶段调整并核对来源")
 		}
 		target = g.ID
 		e.result.Group = g.ID
@@ -198,6 +202,9 @@ func (e *routeEdit) writeMoves(ctx context.Context) error {
 	for _, id := range sortedRouteKeys(e.moves) {
 		target := e.moves[id]
 		before := e.pre.links[routeKey{e.command.Address, id}]
+		if before.defaults != "" && target > 0 {
+			e.warn("含按节点条件生效的成员，转组后仍保留原条件。解除分配会清除该条件")
+		}
 		if before.group > 0 {
 			groups[before.group] = true
 		}
@@ -224,7 +231,8 @@ func (e *routeEdit) writeMoves(ctx context.Context) error {
 	}
 	res, err := e.tx.ExecContext(ctx, `INSERT INTO v2_entry_assignment(address_id,user_id,group_id,updated_at,source)
   SELECT $1,x.uid,nullif(x.gid,0),$2,$3 FROM jsonb_to_recordset($4) x(uid bigint,gid bigint,version bigint)
-  ON CONFLICT(address_id,user_id) DO UPDATE SET group_id=excluded.group_id,updated_at=excluded.updated_at,source=excluded.source
+  ON CONFLICT(address_id,user_id) DO UPDATE SET group_id=excluded.group_id,updated_at=excluded.updated_at,source=excluded.source,
+  default_hosts=CASE WHEN excluded.group_id IS NULL THEN '' ELSE v2_entry_assignment.default_hosts END
   WHERE v2_entry_assignment.group_id IS DISTINCT FROM excluded.group_id`, e.command.Address, e.pre.state.At, source, entryJSON(raw))
 	if err != nil {
 		return err

@@ -153,7 +153,7 @@ func routeResourceInventory(ctx context.Context, q dispatchQueryer, at int64, pr
 	refs := routeResources{}
 	statements := []string{
 		`SELECT host,id AS group_id,'谁是卧底 #'||id AS label,false AS cooling
-    FROM v2_dispatch_investigation_group WHERE active AND address_id>0 AND host<>''`,
+    FROM v2_dispatch_investigation_group g WHERE active AND (address_id>0 OR ` + routeFeedbackSQL + `) AND host<>''`,
 		`SELECT temporary_host,id,'临时入口 #'||id,false FROM v2_dispatch_investigation_group
     WHERE active AND address_id>0 AND temporary_host<>''`,
 		`SELECT host,group_id,'维护保留 #'||group_id,false FROM v2_entry_maintenance WHERE host<>''`,

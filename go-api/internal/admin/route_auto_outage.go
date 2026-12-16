@@ -72,7 +72,9 @@ func autoCurrentRecipients(ctx context.Context, tx *sql.Tx, g autoGroup, first, 
    FROM v2_entry_assignment m
    LEFT JOIN v2_user u ON u.id=m.user_id
    LEFT JOIN v2_entry_eligibility_cutoff x ON x.user_id=m.user_id
-   WHERE m.address_id=$1 AND m.group_id=$2 ORDER BY m.user_id`, func(row *sql.Rows) error {
+   WHERE m.address_id=$1 AND m.group_id=$2
+    AND NOT EXISTS(SELECT FROM v2_entry_feedback_member f WHERE f.user_id=m.user_id)
+   ORDER BY m.user_id`, func(row *sql.Rows) error {
 		var uid int64
 		var changed bool
 		if err := row.Scan(&uid, &changed); err != nil {
@@ -92,7 +94,7 @@ func autoCurrentRecipients(ctx context.Context, tx *sql.Tx, g autoGroup, first, 
 	err = u.VisitRouteDecisions(ctx, tx, at, ids, nil, func(uid int64, ds []u.RouteDecision) {
 		received := false
 		for _, d := range ds {
-			if d.Replacement {
+			if d.Replacement || d.Source == "feedback" {
 				unknown = unknown || d.Unknown
 				return
 			}
@@ -281,7 +283,7 @@ func (s *DBService) autoOutage(ctx context.Context, tx *sql.Tx, g autoGroup, che
 		c.ReserveHost = pool[1].Host
 		c.Note = "连续故障，按故障前两小时内可核实的本组下发记录细分观察，原组临时保通。未作人员确认"
 	} else if isolated && g.Role == "whitelist" {
-		c.Note = "白名单本轮首次独立故障，临时保通，保留全部归属待复核"
+		c.Note = "老实人组本轮首次独立故障，临时保通，保留全部归属待复核"
 	}
 	// A fresh plan is recomputed inside the command transaction. Include the
 	// control users as well, so equal-sized roster swaps invalidate the preview.

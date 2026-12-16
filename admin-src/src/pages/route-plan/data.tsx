@@ -38,7 +38,7 @@ export async function readRoute<K extends keyof Endpoints>(kind:K,query:Queries[
   if(kind==='board' && data.enabled!==true) throw new Error('分配方式已经变化，请重新打开管理后台');
   if(kind==='members' && !Number.isSafeInteger(data.total)) throw new Error('成员数量读取异常，请刷新重试');
   if(kind==='change' && !data.change) throw new Error('找不到这条变更记录');
-  const arrays=kind==='board'?['groups','scopes','nodes','changes','issues','insiders','references','events','carriers']:kind==='members'?['items','ids']:kind==='change'?['items']:[];
+  const arrays=kind==='board'?['groups','feedback','scopes','nodes','changes','issues','insiders','references','events','carriers']:kind==='members'?['items','ids']:kind==='change'?['items']:[];
   for(const key of arrays){
     if(data[key]==null) data[key]=[];
     if(!Array.isArray(data[key])) throw new Error('列表数据格式异常，请刷新重试');
@@ -81,10 +81,10 @@ export function Wait({error,refresh}:{error?:string;refresh:()=>void}) {
   </div>;
 }
 
-export async function readSelection(address:number,valid:boolean,items:string[]) {
-  if(!Number.isSafeInteger(address) || address<=0 || !items.length || items.length>selectionLimit)
+export async function readSelection(address:number,valid:boolean,items:string[],feedback=false) {
+  if(!Number.isSafeInteger(address) || (feedback?address!==0:address<=0) || !items.length || items.length>selectionLimit)
     throw new Error('请选择节点范围并核对名单数量');
-  const response=await apiJsonPost(root+'selection',{address,valid,items});
+  const response=await apiJsonPost(root+'selection',{address,valid,items,...(feedback?{feedback:true}:{})});
   return checkedSelection(payload<SelectionResult>(response),items);
 }
 

@@ -284,6 +284,7 @@ type InsiderRuleMember struct {
 }
 
 type InsiderRuleRecord struct {
+	ExcludeIndependent bool                `json:"exclude_independent"`
 	ID                 int64               `json:"id"`
 	Name               string              `json:"name"`
 	MatchUserIDs       []string            `json:"match_user_ids"`

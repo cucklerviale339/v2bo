@@ -10,7 +10,7 @@ import (
 // The same shared permissions and condition parser serve real downloads.
 func (p *routeSnapshot) possibleAddresses(id int64, n *RouteNode, override u.RouteOverride) []string {
 	a, ok := p.users[id]
-	if !ok || n == nil || !n.Visible || override.Replacement || n.Independent && a.restricted || !n.Independent && !n.permissions.Allows(a.groupID) {
+	if !ok || n == nil || !n.Visible || override.Replacement || n.Independent && (a.restricted || override.ExcludeIndependent) || !n.Independent && !n.permissions.Allows(a.groupID) {
 		return nil
 	}
 	candidates := u.PossibleRouteDefaultHostsAt(n.Host, id, a.planID, a.createdAt, p.state.At)
@@ -20,9 +20,29 @@ func (p *routeSnapshot) possibleAddresses(id int64, n *RouteNode, override u.Rou
 	if override.Host != "" {
 		return []string{override.Host}
 	}
-	if !n.Independent && n.Address != 0 {
-		if g := p.groups[p.links[routeKey{n.Address, id}].group]; g != nil {
+	if !n.Independent {
+		if g := p.groups[p.links[routeKey{0, id}].group]; g != nil {
 			return []string{g.Host}
+		}
+	}
+	if !n.Independent && n.Address != 0 {
+		member := p.links[routeKey{n.Address, id}]
+		if g := p.groups[member.group]; g != nil {
+			if member.defaults == "" {
+				return []string{g.Host}
+			}
+			out := make([]string, 0, len(candidates))
+			seen := map[string]bool{}
+			for _, host := range candidates {
+				if u.RouteAssignmentApplies(member.defaults, host) {
+					host = g.Host
+				}
+				if !seen[host] {
+					seen[host] = true
+					out = append(out, host)
+				}
+			}
+			return out
 		}
 	}
 	return candidates
@@ -30,7 +50,8 @@ func (p *routeSnapshot) possibleAddresses(id int64, n *RouteNode, override u.Rou
 
 func (e *routeEdit) visitAlternativeClients(next *routeSnapshot, need func(string, []int64)) {
 	global := e.command.Action == "insider" || e.command.Action == "insiderDelete"
-	if !global && len(e.moves) == 0 && len(e.affectedNodes) == 0 {
+	feedback := e.feedbackEdit()
+	if !global && !feedback && len(e.moves) == 0 && len(e.affectedNodes) == 0 {
 		return
 	}
 	prior := e.pre
@@ -39,7 +60,7 @@ func (e *routeEdit) visitAlternativeClients(next *routeSnapshot, need func(strin
 	// or a release whose current global override masks the default.
 	var deferred []int64
 	for id, target := range e.moves {
-		if !next.users[id].valid || target == 0 && next.override(id).Rule != 0 {
+		if !next.users[id].valid || target == 0 && (next.override(id).Rule != 0 || next.links[routeKey{0, id}].group != 0) {
 			deferred = append(deferred, id)
 		}
 	}
@@ -49,11 +70,11 @@ func (e *routeEdit) visitAlternativeClients(next *routeSnapshot, need func(strin
 		}
 		prev := prior.nodes[key]
 		edited := e.affectedNodes[key]
-		if !edited && !global && n.Address != e.command.Address {
+		if feedback && n.Independent || !feedback && !edited && !global && n.Address != e.command.Address {
 			continue
 		}
 		knownClient := !strings.Contains(n.Host, "(U") && !edited
-		if knownClient && !(len(deferred) > 0 && n.Address == e.command.Address) {
+		if knownClient && !(len(deferred) > 0 && (feedback || n.Address == e.command.Address)) {
 			continue
 		}
 		if edited && prev != nil && n.Address == prev.Address && n.Port == prev.Port && n.Host == prev.Host && n.Visible == prev.Visible && n.profile == prev.profile && e.command.Action == "bind" {
@@ -74,6 +95,10 @@ func (e *routeEdit) visitAlternativeClients(next *routeSnapshot, need func(strin
 				currentOverride = u.RouteOverride{}
 			}
 			to := next.possibleAddresses(uid, n, currentOverride)
+			if moving && dest == 0 && !feedback && !n.Independent && next.links[routeKey{0, uid}].group > 0 && n.permissions.Allows(a.groupID) {
+				// A lower-layer release is still real when masked by feedback.
+				to = u.PossibleRouteDefaultHostsAt(n.Host, uid, a.planID, a.createdAt, next.state.At)
+			}
 			if len(to) == 0 {
 				return
 			}

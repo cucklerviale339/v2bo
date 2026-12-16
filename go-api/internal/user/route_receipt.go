@@ -83,6 +83,8 @@ func (s *DBService) RecordRouteDelivery(ctx context.Context, userID int64, entri
 	// Retain stale responses for history, but never credit them as current
 	// proof. In particular, a delayed write must not cross an entitlement
 	// reset between selection and delivery, even on a subsequent renewal.
+	// A manual feedback assignment supersedes a prior ordinary receipt,
+	// including unbound nodes, but never claims an independent endpoint.
 	// The receipt, current client sample and exposure update are atomic.
 	// A delayed response can never replace a newer completion in the same
 	// second. Ambiguous nodes can still prove the client received a body.
@@ -103,11 +105,27 @@ func (s *DBService) RecordRouteDelivery(ctx context.Context, userID int64, entri
   AND state.epoch=x.epoch AND state.insider_version=x.insider_version AND state.node_version=x.node_version)
  AND $5::bigint<=$3::bigint AND NOT EXISTS(SELECT 1 FROM v2_entry_eligibility_cutoff c
    WHERE c.user_id=$2 AND c.changed_at>=$5)
+ AND (x.source NOT IN ('default','group','feedback') OR
+   (x.source='feedback') = (EXISTS(SELECT FROM v2_entry_feedback_member WHERE user_id=$2)
+     AND NOT EXISTS(SELECT FROM v2_server_v2node v WHERE v.independent_entry AND 'v2node-'||v.id=x.node)))
+ AND (x.source<>'feedback' OR (
+   EXISTS(SELECT FROM v2_entry_feedback_member f
+    JOIN v2_dispatch_investigation_group g ON g.id=f.group_id AND `+feedbackTargetSQL+`
+    WHERE f.user_id=$2 AND f.group_id=x.group_id AND f.version=x.relation_version
+     AND g.generation=x.generation AND lower(rtrim(g.host,'.'))=x.host
+     AND $3>=f.updated_at AND $3>=g.epoch_at)
+   AND ((x.address_id=0 AND x.binding_version=0 AND NOT EXISTS(
+     SELECT FROM v2_node_address_binding b JOIN v2_node_address_group a ON a.id=b.address_group_id AND a.enabled=1
+     WHERE b.server_type||'-'||b.server_id=x.node))
+    OR (x.address_id>0 AND EXISTS(
+     SELECT FROM v2_node_address_binding b JOIN v2_node_address_group a ON a.id=b.address_group_id AND a.enabled=1
+     WHERE b.address_group_id=x.address_id AND b.version=x.binding_version AND b.server_type||'-'||b.server_id=x.node)))))
  AND (x.source<>'default' OR x.address_id=0 OR EXISTS(
    SELECT 1 FROM v2_node_address_binding b
    LEFT JOIN v2_entry_assignment a ON a.user_id=$2 AND a.address_id=b.address_group_id
    WHERE b.address_group_id=x.address_id AND b.version=x.binding_version
-     AND b.server_type||'-'||b.server_id=x.node AND a.group_id IS NULL
+     AND b.server_type||'-'||b.server_id=x.node AND (a.group_id IS NULL
+      OR a.default_hosts<>'' AND NOT (x.host=ANY(string_to_array(a.default_hosts,','))))
      AND COALESCE(a.version,0)=x.relation_version))
  AND (x.source<>'group' OR EXISTS(
    SELECT 1 FROM v2_entry_assignment a

@@ -40,11 +40,11 @@ func routeNodes(ctx context.Context, tx *sql.Tx) (map[string]*RouteNode, error) 
 			columns = append(columns, "to_jsonb(n)->'"+col+"'")
 		}
 		content := "encode(sha256(convert_to(jsonb_build_array(" + strings.Join(columns, ",") + ")::text,'UTF8')),'hex')"
-		err := scanRouteRows(ctx, tx, `SELECT n.id,n.name,COALESCE(n.host,''),COALESCE(n.port::text,''),n."show"=1,`+independent+`,coalesce(b.address_group_id,0),coalesce(b.version,0),`+content+`,COALESCE(to_jsonb(n)->>'server_name','')='',COALESCE(n.group_id::text,'') FROM `+quoteIdentifier(def.table)+` n LEFT JOIN v2_node_address_binding b ON b.server_type=$1 AND b.server_id=n.id`, func(row *sql.Rows) error {
+		err := scanRouteRows(ctx, tx, `SELECT n.id,n.name,COALESCE(n.host,''),COALESCE(n.port::text,''),n."show"=1,`+independent+`,coalesce(b.address_group_id,0),coalesce(b.version,0),`+content+`,COALESCE(to_jsonb(n)->>'server_name','')='',COALESCE(n.group_id::text,''),COALESCE(to_jsonb(n)->>'rate','') FROM `+quoteIdentifier(def.table)+` n LEFT JOIN v2_node_address_binding b ON b.server_type=$1 AND b.server_id=n.id`, func(row *sql.Rows) error {
 			var id int64
 			var permissions string
 			n := new(RouteNode)
-			if err := row.Scan(&id, &n.Name, &n.Host, &n.Port, &n.Visible, &n.Independent, &n.Address, &n.Version, &n.profile, &n.implicitName, &permissions); err != nil {
+			if err := row.Scan(&id, &n.Name, &n.Host, &n.Port, &n.Visible, &n.Independent, &n.Address, &n.Version, &n.profile, &n.implicitName, &permissions, &n.Rate); err != nil {
 				return err
 			}
 			n.permissions = u.ParseRouteNodePermissions(permissions)
@@ -64,10 +64,10 @@ func routeNodes(ctx context.Context, tx *sql.Tx) (map[string]*RouteNode, error) 
 // still retrieve a profile even if the reporting quota check excludes them.
 func loadRouteSnapshot(ctx context.Context, tx *sql.Tx, st RouteState, ua *string, includeDownloads bool, userID int64) (*routeSnapshot, error) {
 	p := &routeSnapshot{state: st, scopes: map[int64]*RouteScope{}, groups: map[int64]*RouteGroup{}, links: map[routeKey]routeAssignment{}, users: map[int64]routeAccount{}, results: map[int64][]u.RouteDecision{}}
-	err := scanRouteRows(ctx, tx, `SELECT g.id,g.name,coalesce(p.receive_group,0),coalesce(p.enabled,false)
+	err := scanRouteRows(ctx, tx, `SELECT g.id,g.name,coalesce(p.receive_group,0),coalesce(p.enabled,false),coalesce(p.promotion_paused,false)
  FROM v2_node_address_group g LEFT JOIN v2_entry_scope_policy p ON p.address_id=g.id WHERE g.enabled=1`, func(rows *sql.Rows) error {
 		v := new(RouteScope)
-		if e := rows.Scan(&v.ID, &v.Name, &v.ReceiveGroup, &v.Enabled); e != nil {
+		if e := rows.Scan(&v.ID, &v.Name, &v.ReceiveGroup, &v.Enabled, &v.PromotionPaused); e != nil {
 			return e
 		}
 		p.scopes[v.ID] = v
@@ -86,11 +86,14 @@ func loadRouteSnapshot(ctx context.Context, tx *sql.Tx, st RouteState, ua *strin
 		}
 	}
 	err = scanRouteRows(ctx, tx, `SELECT g.id,g.address_id,g.root_id,g.parent_id,g.name,g.host,g.temporary_host,g.kind,g.lifecycle_role,g.policy,g.active,g.revision,g.generation,
- COALESCE(m.review_at,0),COALESCE(m.note,''),g.monitor_id,g.epoch_at,coalesce(cp.reason,''),coalesce(cp.from_at,0),coalesce(cp.checked_at,0)
- FROM v2_dispatch_investigation_group g LEFT JOIN v2_entry_maintenance m ON m.group_id=g.id LEFT JOIN v2_entry_auto_checkpoint cp ON cp.group_id=g.id AND cp.generation=g.generation AND cp.address_id=g.address_id WHERE g.address_id>0`, func(rows *sql.Rows) error {
+ COALESCE(m.review_at,0),COALESCE(m.note,''),g.monitor_id,g.epoch_at,coalesce(cp.reason,''),coalesce(cp.from_at,0),coalesce(cp.checked_at,0),g.roster_frozen,g.manual_only
+ FROM v2_dispatch_investigation_group g LEFT JOIN v2_entry_maintenance m ON m.group_id=g.id LEFT JOIN v2_entry_auto_checkpoint cp ON cp.group_id=g.id AND cp.generation=g.generation AND cp.address_id=g.address_id WHERE g.address_id>0 OR (g.active AND `+routeFeedbackSQL+`)`, func(rows *sql.Rows) error {
 		g := &RouteGroup{Health: "unknown", Origins: []int64{}}
-		if e := rows.Scan(&g.ID, &g.Address, &g.Root, &g.Parent, &g.Name, &g.NormalHost, &g.TemporaryHost, &g.Kind, &g.Role, &g.Policy, &g.Active, &g.Revision, &g.Generation, &g.ReviewAt, &g.Note, &g.Monitor, &g.FirstAt, &g.AutoReason, &g.HealthySince, &g.CheckedAt); e != nil {
+		if e := rows.Scan(&g.ID, &g.Address, &g.Root, &g.Parent, &g.Name, &g.NormalHost, &g.TemporaryHost, &g.Kind, &g.Role, &g.Policy, &g.Active, &g.Revision, &g.Generation, &g.ReviewAt, &g.Note, &g.Monitor, &g.FirstAt, &g.AutoReason, &g.HealthySince, &g.CheckedAt, &g.RosterFrozen, &g.ManualOnly); e != nil {
 			return e
+		}
+		if g.Address == 0 {
+			g.Role = "feedback"
 		}
 		g.Host = g.NormalHost
 		if g.TemporaryHost != "" {
@@ -119,19 +122,22 @@ func loadRouteSnapshot(ctx context.Context, tx *sql.Tx, st RouteState, ua *strin
 	if err != nil {
 		return nil, err
 	}
-	err = scanRouteRows(ctx, tx, `SELECT address_id,user_id,coalesce(group_id,0),version FROM v2_entry_assignment
- WHERE $1::bigint=0 OR user_id=$1`, func(rows *sql.Rows) error {
+	err = scanRouteRows(ctx, tx, `SELECT address_id,user_id,coalesce(group_id,0),version,default_hosts FROM v2_entry_assignment
+ WHERE $1::bigint=0 OR user_id=$1
+ UNION ALL SELECT 0,user_id,group_id,version,'' FROM v2_entry_feedback_member WHERE $1::bigint=0 OR user_id=$1`, func(rows *sql.Rows) error {
 		var k routeKey
 		var r routeAssignment
-		if e := rows.Scan(&k.scope, &k.user, &r.group, &r.version); e != nil {
+		if e := rows.Scan(&k.scope, &k.user, &r.group, &r.version, &r.defaults); e != nil {
 			return e
 		}
 		p.links[k] = r
 		if r.group != 0 {
-			if p.groups[r.group] == nil || p.groups[r.group].Address != k.scope || !p.groups[r.group].Active || p.scopes[k.scope] == nil {
+			if p.groups[r.group] == nil || p.groups[r.group].Address != k.scope || !p.groups[r.group].Active || k.scope != 0 && p.scopes[k.scope] == nil {
 				return fmt.Errorf("范围 #%d 的分组 #%d 不可用", k.scope, r.group)
 			}
-			p.scopes[k.scope].Assigned++
+			if k.scope > 0 {
+				p.scopes[k.scope].Assigned++
+			}
 			p.groups[r.group].Total++
 		}
 		return nil
@@ -162,7 +168,7 @@ func loadRouteSnapshot(ctx context.Context, tx *sql.Tx, st RouteState, ua *strin
 func (p *routeSnapshot) ports(scope int64) []int64 {
 	set := map[int64]bool{}
 	for _, n := range p.nodes {
-		if !n.Visible || n.Address != scope || n.Independent {
+		if !n.Visible || scope > 0 && n.Address != scope || n.Independent {
 			continue
 		}
 		for _, port := range routeServingPorts(n.Port) {
@@ -172,7 +178,21 @@ func (p *routeSnapshot) ports(scope int64) []int64 {
 	return sortedRouteKeys(set)
 }
 
+// Keep the combined filter for older clients. The two detailed filters
+// describe the winning action on this scope, never membership alone.
+func routeStatusBucket(outcome string) string {
+	if outcome == "feedback" || outcome == "insider" {
+		return "covered"
+	}
+	return outcome
+}
+
 func (p *routeSnapshot) status(scope, uid int64) (string, string) {
+	outcome, reason := p.memberOutcome(scope, uid)
+	return routeStatusBucket(outcome), reason
+}
+
+func (p *routeSnapshot) memberOutcome(scope, uid int64) (string, string) {
 	a, ok := p.users[uid]
 	if !ok {
 		return "inactive", "用户已不存在"
@@ -181,7 +201,7 @@ func (p *routeSnapshot) status(scope, uid int64) (string, string) {
 		return "inactive", a.reason
 	}
 	group := p.links[routeKey{scope, uid}].group
-	var unknown, covered, ordinary, assigned bool
+	var unknown, covered, ordinary, assigned, feedback bool
 	for _, d := range p.results[uid] {
 		if d.Replacement {
 			if d.Unknown {
@@ -193,6 +213,11 @@ func (p *routeSnapshot) status(scope, uid int64) (string, string) {
 		if scope != 0 && d.Address != scope {
 			continue
 		}
+		if scope == 0 && group > 0 {
+			if n := p.nodes[d.Node]; n != nil && n.Independent {
+				continue
+			}
+		}
 		if d.Unknown {
 			unknown = true
 			continue
@@ -201,6 +226,12 @@ func (p *routeSnapshot) status(scope, uid int64) (string, string) {
 		case "group":
 			if scope == 0 || group > 0 && d.Group == group {
 				assigned = true
+			}
+		case "feedback":
+			if scope == 0 && group > 0 && d.Group == group {
+				assigned = true
+			} else {
+				feedback = true
 			}
 		case "insider":
 			covered = true
@@ -211,8 +242,12 @@ func (p *routeSnapshot) status(scope, uid int64) (string, string) {
 	switch {
 	case assigned:
 		return "expected", "由当前分组下发"
+	case feedback:
+		return "feedback", "由手动反馈组临时覆盖，保留原归属"
 	case covered:
-		return "covered", "全局指定或整份替换"
+		return "insider", "内鬼管理指定地址或整份替换"
+	case ordinary && group > 0 && p.links[routeKey{scope, uid}].defaults != "":
+		return "default", "当前节点条件未命中，保留分组并沿用默认地址"
 	case ordinary && group == 0:
 		return "default", "走节点默认"
 	case unknown:
@@ -284,7 +319,7 @@ func (s *DBService) RoutePlanRead(ctx context.Context, kind string, q RouteQuery
 		if g := p.groups[q.Group]; g != nil {
 			if q.Address == 0 {
 				q.Address = g.Address
-			} else if q.Address != g.Address {
+			} else if q.Address != g.Address && !(g.Role == "feedback" && (q.Source == "feedback" || q.Filter == "actual")) {
 				return nil, errors.New("分组不属于该节点范围")
 			}
 		} else if kind == "members" && q.Filter == "actual" {
@@ -299,7 +334,7 @@ func (s *DBService) RoutePlanRead(ctx context.Context, kind string, q RouteQuery
 			if err != nil {
 				return nil, err
 			}
-			if q.Address != 0 && q.Address != address {
+			if q.Address != 0 && q.Address != address && !(address == 0 && q.Source == "feedback") {
 				return nil, errors.New("分组不属于该节点范围")
 			}
 			q.Address = address

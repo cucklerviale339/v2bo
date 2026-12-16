@@ -25,16 +25,38 @@ export interface Comparison {
   differences:Difference[];
 }
 export const comparisonModes={
-  effective:'有效订阅',underlying:'解除全局覆盖后',empty_client:'空客户端标识',other:'其他账号',
+  effective:'有效订阅',underlying:'忽略内鬼规则',empty_client:'空客户端标识',other:'其他账号',feedback_release:'退出反馈后',
 };
 export type ComparisonKey=keyof typeof comparisonModes;
 export const comparisonNotes:Record<ComparisonKey,string>={
   effective:'按切换时的有效订阅和最近已知客户端，比较实际配置得出的节点与地址。',
-  underlying:'两边均排除全局规则，用于发现解除覆盖后才出现的历史归属差异。',
+  underlying:'两边均排除内鬼规则，保留反馈与范围分组，核对原有归属。',
+  feedback_release:'仅核对反馈组内有配置下载资格的用户，包含仍可下载的无效订阅。同时忽略内鬼规则和反馈，比较各范围的下层去向。',
   empty_client:'按空 User-Agent 比较有效订阅，单独核对依赖客户端条件的地址。',
   other:'切换时不在有效订阅口径内、仍需核对旧下发结果的账号。与有效订阅分开统计。',
 };
+export interface GroupTransfer {
+  origin_rule?:number;
+  group:number;
+  address:number;
+  role:string;
+  users:number;
+  stage_entry:boolean;
+  roster_frozen:boolean;
+}
 export interface MigrationReport extends Record<ComparisonKey,Comparison> {
+  adopt_roles?:boolean;
+  restored_scopes?:number;
+  direct_groups?:number;
+  condition_members?:number;
+  direct_members?:number;
+  stage_entries?:number;
+  feedback_groups?:number;
+  feedback_members?:number;
+  independent_guards?:number;
+  promotion_paused?:boolean;
+  promotion_observation_only?:boolean;
+  scope_groups?:GroupTransfer[];
   applied:boolean;
   snapshot:number;
   epoch:number;

@@ -73,7 +73,7 @@ func routeReceipts(ctx context.Context, tx *sql.Tx, p *routeSnapshot, since, use
 }
 
 func (s *DBService) readRouteBoard(ctx context.Context, tx *sql.Tx, p *routeSnapshot, q RouteQuery) (RouteBoard, error) {
-	b := RouteBoard{RouteState: p.state, Address: q.Address, Scopes: []*RouteScope{}, Groups: []*RouteGroup{}, Nodes: []*RouteNode{}, References: []*RouteRef{}, Changes: []RouteChange{}, Events: []RouteChange{}, Insiders: []RouteRuleCount{}, Issues: []string{}}
+	b := RouteBoard{RouteState: p.state, Feedback: []*RouteGroup{}, Address: q.Address, Scopes: []*RouteScope{}, Groups: []*RouteGroup{}, Nodes: []*RouteNode{}, References: []*RouteRef{}, Changes: []RouteChange{}, Events: []RouteChange{}, Insiders: []RouteRuleCount{}, Issues: []string{}}
 	var err error
 	b.Since, b.Complete, err = receiptWindow(ctx, tx, p.state, q.Hours)
 	if err != nil {
@@ -104,15 +104,25 @@ func (s *DBService) readRouteBoard(ctx context.Context, tx *sql.Tx, p *routeSnap
 			continue
 		}
 		g := p.groups[a.group]
-		status, _ := p.status(k.scope, k.user)
-		switch status {
+		outcome, _ := p.memberOutcome(k.scope, k.user)
+		switch routeStatusBucket(outcome) {
 		case "expected":
 			g.Expected++
-			p.scopes[k.scope].Expected++
+			if k.scope > 0 {
+				p.scopes[k.scope].Expected++
+			}
 		case "inactive":
 			g.Inactive++
 		case "covered":
 			g.Covered++
+			if outcome == "feedback" {
+				g.FeedbackCovered++
+			}
+		case "default":
+			g.Defaults++
+			if k.scope > 0 {
+				p.scopes[k.scope].Defaults++
+			}
 		case "unknown":
 			g.Unknown++
 		default:
@@ -127,12 +137,15 @@ func (s *DBService) readRouteBoard(ctx context.Context, tx *sql.Tx, p *routeSnap
 				continue
 			}
 			b.Breakdown.Valid++
-			status, _ := p.status(b.Address, uid)
-			switch status {
+			outcome, _ := p.memberOutcome(b.Address, uid)
+			switch routeStatusBucket(outcome) {
 			case "expected":
 				b.Breakdown.Expected++
 			case "covered":
 				b.Breakdown.Covered++
+				if outcome == "feedback" {
+					b.Breakdown.FeedbackCovered++
+				}
 			case "default":
 				b.Breakdown.Defaults++
 			case "unknown":
@@ -175,7 +188,11 @@ func (s *DBService) readRouteBoard(ctx context.Context, tx *sql.Tx, p *routeSnap
 			if host == "" {
 				continue
 			}
-			src := add(routeSourceKey{u.NormalizeDispatchHost(host), "group", g.ID, g.Address, 0})
+			source := "group"
+			if g.Role == "feedback" {
+				source = "feedback"
+			}
+			src := add(routeSourceKey{u.NormalizeDispatchHost(host), source, g.ID, g.Address, 0})
 			src.configured = true
 			for _, port := range p.ports(g.Address) {
 				src.ports[port] = true
@@ -294,6 +311,13 @@ func (s *DBService) readRouteBoard(ctx context.Context, tx *sql.Tx, p *routeSnap
 	}
 	for _, id := range sortedRouteKeys(p.groups) {
 		g := p.groups[id]
+		if g.Role == "feedback" {
+			g.Actual = len(actual[id])
+			g.AutoStatus = "手动反馈，仅人工管理"
+			g.Health = healthAt(g.Host, p.ports(0))
+			b.Feedback = append(b.Feedback, g)
+			continue
+		}
 		if g.Address != b.Address || !g.Active && !q.History {
 			continue
 		}
@@ -310,7 +334,7 @@ func (s *DBService) readRouteBoard(ctx context.Context, tx *sql.Tx, p *routeSnap
 			g.AutoStatus = "本范围已暂停"
 		case g.ReviewAt > 0 || g.TemporaryHost != "":
 			g.AutoStatus = "维护中，等待人工复核"
-		case g.Kind == "confirmed" || g.Policy == "fixed":
+		case g.Kind == "confirmed" || g.Policy == "fixed" || g.ManualOnly:
 			g.AutoStatus = "固定分组，人工处理"
 		case scope.Nodes == 0 || len(p.ports(g.Address)) == 0:
 			g.AutoStatus = "没有可用的绑定节点"
@@ -322,13 +346,14 @@ func (s *DBService) readRouteBoard(ctx context.Context, tx *sql.Tx, p *routeSnap
 			g.AutoStatus = "按证据评估"
 		}
 		g.Health = healthAt(g.Host, p.ports(g.Address))
+		g.PromotionReason = routePromotionReason(p, g)
 		b.Groups = append(b.Groups, g)
 	}
 	query := strings.TrimSuffix(strings.ToLower(strings.TrimSpace(q.Search)), ".")
 	// A global target with real per-scope recipients should not also
 	// appear as a second, empty unbound entry.
 	for k, c := range refs {
-		if k.source != "insider" || k.address == 0 || len(c.people) == 0 {
+		if (k.source != "insider" && k.source != "feedback") || k.address == 0 || len(c.people) == 0 {
 			continue
 		}
 		reserved := k
@@ -430,6 +455,11 @@ func readRouteMembers(ctx context.Context, tx *sql.Tx, p *routeSnapshot, q Route
 			continue
 		}
 		a := p.links[routeKey{q.Address, id}]
+		rosterScope := q.Address
+		if q.Group > 0 && q.Source == "feedback" {
+			a = p.links[routeKey{0, id}]
+			rosterScope = 0
+		}
 		if q.Filter == "actual" {
 			if actual[id] == 0 {
 				continue
@@ -437,8 +467,9 @@ func readRouteMembers(ctx context.Context, tx *sql.Tx, p *routeSnapshot, q Route
 		} else if q.Group > 0 && a.group != q.Group {
 			continue
 		}
-		status, reason := p.status(q.Address, id)
-		if q.Filter != "" && q.Filter != "actual" && status != q.Filter {
+		outcome, reason := p.memberOutcome(rosterScope, id)
+		status := routeStatusBucket(outcome)
+		if q.Filter != "" && q.Filter != "actual" && status != q.Filter && outcome != q.Filter {
 			continue
 		}
 		if q.Filter != "actual" && (q.Unbound || q.Host != "" || q.Source != "" || q.Rule > 0) {
@@ -461,7 +492,7 @@ func readRouteMembers(ctx context.Context, tx *sql.Tx, p *routeSnapshot, q Route
 		if out.Total <= start || len(out.Items) >= q.Size {
 			continue
 		}
-		m := RouteMember{ID: id, Email: acc.email, Group: a.group, Status: status, Valid: acc.valid, Reason: reason, Actual: actual[id], Routes: []RouteLine{}}
+		m := RouteMember{Conditional: a.defaults != "", ID: id, FeedbackGroup: p.links[routeKey{0, id}].group, Email: acc.email, Group: a.group, Status: status, Valid: acc.valid, Reason: reason, Actual: actual[id], Routes: []RouteLine{}}
 		for _, r := range p.results[id] {
 			if q.Address == 0 || q.Address == r.Address || r.Source == "extra" {
 				m.Routes = append(m.Routes, routeAsLine(r))
@@ -510,6 +541,15 @@ func readRouteMembers(ctx context.Context, tx *sql.Tx, p *routeSnapshot, q Route
 		}
 		for _, d := range lines {
 			out.Items[0].Under = append(out.Items[0].Under, routeAsLine(d))
+		}
+		if out.Items[0].FeedbackGroup > 0 {
+			base, err := u.RequestRouteDecisionsWithoutOverrides(ctx, tx, p.state.At, []int64{q.User}, q.UA)
+			if err != nil {
+				return out, err
+			}
+			for _, d := range base {
+				out.Items[0].Base = append(out.Items[0].Base, routeAsLine(d))
+			}
 		}
 	}
 	return out, nil

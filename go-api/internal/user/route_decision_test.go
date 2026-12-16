@@ -237,6 +237,16 @@ func TestScopedRenderingKeepsTracePrivateAndCacheContentBased(t *testing.T) {
 	if key2 != key || r2.Group != 88 {
 		t.Fatalf("private move altered public key: %+v", r2)
 	}
+	feedbackKey := routeMemberKey{42, feedbackScope}
+	d.members[feedbackKey] = routeMember{group: 99, version: 15, generation: 16, host: "one.example"}
+	if same, r := render(); same != key || r.Source != "feedback" || r.Group != 99 || r.Address != 10 || r.RelationVersion != 15 {
+		t.Fatalf("private feedback identity altered public content or trace: %+v", r)
+	}
+	d.members[feedbackKey] = routeMember{group: 99, version: 15, generation: 17, host: "feedback.example"}
+	if changed, r := render(); changed == key || r.Host != "feedback.example" || r.Generation != 17 {
+		t.Fatalf("feedback address did not invalidate public content: %+v", r)
+	}
+	delete(d.members, feedbackKey)
 	raw["trojan-1"].row["port"] = int64(9443)
 	key3, r3 := render()
 	if key3 == key || r3.Port != 9443 {

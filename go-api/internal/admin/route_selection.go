@@ -21,14 +21,14 @@ type RouteSelection struct {
 
 func readRouteSelection(ctx context.Context, tx *sql.Tx, st RouteState, q RouteQuery) (RouteSelection, error) {
 	out := RouteSelection{IDs: []int64{}, Missing: []string{}}
-	if q.Address <= 0 || len(q.Selection) == 0 || len(q.Selection) > 50000 {
+	if q.Address < 0 || (q.Address == 0) != q.Feedback || len(q.Selection) == 0 || len(q.Selection) > 50000 {
 		return out, errors.New("请选择节点地址组，每次核对 1 到 50,000 项")
 	}
 	var enabled bool
 	if err := tx.QueryRowContext(ctx, "SELECT EXISTS(SELECT FROM v2_node_address_group WHERE id=$1 AND enabled=1)", q.Address).Scan(&enabled); err != nil {
 		return out, err
 	}
-	if !enabled {
+	if !enabled && !q.Feedback {
 		return out, errors.New("节点范围不存在或已归档")
 	}
 	ids := []int64{}
@@ -65,7 +65,7 @@ func readRouteSelection(ctx context.Context, tx *sql.Tx, st RouteState, q RouteQ
  SELECT id FROM unnest($3::bigint[]) AS t(id)
  UNION SELECT u.id FROM v2_user u JOIN unnest($4::text[]) AS m(email) ON lower(u.email)=m.email
  )
- SELECT u.id,lower(u.email),COALESCE(`+u.AddressValidSQL()+`,false),a.group_id IS NOT NULL
+ SELECT u.id,lower(u.email),COALESCE(`+u.AddressValidSQL()+`,false),CASE WHEN $2::integer=0 THEN EXISTS (SELECT FROM v2_entry_feedback_member f WHERE f.user_id=u.id) ELSE a.group_id IS NOT NULL END
  FROM wanted w JOIN v2_user u ON u.id=w.id
  LEFT JOIN v2_entry_assignment a ON a.user_id=u.id AND a.address_id=$2`, func(rows *sql.Rows) error {
 		var id int64

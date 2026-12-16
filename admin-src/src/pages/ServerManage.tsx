@@ -819,7 +819,7 @@ export default function ServerManage({ path = '' }: { path?: string }) {
           <div className="form-col-12"><Form.Item name="parent_id" label="父节点"><Select allowClear placeholder="无" options={rows.filter((row) => row.type === currentType && row.id !== edit?.id).map((row) => ({ label: row.name, value: row.id }))} /></Form.Item></div>
           <div className="form-col-12"><Form.Item name="show" label="显示"><Select options={[{ label: '显示', value: 1 }, { label: '隐藏', value: 0 }]} /></Form.Item></div>
           <div className="form-col-12"><Form.Item name="address_group_id" label={active ? '节点地址组' : '地址组'}
-            extra={active ? independent ? '独立节点由节点管理设置默认地址。' : !canBind ? '暂时不能确认地址组，保存时将保留现有绑定。' : '绑定后按该范围的成员分组下发。其余用户走节点默认。' : undefined}>
+            extra={active ? independent ? '独立节点跳过反馈与范围分组，内鬼规则仍优先。' : !canBind ? '暂时不能确认地址组，保存时将保留现有绑定。' : '依次按内鬼规则、全站反馈、所绑范围的分组和节点默认地址下发。' : undefined}>
             <Select allowClear showSearch optionFilterProp="label" disabled={active && !canBind} placeholder="不绑定地址组"
               options={scopeOptions.map((group) => ({ label: group.name, value: String(group.id) }))}/>
           </Form.Item></div>

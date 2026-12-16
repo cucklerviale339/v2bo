@@ -47,14 +47,15 @@ type RouteCommand struct {
 }
 
 type RouteInsider struct {
-	ID       *int64   `json:"id"`
-	Name     string   `json:"name"`
-	Host     string   `json:"host"`
-	IDs      []string `json:"match_user_ids"`
-	Ranges   []string `json:"match_user_id_ranges"`
-	Extras   []string `json:"extra_nodes"`
-	Position string   `json:"extra_nodes_position"`
-	Enabled  *int64   `json:"enabled"`
+	ExcludeIndependent *bool    `json:"exclude_independent,omitempty"`
+	ID                 *int64   `json:"id"`
+	Name               string   `json:"name"`
+	Host               string   `json:"host"`
+	IDs                []string `json:"match_user_ids"`
+	Ranges             []string `json:"match_user_id_ranges"`
+	Extras             []string `json:"extra_nodes"`
+	Position           string   `json:"extra_nodes_position"`
+	Enabled            *int64   `json:"enabled"`
 }
 
 type RouteServer struct {
@@ -64,6 +65,7 @@ type RouteServer struct {
 }
 
 type RouteQuery struct {
+	Feedback                           bool
 	Address, Group, User, Rule, Change int64
 	Page, Size, Hours                  int
 	All, History, Valid, Unbound       bool
@@ -73,61 +75,70 @@ type RouteQuery struct {
 }
 
 type RouteState struct {
-	Enabled       bool  `json:"enabled"`
-	AutoEnabled   bool  `json:"auto_enabled"`
-	At            int64 `json:"at"`
-	Snapshot      int64 `json:"snapshot"`
-	Epoch         int64 `json:"epoch"`
-	Revision      int64 `json:"revision"`
-	Switched      int64 `json:"switched_at"`
-	GlobalVersion int64 `json:"insider_version"`
-	NodeVersion   int64 `json:"node_version"`
+	PromotionPaused          bool  `json:"promotion_paused"`
+	PromotionObservationOnly bool  `json:"promotion_observation_only"`
+	Enabled                  bool  `json:"enabled"`
+	AutoEnabled              bool  `json:"auto_enabled"`
+	At                       int64 `json:"at"`
+	Snapshot                 int64 `json:"snapshot"`
+	Epoch                    int64 `json:"epoch"`
+	Revision                 int64 `json:"revision"`
+	Switched                 int64 `json:"switched_at"`
+	GlobalVersion            int64 `json:"insider_version"`
+	NodeVersion              int64 `json:"node_version"`
 }
 
 type RouteScope struct {
-	ID           int64  `json:"id"`
-	Name         string `json:"name"`
-	Nodes        int    `json:"nodes"`
-	Defaults     int    `json:"defaults"`
-	Assigned     int    `json:"assigned"`
-	Expected     int    `json:"expected"`
-	ReceiveGroup int64  `json:"receive_group"`
-	Enabled      bool   `json:"enabled"`
+	PromotionPaused bool   `json:"promotion_paused"`
+	ID              int64  `json:"id"`
+	Name            string `json:"name"`
+	Nodes           int    `json:"nodes"`
+	Defaults        int    `json:"defaults"`
+	Assigned        int    `json:"assigned"`
+	Expected        int    `json:"expected"`
+	ReceiveGroup    int64  `json:"receive_group"`
+	Enabled         bool   `json:"enabled"`
 }
 type RouteGroup struct {
-	ID            int64   `json:"id"`
-	Address       int64   `json:"address"`
-	Root          int64   `json:"root"`
-	Parent        int64   `json:"parent"`
-	Name          string  `json:"name"`
-	Host          string  `json:"host"`
-	NormalHost    string  `json:"normal_host"`
-	TemporaryHost string  `json:"temporary_host"`
-	Kind          string  `json:"kind"`
-	Role          string  `json:"role"`
-	Policy        string  `json:"policy"`
-	Active        bool    `json:"active"`
-	Total         int     `json:"total"`
-	Expected      int     `json:"expected"`
-	Actual        int     `json:"actual"`
-	Covered       int     `json:"covered"`
-	Inactive      int     `json:"inactive"`
-	Hidden        int     `json:"hidden"`
-	Unknown       int     `json:"unknown"`
-	Health        string  `json:"health"`
-	ReviewAt      int64   `json:"review_at"`
-	Note          string  `json:"note"`
-	Revision      int64   `json:"revision"`
-	Generation    int64   `json:"generation"`
-	Origins       []int64 `json:"origin_ids"`
-	AutoReason    string  `json:"auto_reason"`
-	AutoStatus    string  `json:"auto_status"`
-	HealthySince  int64   `json:"healthy_since"`
-	CheckedAt     int64   `json:"checked_at"`
-	Monitor       int64   `json:"-"`
-	FirstAt       int64   `json:"since"`
+	ManualOnly      bool    `json:"manual_only"`
+	Defaults        int     `json:"defaults"`
+	RosterFrozen    bool    `json:"roster_frozen"`
+	PromotionReason string  `json:"promotion_reason"`
+	ID              int64   `json:"id"`
+	Address         int64   `json:"address"`
+	Root            int64   `json:"root"`
+	Parent          int64   `json:"parent"`
+	Name            string  `json:"name"`
+	Host            string  `json:"host"`
+	NormalHost      string  `json:"normal_host"`
+	TemporaryHost   string  `json:"temporary_host"`
+	Kind            string  `json:"kind"`
+	Role            string  `json:"role"`
+	Policy          string  `json:"policy"`
+	Active          bool    `json:"active"`
+	Total           int     `json:"total"`
+	Expected        int     `json:"expected"`
+	Actual          int     `json:"actual"`
+	Covered         int     `json:"covered"`
+	FeedbackCovered int     `json:"feedback_covered"`
+	Inactive        int     `json:"inactive"`
+	Hidden          int     `json:"hidden"`
+	Unknown         int     `json:"unknown"`
+	Health          string  `json:"health"`
+	ReviewAt        int64   `json:"review_at"`
+	Note            string  `json:"note"`
+	Revision        int64   `json:"revision"`
+	Generation      int64   `json:"generation"`
+	Origins         []int64 `json:"origin_ids"`
+	AutoReason      string  `json:"auto_reason"`
+	AutoStatus      string  `json:"auto_status"`
+	HealthySince    int64   `json:"healthy_since"`
+	CheckedAt       int64   `json:"checked_at"`
+	Monitor         int64   `json:"-"`
+	FirstAt         int64   `json:"since"`
 }
 type RouteNode struct {
+	Rate         string `json:"rate,omitempty"`
 	permissions  u.RouteNodePermissions
 	profile      string
 	implicitName bool
@@ -185,15 +196,18 @@ type RouteCarrier struct {
 
 // RouteBreakdown partitions valid accounts for the selected scope. Each
 // category uses the same status as the corresponding members query.
+// FeedbackCovered is a subset of Covered, kept separate for drill-down.
 type RouteBreakdown struct {
-	Valid    int `json:"valid"`
-	Covered  int `json:"covered"`
-	Expected int `json:"expected"`
-	Defaults int `json:"defaults"`
-	Unknown  int `json:"unknown"`
-	Hidden   int `json:"hidden"`
+	Valid           int `json:"valid"`
+	Covered         int `json:"covered"`
+	FeedbackCovered int `json:"feedback_covered"`
+	Expected        int `json:"expected"`
+	Defaults        int `json:"defaults"`
+	Unknown         int `json:"unknown"`
+	Hidden          int `json:"hidden"`
 }
 type RouteBoard struct {
+	Feedback  []*RouteGroup  `json:"feedback"`
 	Breakdown RouteBreakdown `json:"breakdown"`
 	Carriers  []RouteCarrier `json:"carriers"`
 	RouteState
@@ -222,18 +236,21 @@ type RouteLine struct {
 	Port    int64  `json:"port"`
 }
 type RouteMember struct {
-	Downloadable bool           `json:"downloadable,omitempty"`
-	Restrictions []int64        `json:"restricted_by,omitempty"`
-	ID           int64          `json:"id"`
-	Email        string         `json:"email"`
-	Group        int64          `json:"group"`
-	Status       string         `json:"status"`
-	Valid        bool           `json:"valid"`
-	Routes       []RouteLine    `json:"routes"`
-	Under        []RouteLine    `json:"under_routes,omitempty"`
-	Receipts     []RouteReceipt `json:"receipts,omitempty"`
-	Actual       int            `json:"actual"`
-	Reason       string         `json:"reason"`
+	Conditional   bool           `json:"conditional,omitempty"`
+	FeedbackGroup int64          `json:"feedback_group,omitempty"`
+	Base          []RouteLine    `json:"base_routes,omitempty"`
+	Downloadable  bool           `json:"downloadable,omitempty"`
+	Restrictions  []int64        `json:"restricted_by,omitempty"`
+	ID            int64          `json:"id"`
+	Email         string         `json:"email"`
+	Group         int64          `json:"group"`
+	Status        string         `json:"status"`
+	Valid         bool           `json:"valid"`
+	Routes        []RouteLine    `json:"routes"`
+	Under         []RouteLine    `json:"under_routes,omitempty"`
+	Receipts      []RouteReceipt `json:"receipts,omitempty"`
+	Actual        int            `json:"actual"`
+	Reason        string         `json:"reason"`
 }
 type RouteReceipt struct {
 	Host    string `json:"host"`
@@ -284,7 +301,10 @@ type RouteImpact struct {
 }
 
 type routeKey struct{ scope, user int64 }
-type routeAssignment struct{ group, version int64 }
+type routeAssignment struct {
+	group, version int64
+	defaults       string
+}
 type routeAccount struct {
 	id, planID, createdAt, groupID  int64
 	email                           string
@@ -314,7 +334,7 @@ func sortedRouteKeys[K ~int64 | ~string, V any](m map[K]V) []K {
 func routeState(ctx context.Context, tx *sql.Tx) (RouteState, error) {
 	var st RouteState
 	st.At, st.Snapshot = addressClock()
-	err := tx.QueryRowContext(ctx, `SELECT enabled,auto_enabled,epoch,revision,switched_at,insider_version,node_version FROM v2_entry_routing WHERE id=1`).Scan(&st.Enabled, &st.AutoEnabled, &st.Epoch, &st.Revision, &st.Switched, &st.GlobalVersion, &st.NodeVersion)
+	err := tx.QueryRowContext(ctx, `SELECT enabled,auto_enabled,epoch,revision,switched_at,insider_version,node_version,promotion_paused,promotion_observation_only FROM v2_entry_routing WHERE id=1`).Scan(&st.Enabled, &st.AutoEnabled, &st.Epoch, &st.Revision, &st.Switched, &st.GlobalVersion, &st.NodeVersion, &st.PromotionPaused, &st.PromotionObservationOnly)
 	return st, err
 }
 

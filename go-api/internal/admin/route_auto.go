@@ -46,6 +46,9 @@ type autoGroup struct {
 	ReceiverSince                                                                                                             int64
 	Host, Policy, Role, BindingKey                                                                                            string
 	Ports                                                                                                                     []int64
+	// These are part of promotion proofs only. Keep this unexported so the
+	// serialized observation key and unrelated outage proofs stay unchanged.
+	promotion routePromotionPolicy
 }
 
 func loadAutoGroup(ctx context.Context, tx *sql.Tx, id int64) (autoGroup, error) {
@@ -53,10 +56,14 @@ func loadAutoGroup(ctx context.Context, tx *sql.Tx, id int64) (autoGroup, error)
 	err := tx.QueryRowContext(ctx, `SELECT g.id,g.address_id,g.revision,g.generation,g.epoch_at,g.host,g.policy,g.lifecycle_role,
    p.receive_group,r.epoch,r.insider_version,r.node_version,r.auto_session,p.auto_session,p.armed_at,
    greatest(r.switched_at,r.auto_armed_at,coalesce(nullif(p.observation_armed_at,0),p.armed_at),
-    COALESCE((SELECT max(b.updated_at) FROM v2_node_address_binding b WHERE b.address_group_id=g.address_id),0))
+    COALESCE((SELECT max(b.updated_at) FROM v2_node_address_binding b WHERE b.address_group_id=g.address_id),0)),
+   r.promotion_paused,p.promotion_paused,r.promotion_observation_only,g.kind,g.roster_frozen,
+   NOT EXISTS(SELECT FROM v2_entry_assignment a WHERE a.address_id=g.address_id AND a.group_id=g.id OFFSET 1)
    `+eligibleAutoGroups+`AND g.id=$1`, id).
 		Scan(&g.ID, &g.Address, &g.Revision, &g.Generation, &g.Since, &g.Host, &g.Policy, &g.Role, &g.Receive, &g.Epoch,
-			&g.GlobalVersion, &g.NodeVersion, &g.StationSession, &g.ScopeSession, &g.ReceiverSince, &g.Armed)
+			&g.GlobalVersion, &g.NodeVersion, &g.StationSession, &g.ScopeSession, &g.ReceiverSince, &g.Armed,
+			&g.promotion.SitePaused, &g.promotion.ScopePaused, &g.promotion.ObservationOnly,
+			&g.promotion.Kind, &g.promotion.Frozen, &g.promotion.SmallRoster)
 	if errors.Is(err, sql.ErrNoRows) {
 		return autoGroup{}, nil
 	}
@@ -255,7 +262,7 @@ func (s *DBService) planAutomaticRoute(ctx context.Context, tx *sql.Tx, id, at i
 		}
 		if err == nil && command == nil && cp.Reason == "" {
 			if g.Role == "whitelist" {
-				cp.Reason = "白名单入口当前正常，保留现有分配"
+				cp.Reason = "老实人组入口当前正常，保留现有分配"
 			}
 			if g.Role == "review" {
 				cp.Reason = "复核组等待人工处理，不自动晋级"
@@ -280,6 +287,11 @@ func (s *DBService) planAutomaticRoute(ctx context.Context, tx *sql.Tx, id, at i
 	c.ExpectedRevision = g.Revision
 	c.ExpectedGeneration = g.Generation
 	c.EvidenceAt = at
+	// Moving to an existing stage is a promotion just like creating one.
+	// A newcomer move has no source group and follows reception settings.
+	if c.Action == "promote" || c.Action == "move" && c.Group > 0 {
+		c.Evidence = entryDigest([]any{c.Evidence, g.promotion})
+	}
 	c.Evidence = entryDigest([]any{g, c, autoCheckIdentity(checks), c.ReserveHost, c.Evidence, c.autoProof})
 	return &c, nil
 }

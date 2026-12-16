@@ -15,16 +15,9 @@ import (
 // link restored from an old, unconditional winning rule AND an active roster.
 // The archived data and previously migrated or explicitly exited users are
 // never reselected on the live subscription path.
-func transferPreScopeMemberships(ctx context.Context, tx *sql.Tx, scopes map[int64]int64, nodes map[string]*RouteNode, r *RouteMigrationReport) error {
-	if len(scopes) == 0 {
-		return nil
-	}
-	bound := map[int64]bool{}
-	for _, node := range nodes {
-		if node.Address > 0 && !node.Independent {
-			bound[node.Address] = true
-		}
-	}
+type legacyTransfers map[int64][]scopeTransfer
+
+func readLegacyTransfers(ctx context.Context, tx *sql.Tx, bound map[int64]bool, linksByScope legacyTransfers) error {
 	if len(bound) == 0 {
 		return nil
 	}
@@ -58,6 +51,42 @@ func transferPreScopeMemberships(ctx context.Context, tx *sql.Tx, scopes map[int
 		if err != nil {
 			return fmt.Errorf("核对旧范围 #%d 的原始成员失败: %w", sid, err)
 		}
+		linksByScope[sid] = links
+	}
+	return nil
+}
+
+// Optional discovery is deliberately based on the immutable assignment key
+// and the actual winning rule. Scope names, rate labels, current hosts and
+// overlapping user IDs are never sufficient evidence of a group's owner.
+func inferLegacyScopes(ctx context.Context, tx *sql.Tx, linksByScope legacyTransfers, proven map[int64]int64) error {
+	for _, sid := range sortedRouteKeys(linksByScope) {
+		if len(linksByScope[sid]) == 0 {
+			continue
+		}
+		err := scanRouteRows(ctx, tx, `SELECT DISTINCT m.group_id
+ FROM jsonb_to_recordset($1::jsonb) x(uid bigint,link bigint)
+ JOIN v2_dispatch_investigation_member m ON (m.user_id,m.link_id)=(x.uid,x.link) ORDER BY m.group_id`, func(row *sql.Rows) error {
+			var group int64
+			if err := row.Scan(&group); err != nil {
+				return err
+			}
+			if prior := proven[group]; prior != 0 && prior != sid {
+				return fmt.Errorf("分组 #%d 的原成员同时命中范围 #%d 与 #%d，不能自动迁入单一范围", group, prior, sid)
+			}
+			proven[group] = sid
+			return nil
+		}, entryJSON(linksByScope[sid]))
+		if err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+func transferPreScopeMemberships(ctx context.Context, tx *sql.Tx, linksByScope legacyTransfers, r *RouteMigrationReport) error {
+	for _, sid := range sortedRouteKeys(linksByScope) {
+		links := linksByScope[sid]
 		if len(links) == 0 {
 			continue
 		}
@@ -65,7 +94,7 @@ func transferPreScopeMemberships(ctx context.Context, tx *sql.Tx, scopes map[int
 		// identify candidates. A different destination is never guessed.
 		var n int
 		var wrong int64
-		err = tx.QueryRowContext(ctx, `WITH wanted AS (
+		err := tx.QueryRowContext(ctx, `WITH wanted AS (
     SELECT m.user_id,m.root_id,m.origin_host,m.group_id,g.address_id
       FROM jsonb_to_recordset($2::jsonb) AS x(uid bigint,link bigint)
       JOIN v2_dispatch_investigation_member m ON (m.user_id,m.link_id)=(x.uid,x.link)

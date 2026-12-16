@@ -2,7 +2,7 @@ import React,{useState} from 'react';
 import {Alert,Button,Drawer,Empty,Input,Modal,Select,Space,Table,Tag,Tooltip} from 'antd';
 import {PlusOutlined,ReloadOutlined,SearchOutlined} from '@ant-design/icons';
 import type {AddressReference,Board,ManagedNode,Scope} from './model';
-import {addressSummaryQuery,count,referenceMemberQuery,describeSource,groupRoute,healthLabels,routeParams,scopeName,time} from './model';
+import {addressSummaryQuery,count,referenceMemberQuery,describeSource,feedbackRoute,groupRoute,nodeRate,healthLabels,routeParams,scopeName,time} from './model';
 import {useRouteQuery} from './data';
 import type {Review} from './Review';
 import GroupEditor from './GroupEditor';
@@ -27,6 +27,7 @@ function ScopeList({board,close,edit,filter}:{
         columns={[
           {title:'节点地址组',render:(_,s)=><div className="rp-wrap">
             <strong>{s.name}</strong> <span className="rp-sub">#{s.id}</span>
+            <div className="rp-sub">{[...new Set(board.nodes.filter(n=>!n.independent && n.address===s.id).map(nodeRate))].join('、')}</div>
             {!!s.receive_group && <div className="rp-sub">接收组 #{s.receive_group}</div>}
           </div>},
           {title:'绑定节点',width:108,align:'right',render:(_,s)=>
@@ -63,13 +64,13 @@ function BindNodes({board,rows,review,close}:{board:Board;rows:ManagedNode[];rev
   return <Modal open title="调整节点绑定" onCancel={close} onOk={submit} width={610} className="rp-modal"
     okText="预览影响" okButtonProps={{disabled:target==null||!changed.length}} maskClosable={false}>
     <div className="rp-stack">
-      <div>已选 {count(rows.length)} 个节点。已有分组成员将按新范围接管这些节点，其他用户走各节点默认地址。</div>
+      <div>已选 {count(rows.length)} 个节点。内鬼规则和全站反馈优先，其余用户按绑定范围的分组或节点默认地址下发。</div>
       <Select showSearch placeholder="选择地址组或解除绑定" aria-label="目标范围" optionFilterProp="label"
         options={[...board.scopes.map(s=>({value:s.id,label:s.name+' · #'+s.id})),{value:0,label:'解除绑定，走节点默认'}]}
         value={target} onChange={setTarget}/>
       <Table<ManagedNode> rowKey="key" dataSource={rows} size="small" pagination={{pageSize:6,hideOnSinglePage:true,showSizeChanger:false}}
         columns={[
-          {title:'节点',render:(_,r)=><div className="rp-wrap">{r.name}<div className="rp-sub">{r.key}</div></div>},
+          {title:'节点',render:(_,r)=><div className="rp-wrap">{r.name}<div className="rp-sub">{r.key} · {nodeRate(r)}</div></div>},
           {title:'当前地址组',render:(_,r)=>bindingLabel(r,board)},
           {title:'调整后',render:(_,r)=>target==null?'—':r.address===target?'保持不变':target===0?'节点默认':scopeName(target,board.scopes)},
         ]}/>
@@ -99,6 +100,7 @@ function AddressLookup({board,initial,close,filter}:{board:Board;initial:string;
   const source=(ref:AddressReference)=>{
     const label=describeSource(ref);
     if(ref.source==='group' && ref.group) return <a href={'#'+groupRoute(ref.address,ref.group)}>{label}</a>;
+    if(ref.source==='feedback' && ref.group) return <a href={'#'+feedbackRoute(ref.group)}>{label}</a>;
     if((ref.source==='insider'||ref.source==='extra') && ref.rule) return <a href={'#/server/insider?rule='+ref.rule}>{label}</a>;
     if(ref.source==='default') return <button type="button" className="rp-textlink" onClick={()=>{close();filter(ref.address||0,ref.host);}}>{label}</button>;
     return label;
@@ -127,7 +129,7 @@ function AddressLookup({board,initial,close,filter}:{board:Board;initial:string;
           {title:'地址',render:(_,r)=><button type="button" className="rp-host rp-textlink" onClick={()=>{setQ(r.host);setHost(r.host);}}>{r.host}</button>},
           {title:'来源',width:160,render:(_,r)=><div>{source(r)}
             {r.configured && !r.users && <div className="rp-sub">已配置，暂无预计下发</div>}
-            {!r.users && !r.configured && r.actual>0 && <div className="rp-sub">近期响应</div>}<div className="rp-sub">{r.address?scopeName(r.address,board.scopes):r.rule?'全局':r.source==='default'?'未绑定或独立':'未标明范围'}{r.nodes>0 && ' · '+count(r.nodes)+' 节点'}</div></div>},
+            {!r.users && !r.configured && r.actual>0 && <div className="rp-sub">近期响应</div>}<div className="rp-sub">{r.address?scopeName(r.address,board.scopes):r.source==='feedback'?'未绑定普通节点':r.rule?'全局':r.source==='default'?'未绑定或独立':'未标明范围'}{r.nodes>0 && ' · '+count(r.nodes)+' 节点'}</div></div>},
           {title:'预计下发',align:'right',width:116,sorter:(a,b)=>a.users-b.users,render:(_,r)=>
             <button type="button" className="rp-textlink" disabled={!r.users} onClick={()=>show(r)}>{count(r.users)} 人</button>},
           {title:<Tooltip title="近 24 小时，包含当前订阅已失效的用户。">实际响应</Tooltip>,align:'right',width:116,sorter:(a,b)=>a.actual-b.actual,

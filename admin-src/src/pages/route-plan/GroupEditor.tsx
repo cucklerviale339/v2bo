@@ -1,11 +1,11 @@
 import React,{useState} from 'react';
 import {Alert,Checkbox,Form,Input,InputNumber,Modal,Select,Switch} from 'antd';
-import {actionName,canReceive,count,groupName,mergeSources,policyLabels,scopeName,temporaryHostProblem,time} from './model';
-import type {Action,Board,Command,Policy} from './model';
+import {actionName,canReceive,count,groupName,memberKind,mergeSources,policyLabels,promotionLabels,scopeName,sitePromotion,stageLabels,stageTargets,temporaryHostProblem,time} from './model';
+import type {Action,Board,Command,Policy,PromotionPolicy,StageRole} from './model';
 import type {EditCommand} from './Members';
 import type {Review} from './Review';
 
-const noteRequired:Action[]=['mark','dismiss','restore','temporary','hold','resume','return','keep','extend','split'];
+const noteRequired:Action[]=['mark','dismiss','restore','temporary','hold','resume','return','keep','extend','split','stageMove'];
 const policyChoices=(Object.keys(policyLabels) as Policy[]).map(value=>({value,label:policyLabels[value]}));
 const policyNotes:Record<Policy,string>={
   fixed:'保留监控。只允许管理员手动调整分配和入口。',
@@ -19,29 +19,40 @@ export default function GroupEditor({intent,board,review,close}:{
   const {checkTransfer,description,...command}=intent;
   const {action,address,group,users,groups}=command;
   const [approved,setApproved]=useState(false);
+  const [stage,setStage]=useState<StageRole|'ordinary'>('ordinary');
+  const emptyCreate=action==='create' && !users?.length && !groups?.length && !group;
+  const stageCreate=emptyCreate && stage!=='ordinary';
   const [form]=Form.useForm();
   const [error,setError]=useState('');
   const target=Form.useWatch('target',form) ?? command.target;
   const selectedPolicy=(Form.useWatch('policy',form)||command.policy||'fixed') as Policy;
-  const sameScope=board.groups.filter(g=>g.active && g.address===address);
+  const feedback=address===0 && ['feedbackCreate','feedbackAdd','feedbackRemove','rename','host'].includes(action);
+  const sameScope=(feedback?board.feedback||[]:board.groups).filter(g=>g.active && g.address===address);
+  const local=board.scopes.find(s=>s.id===address);
+  const promotionOptions:PromotionPolicy[]=address?['inherit','paused']:['observation','all','paused'];
+  const promotion=sitePromotion(board);
+  const promotionHelp=address?'全站设置为「'+promotionLabels[promotion]+'」。本范围可暂停或跟随全站。':
+    '仅观察组模式保留稳定组当前阶段，并跳过名单冻结的组。选择所有符合条件的组后，稳定组也可继续晋级。';
   const current=sameScope.find(g=>g.id===group);
   const receiver=sameScope.find(g=>g.id===target);
-  const targetOptions=sameScope
+  const targetOptions=action==='stageMove'?stageTargets(sameScope,current).map(g=>({
+    label:memberKind(g)+' · '+groupName(g)+' · '+g.host,value:g.id,
+  })):sameScope
     .filter(g=>action==='merge'?groups.includes(g.id) && !sameScope.some(x=>x.id!==g.id && groups.includes(x.id) && !x.total):
-      action==='settings'?(canReceive(g)&&g.policy==='smart')||g.id===command.target:canReceive(g)&&g.id!==group)
+      action==='settings'?(canReceive(g)&&g.policy==='smart'&&!g.manual_only)||g.id===command.target:canReceive(g)&&g.id!==group)
     .map(g=>({label:groupName(g)+' · '+g.host, value:g.id}));
-  const hasHost=['temporary','host','create','split','merge','nodeHost'].includes(action);
+  const hasHost=['temporary','host','create','split','merge','nodeHost','feedbackCreate'].includes(action);
   const hasHours=['temporary','hold','extend'].includes(action);
   const replacingTemporary=action==='temporary' && !!current?.review_at;
-  const hasName=['create','rename','split','scope'].includes(action);
-  const hasPolicy=['create','policy'].includes(action);
+  const hasName=['create','rename','split','scope','feedbackCreate'].includes(action);
+  const hasPolicy=!stageCreate && ['create','policy'].includes(action);
   const name=scopeName(address,board.scopes);
   const title=action==='scope'?(address?'重命名节点地址组':'新建节点地址组'):
     replacingTemporary?(current?.temporary_host?'更换临时入口':'切换临时入口'):
     action==='move' && group?'转移成员':actionName(action);
   const currentChoices=(groups||[]).map(id=>sameScope.find(g=>g.id===id)).filter(Boolean);
   const objectHint=[
-    address ? '节点范围 '+name:'',
+    address ? '节点范围 '+name:feedback?'全站反馈':action==='promotion'?'全站自动晋级':'',
     current ? groupName(current)+' · '+current.host:'',
     groups?.length?currentChoices.map(g=>groupName(g)).join('、'):'',
     users?.length?'已选 '+count(users.length)+' 人':'',
@@ -54,6 +65,15 @@ export default function GroupEditor({intent,board,review,close}:{
       const values=await form.validateFields();
       const draft:Command={...command,...values};
       for(const key of ['name','host','note'] as const) if(typeof draft[key]==='string')draft[key]=draft[key].trim();
+      if(stageCreate){
+        if(!draft.note)throw new Error('请填写新建阶段组的原因');
+        draft.action='stageCreate';
+        draft.policy=stage;
+      }
+      if(action==='stageMove' && (!draft.note || !targetOptions.some(g=>g.value===draft.target))){
+        throw new Error('请选择同一范围内的稳定组或老实人组，并填写调整原因');
+      }
+      if(action==='promotion' && !promotionOptions.includes(draft.policy as PromotionPolicy))throw new Error('请核对自动晋级设置');
       if(action==='temporary' && current){
         const issue=temporaryHostProblem(current,draft.host);
         if(issue)throw new Error(issue);
@@ -64,7 +84,7 @@ export default function GroupEditor({intent,board,review,close}:{
       const to=draft.target && receiver?'转入 '+groupName(receiver)+' · '+receiver.host:'';
       const toHost=draft.host?'新地址 '+draft.host:'';
       const newName=draft.name?(action==='scope'?'地址组 ':'组名 ')+draft.name:'';
-      const policy=draft.policy && policyLabels[draft.policy];
+      const policy=stageCreate?stageLabels[stage]+' · 自动处理':draft.policy && (action==='promotion'?promotionLabels[draft.policy as PromotionPolicy]:policyLabels[draft.policy as Policy]);
       const deadline=draft.hours?(action==='extend'?'延期 ':'复核时长 ')+draft.hours+' 小时':'';
       const enabled=draft.enabled==null?'':(draft.enabled?'开启':'暂停')+(action==='settings'?'本范围自动处理':'全站自动处理');
       const receive=action==='settings'?(receiver?'指定接收组 '+groupName(receiver):'不自动接收新用户'):to;
@@ -82,6 +102,31 @@ export default function GroupEditor({intent,board,review,close}:{
       ...(replacingTemporary?{hours:undefined,note:'',host:''}:{}),
       ...(hasPolicy?{policy:command.policy||'fixed'}:{}),
     }}>
+      {emptyCreate && <Form.Item label="分组阶段" extra={stageCreate?
+        '先创建空组，策略为自动处理。成员通过人工调整阶段或符合条件的自动流程加入。':undefined}>
+        <Select value={stage} onChange={setStage} options={[
+          {value:'ordinary',label:'普通组'},
+          {value:'stable',label:stageLabels.stable},
+          {value:'whitelist',label:stageLabels.whitelist},
+        ]}/>
+      </Form.Item>}
+      {feedback && <div className="rp-review-caption">{action==='feedbackRemove'?
+        '仅退出反馈组。仍有效的范围分组继续生效，未分配节点走节点默认地址。内鬼规则仍优先。':
+        '反馈组只由人工维护。反馈入口优先于各范围分组，适用于含未绑定节点在内的普通节点，保留原分组，跳过独立节点。'}</div>}
+      {action==='stageMove' && <Form.Item name="target" label="转入阶段组" rules={[{required:true,message:'请选择稳定组或老实人组'}]}
+        extra="仅调整本范围。反馈中、已确认限制或待复核的成员需先处理。请核对目标阶段及入口。">
+        <Select options={targetOptions} showSearch optionFilterProp="label" placeholder="选择同一范围内的稳定组或老实人组"/>
+      </Form.Item>}
+      {action==='promotion' && <>
+        <Form.Item name="policy" label={address?'本范围自动晋级':'全站自动晋级'} extra={promotionHelp} rules={[{required:true,message:'请选择晋级方式'}]}>
+          <Select options={promotionOptions.map(value=>({value,label:promotionLabels[value]}))}/>
+        </Form.Item>
+        <div className="rp-review-caption">
+          <div>本次设置仅影响自动晋级，原有接收、监控和故障处理设置保持不变。</div>
+          <div className="rp-sub">{!board.auto_enabled?'全站自动处理已暂停。':address && !local?.enabled?'本范围自动处理已暂停。':'仅在已开启自动处理的范围执行。'}
+            {board.snapshot?'当前为快照，自动处理已暂停。':''}人工调整阶段仍需单独预览。</div>
+        </div>
+      </>}
       {action==='move' && <Form.Item name="target" label="目标分组" rules={[{required:true,message:'请先选择目标组'}]}>
         <Select options={targetOptions} showSearch optionFilterProp="label" placeholder="选择同一范围内的组" disabled={!!command.target}/>
       </Form.Item>}
@@ -90,7 +135,7 @@ export default function GroupEditor({intent,board,review,close}:{
         <Select options={targetOptions} placeholder="选择要保留的组号、入口与策略"/>
       </Form.Item>}
       {hasName && <Form.Item name="name" label={action==='scope'?'节点地址组名称':'分组名称'} rules={[{required:action!=='split',whitespace:true,message:'请填写名称'}]}>
-        <Input autoFocus maxLength={100} placeholder={action==='scope'?'例如 9929':'例如 常用组 A'}/>
+        <Input autoFocus maxLength={100} placeholder={action==='scope'?'例如 9929':feedback?'例如 线路反馈':'例如 常用组 A'}/>
       </Form.Item>}
       {replacingTemporary && <div className="rp-review-caption rp-wrap">
         常用入口 <strong>{current.normal_host}</strong> 保持不变。本次从现在起重新计算复核时间，请填写新的时长和原因。
@@ -119,7 +164,7 @@ export default function GroupEditor({intent,board,review,close}:{
         extra="作用于已开启自动处理的范围。暂停后仍可监控、手工保通和管理成员。">
         <Switch checkedChildren="开" unCheckedChildren="关"/>
       </Form.Item>}
-      {action==='release' && <p>仅解除本范围的分配，其他范围和全局规则保持不变。</p>}
+      {action==='release' && <p>仅解除本范围的分配。其他范围、全站反馈和内鬼规则保持不变。</p>}
       {action==='scopeArchive' && <p>保留变更历史，仅归档没有分组及活动依赖的节点地址组。</p>}
       {action==='restore' && <p>按当时的归属逐人核对，保留之后的人工调整。如有冲突，可选择仅恢复能核实的人。</p>}
       {action==='mark' && <p>将本次异常归因为服务器故障，保留后续人工变更。请再核对受影响的分配。</p>}
@@ -128,7 +173,7 @@ export default function GroupEditor({intent,board,review,close}:{
       {action==='keep' && <p>将当前临时入口设为常用，原常用入口不再作为回切目标。</p>}
       {action==='return' && <p className="rp-wrap">拟回切至　<strong>{current?.normal_host}</strong></p>}
       {action==='resume' && <p>重新按当前策略判断，接管期间的旧操作不会补跑。</p>}
-      <Form.Item name="note" label="操作说明" rules={[{required:noteRequired.includes(action),whitespace:true,message:'请填写操作原因'}]}>
+      <Form.Item name="note" label="操作说明" rules={[{required:stageCreate||noteRequired.includes(action),whitespace:true,message:'请填写操作原因'}]}>
         <Input.TextArea rows={2} maxLength={240} showCount placeholder="便于后续核对变更与恢复"/>
       </Form.Item>
       {checkTransfer && <Checkbox checked={approved} onChange={e=>setApproved(e.target.checked)}>

@@ -150,15 +150,16 @@ func handleRoutePlan(w http.ResponseWriter, r *http.Request, sessions session.Se
 		decoder.UseNumber()
 		if kind == "selection" {
 			var list struct {
-				Address int64    `json:"address"`
-				Valid   *bool    `json:"valid"`
-				Items   []string `json:"items"`
+				Feedback bool     `json:"feedback"`
+				Address  int64    `json:"address"`
+				Valid    *bool    `json:"valid"`
+				Items    []string `json:"items"`
 			}
-			if r.URL.RawQuery != "" || decoder.Decode(&list) != nil || decoder.Decode(&struct{}{}) != io.EOF || list.Address <= 0 || list.Valid == nil || len(list.Items) < 1 || len(list.Items) > 50000 {
+			if r.URL.RawQuery != "" || decoder.Decode(&list) != nil || decoder.Decode(&struct{}{}) != io.EOF || list.Address < 0 || (list.Address == 0) != list.Feedback || list.Valid == nil || len(list.Items) < 1 || len(list.Items) > 50000 {
 				writeJSON(w, 400, map[string]string{"message": "请核对名单、节点范围与订阅筛选，最多 50,000 项"})
 				return
 			}
-			result, err = svc.RoutePlanRead(r.Context(), kind, admin.RouteQuery{Address: list.Address, Valid: *list.Valid, Selection: list.Items})
+			result, err = svc.RoutePlanRead(r.Context(), kind, admin.RouteQuery{Feedback: list.Feedback, Address: list.Address, Valid: *list.Valid, Selection: list.Items})
 		} else {
 			var cmd admin.RouteCommand
 			if err = decoder.Decode(&cmd); err != nil || decoder.Decode(&struct{}{}) != io.EOF || cmd.Action == "" || (cmd.Mode != "preview" && cmd.Mode != "apply") {

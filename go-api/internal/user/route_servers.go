@@ -223,7 +223,7 @@ func (s *DBService) renderDecisions(ctx context.Context, d *routeDataset, raw ro
 		}
 		delete(item, "independent_entry")
 		switch r.Source {
-		case "group":
+		case "group", "feedback":
 			item["host"] = InvestigationHost{Value: r.Host, GroupID: r.Group, Generation: r.Generation, Node: r.Node, AddressID: r.Address, RelationVersion: r.RelationVersion}
 		case "insider":
 			item["host"] = AddressGroupHost(r.Host)

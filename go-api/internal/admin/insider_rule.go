@@ -16,7 +16,7 @@ func (s *DBService) ListInsiderRules(ctx context.Context) ([]InsiderRuleRecord, 
 	if err := s.ensureNodeAddressSchema(ctx); err != nil {
 		return nil, err
 	}
-	rows, err := s.db.QueryContext(ctx, `SELECT id, name, match_user_ids, match_user_id_ranges, host, extra_nodes, extra_nodes_position, enabled, created_at, updated_at FROM v2_insider_rule ORDER BY id ASC`)
+	rows, err := s.db.QueryContext(ctx, `SELECT id, name, match_user_ids, match_user_id_ranges, host, extra_nodes, extra_nodes_position, enabled, created_at, updated_at, exclude_independent FROM v2_insider_rule ORDER BY id ASC`)
 	if err != nil {
 		return nil, fmt.Errorf("query insider rules: %w", err)
 	}
@@ -25,7 +25,7 @@ func (s *DBService) ListInsiderRules(ctx context.Context) ([]InsiderRuleRecord, 
 	for rows.Next() {
 		var item InsiderRuleRecord
 		var ids, ranges, extrasRaw string
-		if err := rows.Scan(&item.ID, &item.Name, &ids, &ranges, &item.Host, &extrasRaw, &item.ExtraNodesPosition, &item.Enabled, &item.CreatedAt, &item.UpdatedAt); err != nil {
+		if err := rows.Scan(&item.ID, &item.Name, &ids, &ranges, &item.Host, &extrasRaw, &item.ExtraNodesPosition, &item.Enabled, &item.CreatedAt, &item.UpdatedAt, &item.ExcludeIndependent); err != nil {
 			return nil, err
 		}
 		item.MatchUserIDs = parseAdminStringList(ids)

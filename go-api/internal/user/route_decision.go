@@ -42,6 +42,7 @@ type routeAccount struct {
 type routeMember struct {
 	group, version, generation int64
 	host                       string
+	defaults                   string
 }
 
 type routeMemberKey struct {
@@ -55,6 +56,8 @@ type routeDataset struct {
 	accounts []routeAccount
 	insiders *insiderSelector
 	members  map[routeMemberKey]routeMember
+	// Audit-only view. Never delete entries from a shared migration snapshot.
+	ignoreFeedback bool
 	// Snapshot-local caches only. No data can survive a request, publication
 	// or permission change.
 	hosts      map[string]string
@@ -312,6 +315,12 @@ func variableRouteClient(expr string, a routeAccount, at int64, masked bool) boo
 	return false
 }
 
+// Match only normalized hosts selected by the node's current expression.
+// The migration records complete hosts separated by commas, never a pattern.
+func RouteAssignmentApplies(defaults, host string) bool {
+	return defaults == "" || host != "" && !strings.Contains(host, ",") && strings.Contains(","+defaults+",", ","+NormalizeDispatchHost(host)+",")
+}
+
 func (d *routeDataset) decide(a routeAccount, out []RouteDecision) ([]RouteDecision, error) {
 	if d.oldAddresses != nil {
 		return d.decideLegacy(a, out)
@@ -319,6 +328,8 @@ func (d *routeDataset) decide(a routeAccount, out []RouteDecision) ([]RouteDecis
 	rule, matched := d.insiders.Resolve(a.ID)
 	replace := matched && len(rule.ExtraNodes) > 0 && rule.ExtraNodesPosition == subscribelink.PositionReplace
 	specified := matched && rule.Host != ""
+	feedback, hasFeedback := d.members[routeMemberKey{a.ID, feedbackScope}]
+	applyFeedback := hasFeedback && !d.ignoreFeedback && !replace && !specified
 	if matched && !specified && len(rule.ExtraNodes) == 0 {
 		return nil, fmt.Errorf("全局规则 #%d 没有可用的内容", rule.ID)
 	}
@@ -327,17 +338,18 @@ func (d *routeDataset) decide(a routeAccount, out []RouteDecision) ([]RouteDecis
 	// Neither an unbound node nor an independent node can skip that action.
 	for _, n := range d.nodes {
 		if n.independent {
-			if a.restricted {
+			if a.restricted || matched && rule.ExcludeIndependent {
 				continue
 			}
 		} else if !serverGroupAllowed(n.permissions, a.GroupID) {
 			continue
 		}
+		covered := applyFeedback && !n.independent
 		var member routeMember
-		if !replace && !specified && !n.independent && n.address > 0 {
+		if !replace && !specified && !covered && !n.independent && n.address > 0 {
 			member = d.members[routeMemberKey{a.ID, n.address}]
 		}
-		overridden := replace || specified || member.group > 0
+		overridden := replace || specified || covered || (member.group > 0 && member.defaults == "")
 		base := n.host
 		present := base != ""
 		unknown := false
@@ -366,6 +378,12 @@ func (d *routeDataset) decide(a routeAccount, out []RouteDecision) ([]RouteDecis
 		switch {
 		case specified:
 			r.Host, r.Source, r.Rule, r.Reason = rule.Host, "insider", rule.ID, "内鬼管理指定全局地址"
+		case covered:
+			if feedback.group <= 0 || feedback.version <= 0 || feedback.generation <= 0 || feedback.host == "" {
+				return nil, fmt.Errorf("反馈组 #%d 的成员分配目标无效", feedback.group)
+			}
+			r.Host, r.Source, r.Group = feedback.host, "feedback", feedback.group
+			r.RelationVersion, r.Generation, r.Reason = feedback.version, feedback.generation, "反馈组覆盖普通节点"
 		case n.brokenBinding:
 			return nil, fmt.Errorf("节点 %s 的地址组绑定无效", n.key)
 		case member.group > 0:
@@ -373,6 +391,12 @@ func (d *routeDataset) decide(a routeAccount, out []RouteDecision) ([]RouteDecis
 				return nil, fmt.Errorf("地址组 #%d 的成员分配目标无效", n.address)
 			}
 			r.Host, r.Source, r.Group, r.RelationVersion, r.Generation, r.Reason = member.host, "group", member.group, member.version, member.generation, "成员分组"
+			if member.defaults != "" {
+				r.Reason = "节点条件匹配，按范围内分组下发"
+				if !RouteAssignmentApplies(member.defaults, base) {
+					r.Host, r.Source, r.Group, r.Generation, r.Reason = base, "default", 0, 0, "当前客户端或节点条件未命中分组，沿用节点默认"
+				}
+			}
 		default:
 			r.Host, r.Source, r.Reason = base, "default", "节点默认"
 			if n.independent {

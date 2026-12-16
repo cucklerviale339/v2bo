@@ -177,7 +177,10 @@ BEGIN
  IF EXISTS (SELECT FROM v2_entry_routing WHERE id=1 AND enabled) THEN
   INSERT INTO v2_entry_timeline(address_id,user_id,root_id,origin_host,prior_group,next_group,prior_host,next_host,kind)
   SELECT a.address_id,a.user_id,NEW.root_id,'',NEW.id,NEW.id,prev,dest,reason
-  FROM v2_entry_assignment a WHERE a.group_id=NEW.id AND a.address_id=NEW.address_id;
+  FROM v2_entry_assignment a WHERE a.group_id=NEW.id AND a.address_id=NEW.address_id
+  UNION ALL
+  SELECT 0,f.user_id,NEW.root_id,'*',NEW.id,NEW.id,prev,dest,reason
+  FROM v2_entry_feedback_member f WHERE f.group_id=NEW.id AND NEW.address_id=0;
   RETURN NULL;
  END IF;
  INSERT INTO v2_entry_timeline(user_id,root_id,origin_host,prior_group,next_group,prior_host,next_host,kind)

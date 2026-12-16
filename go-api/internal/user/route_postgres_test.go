@@ -74,6 +74,7 @@ INSERT INTO v2_subscribe_access_log VALUES(1,7,'ios',100),(2,7,'desktop',130),(3
 	if err := s.ensureNodeAddressSchema(ctx); err != nil {
 		t.Fatal(err)
 	}
+	testPostgresLegacyFeedbackAudit(t, ctx, db)
 	exec(`INSERT INTO v2_node_address_group(id,name,created_at,updated_at) VALUES(10,'Area A',1,1),(11,'Area B',1,1);
 INSERT INTO v2_server_trojan(id,name,host,port) VALUES
  (1,'Node A','default-a.example','443,8443'),(2,'Node B','default-b.example','8443'),(3,'Conditional','conditional.example(Uios)','9443'),
@@ -302,4 +303,5 @@ UPDATE v2_entry_routing SET enabled=true,epoch=3,switched_at=150 WHERE id=1;`)
 		t.Fatalf("explicit UA did not bypass missing history: %v %+v", err, withoutLog)
 	}
 	testPostgresRouteClientSamples(t, ctx, db, s)
+	testPostgresFeedbackSubscriptions(t, ctx, db, s)
 }

@@ -302,7 +302,7 @@ export default function ClientEntryPage() {
             </Space>
           </div>
           <div className="rp-sub">这里只管理 Forest 客户端中的节点展示。订阅地址依次由
-            <a href="#/server/insider">内鬼管理</a>、<a href="#/dns-failover?tab=groups">谁是卧底成员分组</a>和
+            <a href="#/server/insider">内鬼管理</a>、<a href="#/dns-failover?tab=groups&feedback=all">全站反馈</a>、<a href="#/dns-failover?tab=groups">谁是卧底成员分组</a>和
             <a href="#/server/manage">节点默认地址</a>决定。
           </div>
           {error ? <Alert type="error" showIcon message={error} action={<Button onClick={load}>重试</Button>}/> :

@@ -3,7 +3,7 @@ import { Alert, Button, Checkbox, Drawer, Empty, Input, Modal, Select, Space, Ta
 import { RightOutlined } from '@ant-design/icons';
 import {
   canReceive, collapsedDecisions, count, decisionScope, describeSource, filterLabels, groupName, groupRoute, normalizedIDs,
-  canPasteSelection, parseSelection, scopeName, selectionLimit, time, type SelectionResult,
+  canPasteSelection, feedbackLimit, feedbackRoute, parseSelection, stageTargets, scopeName, selectionLimit, time, type SelectionResult,
 } from './model';
 import type { Board, Command, Decision, ManagedNode, Member, MemberFilter, MemberQuery, Receipt, Scope } from './model';
 import { errorMessage, readRoute, readSelection, useRouteQuery, Wait } from './data';
@@ -20,6 +20,7 @@ function DecisionList({routes,scopes}:{routes:Decision[];scopes:Scope[]}) {
       const global=['extra','insider'].includes(first.source);
       const source=first.unknown?'未能判定':describeSource(first);
       const link=first.source==='group'&&first.group ? '#'+groupRoute(first.address,first.group)
+        :first.source==='feedback' && first.group ? '#'+feedbackRoute(first.group)
         :global?'#/server/insider?rule='+first.rule :'#/server/manage';
       return <details key={index}>
         <summary>
@@ -55,6 +56,7 @@ export function UserRouteDrawer({id,close,scopes,nodes}:{id:number;close:()=>voi
   const independent=new Set((nodes||board.data?.nodes||[]).filter(n=>n.independent).map(n=>n.key));
   const fillNames = (rows:Decision[]) => (rows||[]).map(r=>({...r,independent:independent.has(r.node),name:r.name||nodeNames.get(r.node)||''}));
   const global = current?.routes?.some(r=>r.source==='insider'||r.source==='extra');
+  const feedbackGroup=current?.feedback_group || current?.routes?.find(r=>r.source==='feedback')?.group;
   return <Drawer open title={'下发去向 · 用户 #'+id} onClose={close} width={760} className="rp-drawer" zIndex={1280}>
     <div className="rp-stack">
       <div className="rp-inline">
@@ -79,12 +81,21 @@ export function UserRouteDrawer({id,close,scopes,nodes}:{id:number;close:()=>voi
             current.reason && <Alert message={current.reason} type="info" showIcon/>}
           {!!current.restricted_by?.length && <Alert type="warning" showIcon message="独立节点仍受限制"
             description={'来源 '+current.restricted_by.map(n=>'#'+n).join('、')+'。普通节点转组不会解除这项限制，自动接收与晋级也会跳过。'}/>}
+          {!!feedbackGroup && <div className="rp-inline">
+            <a href={'#'+feedbackRoute(feedbackGroup)}>全站反馈组 #{feedbackGroup}</a>
+            <span className="rp-sub">仅覆盖普通节点，各范围原有分组保留。</span>
+          </div>}
           <h4>预计下发</h4>
           <DecisionList routes={fillNames(current.routes)} scopes={choices}/>
           {global && Array.isArray(current.under_routes) && <details className="rp-fold">
             <summary>忽略全部内鬼规则时的去向</summary>
             <p className="rp-sub">停用某一条规则后仍可能命中其他规则。具体去向请以该规则的停用预览为准。</p>
             <DecisionList routes={fillNames(current.under_routes)} scopes={choices}/>
+          </details>}
+          {!!feedbackGroup && Array.isArray(current.base_routes) && <details className="rp-fold">
+            <summary>{global?'忽略内鬼规则和反馈时的去向':'退出反馈后的下层去向'}</summary>
+            <p className="rp-sub">按当前范围分组和节点默认地址计算。退出反馈不会解除内鬼规则，实际变更以退出预览为准。</p>
+            <DecisionList routes={fillNames(current.base_routes)} scopes={choices}/>
           </details>}
           <div className="rp-inline">
             <strong>实际响应</strong>
@@ -111,6 +122,7 @@ export interface MemberView {
   title:string;
   query:MemberQuery;
   target?:number;
+  feedback?:{group:number;action:'feedbackAdd'|'feedbackRemove'};
 }
 export interface EditCommand extends Command {
   description?:string;
@@ -130,8 +142,8 @@ function MemberHosts({member,preferred}:{member:Member;preferred?:string}) {
   return <div className="rp-host">{hosts[0]} {hosts.length>1 && <Tooltip title={hosts.join('、')}>+{hosts.length-1}</Tooltip>}</div>;
 }
 
-function SelectionPaste({onAccept,address,valid,close}:{
-  onAccept:(users:number[])=>void;address:number;valid:boolean;close:()=>void;
+function SelectionPaste({onAccept,address,valid,feedback,close}:{
+  onAccept:(users:number[])=>void;address:number;valid:boolean;feedback?:boolean;close:()=>void;
 }) {
   const [input,setInput]=useState('');
   const [records,setRecords]=useState<SelectionResult>();
@@ -139,14 +151,15 @@ function SelectionPaste({onAccept,address,valid,close}:{
   const [busy,setBusy]=useState(false);
   const pending=useRef(false);
   const tokens=useMemo(()=>parseSelection(input),[input]);
-  const overLimit=tokens.items.length>selectionLimit;
+  const limit=feedback?feedbackLimit:selectionLimit;
+  const overLimit=tokens.items.length>limit;
   useEffect(()=>()=>{pending.current=false;},[]);
   const lookup=async()=>{
     if(!tokens.items.length || overLimit || pending.current)return;
     pending.current=true;
     setBusy(true);setError('');
     try {
-      const next=await readSelection(address,valid,tokens.items);
+      const next=feedback?await readSelection(address,valid,tokens.items,true):await readSelection(address,valid,tokens.items);
       if(pending.current)setRecords(next);
     } catch(e) {
       if(pending.current)setError(errorMessage(e));
@@ -162,11 +175,11 @@ function SelectionPaste({onAccept,address,valid,close}:{
     <div className="rp-stack">
       <Input.TextArea autoFocus rows={6} placeholder="换行、逗号或空格分隔" disabled={busy}
         value={input} onChange={e=>{setInput(e.target.value);setRecords(undefined);setError('');}}/>
-      <div className="rp-sub">{valid?'仅匹配有效订阅':'匹配本范围全部用户'} · 去重后 {count(tokens.items.length)} 项，重复 {count(tokens.duplicates)} 项 · 最多 {count(selectionLimit)} 项</div>
+      <div className="rp-sub">{valid?'仅匹配有效订阅':feedback?'匹配全站用户':'匹配本范围全部用户'} · 去重后 {count(tokens.items.length)} 项，重复 {count(tokens.duplicates)} 项 · 最多 {count(limit)} 项</div>
       {overLimit && <Alert type="warning" message="名单过长，请分批核对" showIcon/>}
       {!!error && <Alert type="error" message={error} showIcon/>}
       {records && <>
-        <div>找到 {count(records.ids.length)} 人，其中 {count(records.assigned)} 人已有分组。本次将替换当前选择，尚未修改分配。</div>
+        <div>找到 {count(records.ids.length)} 人，其中 {count(records.assigned)} 人已有{feedback?'反馈组':'分组'}。本次将替换当前选择，尚未修改分配。</div>
         {!!records.missing.length && <Alert type="warning" message={'未找到或不符合当前筛选 '+count(records.missing.length)+' 项'}
           description={<div className="rp-wrap">{records.missing.slice(0,30).join('、')}{records.missing.length>30?'…':''}</div>}/>}
       </>}
@@ -175,27 +188,34 @@ function SelectionPaste({onAccept,address,valid,close}:{
 }
 
 export default function MembersDrawer({board,view,close,edit}:MemberProps) {
-  const {query:base,target}=view;
+  const {query:base,target,feedback}=view;
+  const adding=feedback?.action==='feedbackAdd';
   const [query,setQuery]=useState<MemberQuery>({...base,page:1,size:50,hours:base.hours||24});
   const [term,setTerm]=useState(base.q||'');
   const [selected,setSelected]=useState<number[]>([]);
   const [freezing,setFreezing]=useState(false);
   const [paste,setPaste]=useState(false);
   const [user,setUser]=useState(0);
-  const result=useRouteQuery('members',query);
+  const waitForSearch=adding && !query.q;
+  const result=useRouteQuery('members',query,!waitForSearch);
   const data=result.data;
-  const group=board.groups.find(g=>g.id===query.group);
+  const feedbackRoster=!!feedback || base.source==='feedback';
+  const feedbackGroup=board.feedback?.find(g=>g.address===0 && g.role==='feedback' && g.id===feedback?.group);
+  const group=(feedbackRoster?board.feedback||[]:board.groups).find(g=>g.id===query.group);
   const targetGroup=board.groups.find(g=>g.id===target);
-  const address=base.address || board.address;
-  const currentGroup=groupName({id:address,name:scopeName(address,board.scopes)});
+  const address=base.address ?? board.address;
+  const currentGroup=feedbackGroup?groupName(feedbackGroup):groupName({id:address,name:scopeName(address,board.scopes)});
   const defaultList=base.filter==='default'&&!base.group;
   const defaultHosts=[...new Set(board.references.filter(r=>r.source==='default' && r.address===address && r.users>0).map(r=>r.host))];
-  const canEdit=!!edit && !!address && (!base.group||!!group?.active) && query.filter!=='actual' && !group?.review_at && !group?.temporary_host;
+  const canEdit=!!edit && query.filter!=='actual' && (feedback?
+    address===0 && !!feedbackGroup?.active && (adding?!base.group:base.group===feedback.group):
+    !!address && (!base.group||!!group?.active) && !group?.review_at && !group?.temporary_host);
+  const stages=!feedback && !target && group?stageTargets(board.groups,group):[];
   const hasTarget=board.groups.some(g=>g.address===address && g.id!==group?.id && canReceive(g));
   const dirtySearch=term.trim()!==(query.q||'');
   const controller=useRef<AbortController>();
-  const canPaste=canEdit && !base.filter && !dirtySearch && canPasteSelection(query);
-  const selectionReady=!!selected.length && !freezing && !paste && !dirtySearch;
+  const canPaste=canEdit && !base.filter && !dirtySearch && canPasteSelection(query,adding);
+  const selectionReady=!!selected.length && (!feedback||selected.length<=feedbackLimit) && !freezing && !paste && !dirtySearch;
   const editSelected=(intent:EditCommand)=>{
     if(selectionReady && !controller.current)edit({...intent,users:selected});
   };
@@ -239,15 +259,23 @@ export default function MembersDrawer({board,view,close,edit}:MemberProps) {
     }
   };
   const matching=!!base.host || !!base.source || !!base.rule;
-  const filters:MemberFilter[]=(group && !group.active)?['actual']:defaultList ? ['default'] : matching ? ['','actual'] :
-    group ? ['','expected','inactive','hidden','covered','unknown','actual'] :
-    ['','default','expected','inactive','hidden','covered','unknown','actual'];
+  const coveredFilters:MemberFilter[]=(group || board.breakdown)?.feedback_covered==null?['covered']:
+    feedbackRoster?['insider']:['insider','feedback'];
+  const includeDefault=!feedbackRoster && (!group || !!group.defaults || query.filter==='default');
+  const filters:MemberFilter[]=adding?['']:(group && !group.active)?['actual']:defaultList ? ['default'] : matching ? ['','actual'] :
+    ['','default','expected','inactive','hidden',...coveredFilters,'unknown','actual'];
+  const checkTransfer=!group && (query.filter!=='default' || board.groups.some(g=>g.address===address && g.defaults>0));
   const columns=[
     {title:'成员',render:(_:unknown,row:Member)=><button type="button" className="rp-textlink rp-wrap" onClick={()=>setUser(row.id)}>
       <strong>{row.email||'用户'}</strong><span className="rp-sub"> #{row.id}</span>{!row.valid && <div className="rp-sub">订阅无效</div>}
     </button>},
-    {title:'当前分组',width:145,render:(_:unknown,row:Member)=><span>{!base.address ? '按节点查看' : row.group?groupName(board.groups.find(g=>g.id===row.group)||{id:row.group,name:'分组'}):'未分配'}</span>},
-    {title:'预计去向',render:(_:unknown,row:Member)=><><MemberHosts member={row} preferred={query.host}/><div className="rp-sub">{statusText(row.status)}</div></>},
+    {title:feedbackRoster?'当前反馈组':'当前分组',width:145,render:(_:unknown,row:Member)=>{
+      const feedbackID=row.feedback_group || (feedbackRoster?row.group:0);
+      return <span>{feedbackRoster?feedbackID?'#'+feedbackID:'未加入':!base.address?'按节点查看':
+        row.group?groupName(board.groups.find(g=>g.id===row.group)||{id:row.group,name:'分组'}):'未分配'}
+        {!feedbackRoster && !!feedbackID && <div className="rp-sub">反馈组 #{feedbackID}</div>}</span>;
+    }},
+    {title:'预计去向',render:(_:unknown,row:Member)=><><MemberHosts member={row} preferred={query.host || (!adding?feedbackGroup?.host:undefined)}/><div className="rp-sub">{row.conditional && '按节点条件生效 · '}{(row.status==='covered'||row.conditional)?row.reason||statusText(row.status):statusText(row.status)}</div></>},
     {title:'实际响应',width:110,render:(_:unknown,row:Member)=>row.actual>0?count(row.actual)+' 条':<span className="rp-sub">无记录</span>},
     {title:'',width:78,render:(_:unknown,row:Member)=><Button size="small" type="link" onClick={()=>setUser(row.id)}>去向</Button>},
   ];
@@ -257,13 +285,18 @@ export default function MembersDrawer({board,view,close,edit}:MemberProps) {
         {selected.length>0 && <Button type="link" size="small" disabled={freezing || paste} onClick={()=>{if(!controller.current)setSelected([]);}}>清空</Button>}
       </div>
       <Space wrap>
+        {feedback?<Button type="primary" disabled={!selectionReady} onClick={()=>editSelected({...feedback,address:0})}>
+          {adding?'加入反馈组':'退出反馈组'} #{feedback.group}
+        </Button>:<>
+        {!!stages.length && <Button disabled={!selectionReady} onClick={()=>editSelected({action:'stageMove',address,group:group.id})}>调整阶段</Button>}
         {!target && group && <Button disabled={!selectionReady} onClick={()=>editSelected({action:'release',address,group:group.id})}>解除分配</Button>}
-        {!target && !group && <Button disabled={!selectionReady} onClick={()=>editSelected({action:'create',address,checkTransfer:query.filter!=='default'})}>新建并加入</Button>}
+        {!target && !group && <Button disabled={!selectionReady} onClick={()=>editSelected({action:'create',address,checkTransfer})}>新建并加入</Button>}
         {!target && group && group.kind!=='confirmed' && <Button disabled={!selectionReady} onClick={()=>editSelected({action:'split',address,group:group.id})}>拆分到新组</Button>}
         <Button type="primary" disabled={!selectionReady || !hasTarget}
-          title={hasTarget?undefined:'当前范围没有可接收成员的普通分组'} onClick={()=>editSelected({action:'move',address,group:group?.id,target,checkTransfer:!group && query.filter!=='default'})}>
+          title={hasTarget?undefined:'当前范围没有可接收成员的普通分组'} onClick={()=>editSelected({action:'move',address,group:group?.id,target,checkTransfer})}>
           {target?'加入 #'+target:group?'转移成员':'加入已有组'}
         </Button>
+        </>}
       </Space>
     </div>}>
     <div className="rp-stack">
@@ -272,27 +305,29 @@ export default function MembersDrawer({board,view,close,edit}:MemberProps) {
           cancelFreeze();setPaste(false);setSelected([]);setTerm(e.target.value);
         }}
           placeholder="用户 ID 或邮箱" onSearch={q=>change({q:q.trim()})}/>
-        {defaultList ? <Select aria-label="按节点默认地址筛选" showSearch allowClear placeholder="所有默认地址"
+        {adding?<Checkbox checked={query.valid===1} onChange={e=>change({valid:e.target.checked?1:undefined})}>仅有效订阅</Checkbox>:defaultList ? <Select aria-label="按节点默认地址筛选" showSearch allowClear placeholder="所有默认地址"
           optionFilterProp="label" className="rp-scope-select" value={query.host}
           onChange={host=>change({host})} options={defaultHosts.map(value=>({value,label:value}))}/> :
         <Select<MemberFilter> aria-label="成员状态" value={query.filter||''} onChange={filter=>change({filter,valid:base.valid})} className="rp-select"
-          options={filters.filter(v=>!base.valid||v!=='inactive').map(v=>({label:matching&&!v?'预计下发':filterLabels[v],value:v}))}/>}
+          options={filters.filter(v=>(!base.valid||v!=='inactive')&&(includeDefault||v!=='default')).map(v=>({label:matching&&!v?'预计下发':filterLabels[v],value:v}))}/>}
         <Select aria-label="实际响应时段" value={query.hours} onChange={hours=>change({hours})} options={periodOptions}/>
         {query.filter==='actual' && !base.valid && <Checkbox checked={query.valid===1} onChange={e=>change({valid:e.target.checked?1:undefined})}>仅有效订阅</Checkbox>}
       </div>
       {canEdit && <div className="rp-inline">
         <span className="rp-sub">{currentGroup}{targetGroup?' · 目标 '+groupName(targetGroup):''}</span>
-        <Button size="small" loading={freezing} disabled={freezing || paste || !data?.total || dirtySearch} onClick={freeze}>跨页选中 {count(data?.total)} 人</Button>
+        {!adding && <Button size="small" loading={freezing} disabled={freezing || paste || !data?.total || dirtySearch} onClick={freeze}>跨页选中 {count(data?.total)} 人</Button>}
         {canPaste && <Button size="small" disabled={freezing} onClick={()=>{if(!controller.current)setPaste(true);}}>粘贴名单</Button>}
       </div>}
+      {feedback && <div className="rp-sub">{adding?'输入用户 ID 或邮箱搜索，也可粘贴名单逐项核对。加入后保留各范围分组。':'点用户查看下层去向。退出反馈时保留各范围分组和内鬼规则。'}</div>}
+      {feedback && selected.length>feedbackLimit && <Alert type="warning" showIcon message={'单次操作最多选择 '+count(feedbackLimit)+' 名反馈成员，请分批处理。'}/>}
       {dirtySearch && <div className="rp-sub">按回车或点击搜索后更新名单。</div>}
       {edit && query.filter==='actual' && <div className="rp-sub">历史响应名单仅供核对。请切换到当前成员再调整分配。</div>}
-      {canEdit && defaultList && query.host && <div className="rp-sub">当前按单个默认地址筛选。加入分组后，该范围内全部有权节点都会跟随分组。</div>}
+      {canEdit && query.filter==='default' && <div className="rp-sub">走节点默认的用户可能已有条件分组。转组保留节点条件，解除分配会清除条件。新分配仅影响本范围内有权使用的节点。</div>}
       {!!selected.length && <details className="rp-inline-detail">
         <summary>已固定 {count(selected.length)} 个用户 ID · 调整筛选将清空选择</summary>
         <div className="rp-wrap rp-ids">{selected.join('、')}</div>
       </details>}
-      {!data ? <Wait {...result}/> :
+      {waitForSearch ? <Empty image={Empty.PRESENTED_IMAGE_SIMPLE} description="搜索用户或粘贴名单以选择反馈成员"/> : !data ? <Wait {...result}/> :
         <>
           <div className="rp-sub">共 {count(data.total)} 人 · {time(data.at)} · {query.filter==='actual'?'按实际响应筛选，去向列显示当前预计结果':'按最近已知客户端估算'}</div>
           <Table<Member> rowKey="id" dataSource={data.items} columns={columns} size="middle"
@@ -306,7 +341,7 @@ export default function MembersDrawer({board,view,close,edit}:MemberProps) {
         </>}
     </div>
     {user>0 && <UserRouteDrawer id={user} close={()=>setUser(0)} scopes={board.scopes} nodes={board.nodes}/>}
-    {canPaste && paste && <SelectionPaste address={address} valid={query.valid===1} close={()=>setPaste(false)}
+    {canPaste && paste && <SelectionPaste address={address} feedback={adding} valid={query.valid===1} close={()=>setPaste(false)}
       onAccept={ids=>{if(!controller.current)setSelected(ids);setPaste(false);}}/>}
   </Drawer>;
 }

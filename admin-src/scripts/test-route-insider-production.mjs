@@ -29,10 +29,10 @@ const model=await load('route-plan/model.ts');
 const rule={id:7,name:'指定地址',enabled:1,host:'east.example.org',match_user_ids:['12','32'],
   match_user_id_ranges:['200-300'],extra_nodes:[],extra_nodes_position:'replace'};
 
-async function fixture(active,path='/server/insider') {
+async function fixture(active,path='/server/insider',primary=rule) {
   const reads=[],posts=[],reviews=[],errors=[];
   const values={};
-  const rows=[rule,{...rule,id:17,name:'附加',host:'',extra_nodes:['test-node'],extra_nodes_position:'before'}];
+  const rows=[primary,{...rule,id:17,name:'附加',host:'',extra_nodes:['test-node'],extra_nodes_position:'before'}];
   const api={
     apiGet:async endpoint=>{reads.push(endpoint);return {data:rows};},
     apiPost:async(...args)=>{posts.push(args);return {data:true};},
@@ -99,7 +99,7 @@ test('both modes have the production seven-column table, user tags, controls and
     assert.equal(editor().width,860);
     assert.equal(editor().title,'编辑内鬼规则');
     assert.deepEqual(children(editor().children).filter(n=>n.type===antd.Form.Item).map(n=>n.props.label),
-      ['规则名称','启用','指定用户','用户 ID 范围','节点下发地址','额外下发节点','额外节点方式']);
+      ['规则名称','启用','指定用户','用户 ID 范围','节点下发地址',...(active?['命中时隐藏独立节点']:[]),'额外下发节点','额外节点方式']);
     assert.ok(find(editor().children,f.UserEmailSelect));
     assert.equal(find(editor().children,antd.Select).props.mode,'tags');
     assert.equal(find(editor().children,antd.Input.TextArea).props.rows,5);
@@ -120,7 +120,7 @@ test('routed edit keeps original values and closes the production editor only af
   assert.equal(f.errors.length,0);
   assert.equal(f.posts.length,0);
   assert.equal(f.reviews.length,1);
-  assert.deepEqual(plain(f.reviews[0][0]),{action:'insider',insider:{...rule,enabled:0,name:'暂停'}});
+  assert.deepEqual(plain(f.reviews[0][0]),{action:'insider',insider:{...rule,enabled:0,exclude_independent:false,name:'暂停'}});
   assert.equal(editor().open,true);
   assert.equal(f.reads.length,1);
   f.reviews[0][2]();
@@ -143,7 +143,7 @@ test('new rules use existing segmented modes, reject incompatible replacement an
   assert.equal(f.reviews.length,0);
   f.values.extra_nodes_position='before';
   await editor().onOk();
-  const expected={name:'新规则',enabled:1,match_user_ids:['42'],match_user_id_ranges:[],host:'a.example.org',
+  const expected={name:'新规则',enabled:1,exclude_independent:false,match_user_ids:['42'],match_user_id_ranges:[],host:'a.example.org',
     extra_nodes:['node-one','node-two'],extra_nodes_position:'before'};
   assert.deepEqual(plain(f.reviews[0][0]),{action:'insider',insider:expected});
   assert.doesNotMatch(f.reviews[0][1],/node-one|node-two/);
@@ -151,6 +151,25 @@ test('new rules use existing segmented modes, reject incompatible replacement an
   assert.deepEqual(plain(f.plan.ruleFromEditor({...expected,host:''})),{...expected,host:''});
   assert.deepEqual(plain(f.plan.ruleFromEditor({...expected,host:'',extra_nodes_position:'replace'})),
     {...expected,host:'',extra_nodes_position:'replace'});
+});
+
+test('migrated rules keep the independent-node guard until explicitly changed without affecting the old editor',async()=>{
+  const guarded={...rule,exclude_independent:true};
+  const f=await fixture(true,'/server/insider?rule=7',guarded);
+  assert.equal(f.table().columns[2].render(null,guarded),'隐藏独立节点');
+  const edit=f.editor();
+  assert.equal(f.values.exclude_independent,true);
+  await edit().onOk();
+  assert.deepEqual(plain(f.reviews[0][0].insider),guarded);
+  assert.match(f.reviews[0][1],/普通节点使用.*隐藏独立节点/);
+  f.values.exclude_independent=false;
+  await edit().onOk();
+  assert.equal(f.reviews[1][0].insider.exclude_independent,false);
+  assert.doesNotMatch(f.reviews[1][1],/隐藏独立节点/);
+  const create=f.editor(true);
+  assert.equal(f.values.exclude_independent,false);
+  assert.equal(create().title,'新建内鬼规则');
+  assert.equal(f.posts.length,0);
 });
 
 test('routed delete goes through review and legacy writes still use the production endpoints',async()=>{

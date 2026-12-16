@@ -95,7 +95,9 @@ func (d *routeDataset) staticBoardFilter() []int64 {
 		return nil
 	}
 	seen := map[int64]bool{}
-	scopes := []int64{}
+	// Two users with identical business assignments can still have different
+	// feedback memberships, even if every visible node is unbound.
+	scopes := []int64{feedbackScope}
 	for _, n := range d.nodes {
 		if strings.ContainsAny(n.host, "(,") {
 			return nil
@@ -141,6 +143,8 @@ func (d *routeDataset) staticBoard(ctx context.Context, scopes []int64) (map[int
 			}
 			buf = binary.AppendUvarint(buf, uint64(len(m.host)))
 			buf = append(buf, m.host...)
+			buf = binary.AppendUvarint(buf, uint64(len(m.defaults)))
+			buf = append(buf, m.defaults...)
 		}
 		stored, ok := sets[string(buf)]
 		if !ok {
@@ -167,8 +171,9 @@ func (d *routeDataset) staticBoard(ctx context.Context, scopes []int64) (map[int
 // Batch resolves selected accounts after the caller has staged a cutover in
 // the same transaction. No query, global cache or shared mutation is involved.
 type RouteAudit struct {
-	data   routeDataset
-	byUser map[int64]int
+	data       routeDataset
+	byUser     map[int64]int
+	oldCovered map[int64][]InvestigationAssignment
 }
 
 func NewRouteAudit(ctx context.Context, q DispatchQueryer, at int64, legacy bool) (*RouteAudit, error) {
@@ -185,11 +190,30 @@ func NewRouteAudit(ctx context.Context, q DispatchQueryer, at int64, legacy bool
 		// A site-wide override can suppress each ordinary decision. The
 		// audit of underlying routes still needs every membership.
 		if !legacy && len(d.accounts) > 0 && d.members == nil {
-			if err := d.readMembers(ctx, q, nil); err != nil {
+			if err := d.readMembers(ctx, q, nil, true); err != nil {
 				return err
 			}
 		}
 		audit = &RouteAudit{data: *d, byUser: make(map[int64]int, len(d.accounts))}
+		if legacy {
+			for _, rows := range d.oldAssignments {
+				if !slices.ContainsFunc(rows, func(m InvestigationAssignment) bool { return m.OriginHost == "*" }) {
+					continue
+				}
+				// The legacy query excludes *all* business rows for a user
+				// with a global assignment. Capture those rows before cutover
+				// to model removing only the manual feedback layer.
+				covered, err := readInvestigationAssignments(ctx, q, 0, nil, 0, true)
+				if err != nil {
+					return err
+				}
+				audit.oldCovered = make(map[int64][]InvestigationAssignment)
+				for _, m := range covered {
+					audit.oldCovered[m.UserID] = append(audit.oldCovered[m.UserID], m)
+				}
+				break
+			}
+		}
 		for i, a := range d.accounts {
 			audit.byUser[a.ID] = i
 		}
@@ -202,6 +226,17 @@ func NewRouteAudit(ctx context.Context, q DispatchQueryer, at int64, legacy bool
 // IDs missing from the captured request-eligible set are skipped. Empty input
 // is always empty, so a final partial batch cannot expand to the entire site.
 func (b *RouteAudit) Batch(ctx context.Context, ids []int64, ignoreInsider bool, ua *string) ([]RouteDecision, error) {
+	return b.batch(ctx, ids, ignoreInsider, false, nil, ua)
+}
+
+// BatchWithoutOverrides compares destinations after removing both global
+// layers. Only explicitly migrated feedback groups are ignored on the old
+// side. Other legacy global assignments must remain available for comparison.
+func (b *RouteAudit) BatchWithoutOverrides(ctx context.Context, ids []int64, feedbackGroups map[int64]bool, ua *string) ([]RouteDecision, error) {
+	return b.batch(ctx, ids, true, true, feedbackGroups, ua)
+}
+
+func (b *RouteAudit) batch(ctx context.Context, ids []int64, ignoreInsider, ignoreFeedback bool, feedbackGroups map[int64]bool, ua *string) ([]RouteDecision, error) {
 	if b == nil {
 		return nil, ErrUnavailable
 	}
@@ -218,6 +253,13 @@ func (b *RouteAudit) Batch(ctx context.Context, ids []int64, ignoreInsider bool,
 	if ignoreInsider {
 		d.insiders = nil
 	}
+	d.ignoreFeedback = ignoreFeedback
+	filterLegacy := ignoreFeedback && d.oldAddresses != nil && len(feedbackGroups) > 0
+	if filterLegacy {
+		// Allocate only this batch. Neither the original map nor any of its
+		// backing arrays may be modified by a comparison.
+		d.oldAssignments = make(map[int64][]InvestigationAssignment, min(len(ids), len(b.byUser)))
+	}
 	d.accounts = make([]routeAccount, 0, min(len(ids), len(b.byUser)))
 	seen := make(map[int64]bool, len(ids))
 	for _, id := range ids {
@@ -226,6 +268,19 @@ func (b *RouteAudit) Batch(ctx context.Context, ids []int64, ignoreInsider bool,
 			continue
 		}
 		seen[id] = true
+		if filterLegacy {
+			removed := false
+			for _, m := range b.data.oldAssignments[id] {
+				if m.OriginHost == "*" && feedbackGroups[m.GroupID] {
+					removed = true
+					continue
+				}
+				d.oldAssignments[id] = append(d.oldAssignments[id], m)
+			}
+			if removed && len(d.oldAssignments[id]) == 0 {
+				d.oldAssignments[id] = b.oldCovered[id]
+			}
+		}
 		a := b.data.accounts[i]
 		if ua != nil {
 			a.ua, a.uaKnown = *ua, true

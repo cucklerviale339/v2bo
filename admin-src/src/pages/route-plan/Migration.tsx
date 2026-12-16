@@ -4,10 +4,10 @@ import {DownloadOutlined} from '@ant-design/icons';
 import {copyText} from '../../lib/clipboard';
 import {useRouteQuery,Wait} from './data';
 import {UserRouteDrawer} from './Members';
-import {count,normalizedIDs,sourceLabels,time} from './model';
+import {count,feedbackRoute,groupRoute,memberKind,normalizedIDs,promotionLabels,scopeName,sourceLabels,time} from './model';
 import type {Board} from './model';
 import {comparisonModes,comparisonNotes,matchesDifference,migrationData} from './migrationModel';
-import type {ComparisonKey,Difference,MigrationReport} from './migrationModel';
+import type {ComparisonKey,Difference,GroupTransfer,MigrationReport} from './migrationModel';
 
 const labels:Record<string,string>={...sourceLabels,outside_default:'未绑定节点默认'};
 const download=(report:MigrationReport,key:ComparisonKey,rows:Difference[])=>{
@@ -53,6 +53,42 @@ function ReportUsers({title,note,ids,total,open}:{
   </details>;
 }
 
+function GroupTransfers({board,report}:{board:Board;report:MigrationReport}) {
+  const [search,setSearch]=useState('');
+  const groups=report.scope_groups||[];
+  const role=(r:GroupTransfer)=>memberKind({role:r.role,kind:''});
+  const scope=(r:GroupTransfer)=>r.role==='feedback'?'全站反馈':scopeName(r.address,board.scopes)+' · #'+r.address;
+  const key=search.trim().toLowerCase();
+  const filtered=groups.filter(r=>/^#?\d+$/.test(key)?r.group===Number(key.replace(/^#/,'')):
+    [role(r),scope(r),r.origin_rule?'原直发规则 #'+r.origin_rule:'',r.stage_entry?'普通专用入口':'',r.roster_frozen?'名单冻结':''].some(v=>v.toLowerCase().includes(key)));
+  return <details className="rp-fold">
+    <summary>分组迁移去向 · 反馈 {count(report.feedback_groups)} 组 · 阶段专用入口 {count(report.stage_entries)} 组</summary>
+    <div className="rp-stack">
+      <div>全站反馈 {count(report.feedback_members)} 人 · 保留隐藏独立节点的旧内鬼规则 {count(report.independent_guards)} 条</div>
+      {!!report.condition_members && <div>保留 {count(report.condition_members)} 条按节点条件生效的归属。只有节点选中原来源地址时才使用该组。</div>}
+      {!!report.direct_groups && <div>原直发规则转为 {count(report.direct_groups)} 个固定组，保留 {count(report.direct_members)} 条现有归属，含失效账号。新用户按范围接收设置分配。</div>}
+      {report.adopt_roles && <div>旧反馈名单已独立管理。原覆盖范围内，{count(report.restored_scopes)} 人恢复原组，{count(report.direct_members||0)} 人由原直发规则转入固定组，{count(Math.max(0,(report.feedback_members||0)-(report.restored_scopes||0)-(report.direct_members||0)))} 人保留节点默认。其他范围原有归属不变。</div>}
+      <div className="rp-sub">切换时自动晋级设置　{report.promotion_paused?promotionLabels.paused+' · ':''}
+        {report.promotion_observation_only?promotionLabels.observation:promotionLabels.all}。自动处理另受全站和范围开关限制。</div>
+      {groups.length>0 && <>
+        <div className="rp-inline">
+          <Input.Search allowClear className="rp-search" placeholder="组号、范围、阶段或名单冻结" value={search} onChange={e=>setSearch(e.target.value)}/>
+          <span className="rp-sub">共 {count(filtered.length)} 组 · 人数按组统计，同一用户可跨范围重叠。</span>
+        </div>
+        <Table<GroupTransfer> key={key} rowKey="group" dataSource={filtered} size="small" scroll={{x:620}}
+          pagination={{pageSize:10,showSizeChanger:false,hideOnSinglePage:true}}
+          columns={[
+            {title:'组号',width:123,render:(_,r)=><a href={'#'+(r.role==='feedback'?feedbackRoute(r.group):groupRoute(r.address,r.group))}>#{r.group}</a>},
+            {title:'迁入范围',render:(_,r)=>r.origin_rule?<>{scope(r)}<div className="rp-sub">原直发规则 #{r.origin_rule}</div></>:scope(r)},
+            {title:'系统阶段',render:(_,r)=><>{role(r)}{r.roster_frozen && <div className="rp-sub">名单冻结</div>}</>},
+            {title:'原普通专用入口',width:136,render:(_,r)=>r.stage_entry?'已用作组入口':'—'},
+            {title:'在册',width:100,align:'right',render:(_,r)=>count(r.users)+' 人'},
+          ]}/>
+      </>}
+    </div>
+  </details>;
+}
+
 function ComparisonPanel({board,report}:{board:Board;report:MigrationReport}) {
   const [mode,setMode]=useState<ComparisonKey>('effective');
   const [reason,setReason]=useState('');
@@ -67,17 +103,17 @@ function ComparisonPanel({board,report}:{board:Board;report:MigrationReport}) {
   const canCopy=users.length>0 && selected.every(r=>Number.isSafeInteger(r.user)&&r.user>0);
   return <div className="rp-stack">
     <div className="rp-inline">
-      <strong>全站核对 · 切换版本 {report.epoch}</strong>
+      <strong>{report.adopt_roles?'接续升级核对':'全站核对'} · 切换版本 {report.epoch}</strong>
       {!!report.snapshot && <span className="rp-sub">数据截至　{time(report.snapshot)}</span>}
       <span className="rp-sub">这里保留切换时结果。点用户 ID 可查当前去向。</span>
     </div>
     <div className="rp-inline rp-filter-options" role="group" aria-label="切换核对口径">
-      {(Object.keys(comparisonModes) as ComparisonKey[]).map(key=><button type="button" key={key} aria-pressed={mode===key}
+      {(Object.keys(comparisonModes) as ComparisonKey[]).filter(key=>report[key]).map(key=><button type="button" key={key} aria-pressed={mode===key}
         onClick={()=>{setMode(key);setQuery('');setReason('');}}>
         {comparisonModes[key]} <span>{count(report[key]?.changed)} 人变化</span>
       </button>)}
     </div>
-    <div className="rp-sub">{comparisonNotes[mode]} 四个视角可能涉及同一用户，不能相加。</div>
+    <div className="rp-sub">{report.adopt_roles && mode==='feedback_release'?'接续前，反馈名单占用了原范围的分组。此处比较接续前的反馈入口与现在退出反馈后的去向，差异不代表当前订阅改道。当前结果请看「有效订阅」。':comparisonNotes[mode]} 不同口径可能涉及同一用户，不能相加。</div>
     <div className="rp-review-caption">
       <div>核对 {count(result.members)} 人，<strong>{count(result.changed)} 人有变化</strong>，{count(result.source_only)} 人只改来源，{count(result.unknown)} 人有待核实的客户端条件。</div>
       <div className="rp-sub">逐人逐节点计 · 切换前 {count(result.before)} 条，切换后 {count(result.after)} 条，变动 {count(result.changed_nodes)} 条，其中新增 {count(result.added)} 条、移除 {count(result.removed)} 条。</div>
@@ -87,16 +123,18 @@ function ComparisonPanel({board,report}:{board:Board;report:MigrationReport}) {
       note="缺少判断条件，可能与另外两份名单重叠。点编号查看当前去向。"/>
     <ReportUsers key={'source-'+mode} title="只改来源" ids={result.source_only_ids} total={result.source_only} open={setUser}
       note="按现有条件，地址和端口未变。仍缺客户端信息的用户需要核实。"/>
+    {report.feedback_groups!=null && <GroupTransfers board={board} report={report}/>}
     <details className="rp-fold">
       <summary>切换后的来源与历史记录</summary>
       <div className="rp-stack">
         <div className="rp-inline">{Object.entries(result.sources||{}).map(([key,n])=>
           <span key={key}>{labels[key]||key} {count(n)} 人</span>)}</div>
         <div className="rp-sub">各来源分别去重，同一个人可以使用多个来源。未改变结果的历史记录保留供追溯。</div>
+        {report.adopt_roles?<div>现有 {count(report.groups)} 个组，范围内归属 {count(report.assignments)} 条。接续升级保留其他范围的配置和历史记录。</div>:<>
         <div>转入 {count(report.groups)} 组，当前归属 {count(report.assignments)} 条，原始关系 {count(report.origins)} 条，
           其中旧全站关系 {count(report.old_global)} 条，与范围内归属重叠 {count(report.overlap)} 条。</div>
         {!!report.legacy_links && <div>旧站成员与原规则共同确认 {count(report.legacy_links)} 条归属。切换后只读当前分组。</div>}
-        <div>保留独立节点限制 {count(report.restrictions)} 条。退役旧规则 {count(report.retired_rules)} 条，其中包含 ID 范围的 {count(report.retired_ranges)} 条。</div>
+        <div>保留独立节点限制 {count(report.restrictions)} 条。退役旧规则 {count(report.retired_rules)} 条，其中包含 ID 范围的 {count(report.retired_ranges)} 条。</div></>}
       </div>
     </details>
     <div className="rp-toolbar">

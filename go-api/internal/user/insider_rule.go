@@ -51,7 +51,17 @@ func (s *DBService) loadInsiderSelector(ctx context.Context) (*insiderSelector, 
 }
 
 func loadInsiderSelectorFrom(ctx context.Context, q DispatchQueryer) (*insiderSelector, error) {
-	rows, err := q.QueryContext(ctx, `SELECT id, match_user_ids, match_user_id_ranges, host, extra_nodes, extra_nodes_position FROM v2_insider_rule WHERE enabled=1 ORDER BY id ASC`)
+	return readInsiderSelector(ctx, q, false)
+}
+
+// The old path always excludes independent nodes on any match. Keep its
+// projection unchanged, including for sites not yet converted.
+func readInsiderSelector(ctx context.Context, q DispatchQueryer, scoped bool) (*insiderSelector, error) {
+	query := `SELECT id, match_user_ids, match_user_id_ranges, host, extra_nodes, extra_nodes_position`
+	if scoped {
+		query += `, exclude_independent`
+	}
+	rows, err := q.QueryContext(ctx, query+` FROM v2_insider_rule WHERE enabled=1 ORDER BY id ASC`)
 	if err != nil {
 		return nil, fmt.Errorf("query insider rules: %w", err)
 	}
@@ -60,7 +70,11 @@ func loadInsiderSelectorFrom(ctx context.Context, q DispatchQueryer) (*insiderSe
 	for rows.Next() {
 		var rule insiderRule
 		var ids, ranges, extrasRaw string
-		if err := rows.Scan(&rule.ID, &ids, &ranges, &rule.Host, &extrasRaw, &rule.ExtraNodesPosition); err != nil {
+		fields := []any{&rule.ID, &ids, &ranges, &rule.Host, &extrasRaw, &rule.ExtraNodesPosition}
+		if scoped {
+			fields = append(fields, &rule.ExcludeIndependent)
+		}
+		if err := rows.Scan(fields...); err != nil {
 			return nil, err
 		}
 		rule.Host = strings.TrimSpace(rule.Host)

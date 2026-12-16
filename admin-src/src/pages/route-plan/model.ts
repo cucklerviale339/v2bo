@@ -1,7 +1,10 @@
-export type Source = 'default' | 'group' | 'insider' | 'extra' | 'unknown';
+export type Source = 'default' | 'group' | 'feedback' | 'insider' | 'extra' | 'unknown';
 export type Health = 'healthy' | 'unknown' | 'unhealthy';
 export type Policy = 'smart' | 'failover' | 'fixed';
-export type MemberFilter = '' | 'default' | 'expected' | 'covered' | 'hidden' | 'inactive' | 'actual' | 'unknown';
+export type PromotionPolicy = 'paused' | 'observation' | 'all' | 'inherit';
+export type StageRole = 'stable' | 'whitelist';
+export const stageLabels:Record<StageRole,string>={stable:'稳定组',whitelist:'老实人组'};
+export type MemberFilter = '' | 'default' | 'expected' | 'covered' | 'insider' | 'feedback' | 'hidden' | 'inactive' | 'actual' | 'unknown';
 export type Bucket = 'changed' | 'same' | 'later' | 'conflict' | 'skipped';
 export type GroupTab = 'main' | 'empty' | 'attention' | 'vacant';
 export interface RoutingState {
@@ -9,6 +12,8 @@ export interface RoutingState {
   at: number;
   snapshot: number;
   auto_enabled: boolean;
+  promotion_paused?: boolean;
+  promotion_observation_only?: boolean;
 }
 export interface Scope {
   id: number;
@@ -18,10 +23,15 @@ export interface Scope {
   assigned: number;
   expected: number;
   receive_group: number;
+  promotion_paused?: boolean;
   enabled: boolean;
 }
 export interface Group {
+  manual_only?:boolean;
+  defaults?:number;
   auto_status?:string;
+  roster_frozen?:boolean;
+  promotion_reason?:string;
   id: number;
   address: number;
   name: string;
@@ -36,6 +46,7 @@ export interface Group {
   expected: number;
   actual: number;
   covered: number;
+  feedback_covered?: number;
   inactive: number;
   hidden: number;
   unknown: number;
@@ -86,6 +97,7 @@ export interface AddressReference {
   nodes: number;
 }
 export interface ManagedNode {
+  rate?: string;
   key: string;
   name: string;
   address: number;
@@ -94,6 +106,10 @@ export interface ManagedNode {
   independent: boolean;
   port: string;
 }
+export function nodeRate(node:Pick<ManagedNode,'rate'>) {
+  const rate=String(node.rate??'').trim();
+  return !rate?'未提供倍率':/^\d+(?:\.\d+)?$/.test(rate)?rate+'×':rate;
+}
 export const probeCarriers=['电信','联通','移动','其他',''] as const;
 export interface ProbeCarrier {
   id:number;
@@ -101,13 +117,14 @@ export interface ProbeCarrier {
   carrier:typeof probeCarriers[number];
 }
 export interface Board extends RoutingState {
-  breakdown?:{valid:number;covered:number;expected:number;defaults:number;unknown:number;hidden:number};
+  breakdown?:{valid:number;covered:number;feedback_covered?:number;expected:number;defaults:number;unknown:number;hidden:number};
   carriers?:ProbeCarrier[];
   complete: boolean;
   since: number;
   address: number;
   scopes: Scope[];
   groups: Group[];
+  feedback?: Group[];
   changes: Change[];
   events: Change[];
   references: AddressReference[];
@@ -133,6 +150,7 @@ export interface Receipt extends Pick<Decision,'host'|'node'|'group'|'address'|'
   last_at:number;
 }
 export interface Member {
+  conditional?: boolean;
   restricted_by?:number[];
   downloadable?:boolean;
   id: number;
@@ -142,6 +160,8 @@ export interface Member {
   valid: boolean;
   routes: Decision[];
   under_routes?: Decision[];
+  base_routes?: Decision[];
+  feedback_group?: number;
   receipts?: Receipt[];
   reason: string;
   actual: number;
@@ -214,6 +234,7 @@ export interface Preview {
   items: Impact[];
 }
 export interface Insider {
+  exclude_independent?: boolean;
   id?: number;
   name: string;
   host: string;
@@ -257,6 +278,12 @@ export const actionLabels = {
   serverDelete:'删除节点',
   serverCopy:'复制节点',
   promote:'阶段晋级',
+  stageMove:'人工调整阶段',
+  stageCreate:'新建阶段组',
+  promotion:'自动晋级设置',
+  feedbackCreate:'新建反馈组',
+  feedbackAdd:'加入反馈组',
+  feedbackRemove:'退出反馈组',
 };
 export type Action = keyof typeof actionLabels;
 export interface Command {
@@ -269,7 +296,7 @@ export interface Command {
   nodes?: string[];
   name?: string;
   host?: string;
-  policy?: Policy;
+  policy?: Policy | PromotionPolicy | StageRole;
   note?: string;
   hours?: number;
   event?: number;
@@ -284,14 +311,29 @@ export type ChangeDetails = {change: Change;items:Impact[];node_sets?:string[][]
 export const policyLabels: Record<Policy,string> = {
   smart: '自动处理', failover: '仅保通', fixed: '固定不动',
 };
+export const promotionLabels: Record<PromotionPolicy,string> = {
+  paused:'暂停自动晋级', observation:'仅未冻结的普通观察组', all:'所有符合条件的组', inherit:'跟随全站',
+};
+export function sitePromotion(state:RoutingState):PromotionPolicy {
+  return state.promotion_paused?'paused':state.promotion_observation_only?'observation':'all';
+}
 export const sourceLabels: Record<Source,string> = {
-  group:'成员分组', default:'节点默认', insider:'内鬼管理', extra:'额外节点', unknown:'未能判定',
+  group:'成员分组', feedback:'全站反馈', default:'节点默认', insider:'内鬼管理', extra:'额外节点', unknown:'未能判定',
 };
 export const healthLabels: Record<Health,string> = {healthy:'正常', unknown:'健康未知', unhealthy:'异常'};
 export const filterLabels: Record<MemberFilter,string> = {
   '':'全部', expected:'分组下发', default:'节点默认', inactive:'订阅无效', hidden:'无可见节点',
-  covered:'全局覆盖', unknown:'未能判定', actual:'实际响应',
+  covered:'全局覆盖', insider:'内鬼覆盖', feedback:'反馈覆盖', unknown:'未能判定', actual:'实际响应',
 };
+// Total coverage is still supplied for older clients. Display the two
+// disjoint winning actions, never add feedback to that total a second time.
+export function coverageRows(value?:{covered:number;feedback_covered?:number}):[MemberFilter,string,number][] {
+  const total=value?.covered??0;
+  const feedback=value?.feedback_covered;
+  if(feedback==null || !Number.isSafeInteger(feedback) || feedback<0 || feedback>total)
+    return [['covered',filterLabels.covered,total]];
+  return [['insider',filterLabels.insider,total-feedback],['feedback',filterLabels.feedback,feedback]];
+}
 export const bucketLabels: Record<Bucket,string> = {
   changed:'现在改变', same:'只改归属', later:'以后影响', conflict:'待处理', skipped:'已跳过',
 };
@@ -301,14 +343,16 @@ export const actionName = (key:string) => Object.prototype.hasOwnProperty.call(a
   ? actionLabels[key as Action] : key;
 export const groupName = (group:Pick<Group,'id'|'name'>) => '#' + group.id + ' ' + (group.name || '未命名');
 export const scopeName = (id:number,scopes:Scope[]) => (id && scopes.find(g=>g.id===id)?.name) || (id ? '#' + id : '未绑定');
-export const memberKind = (g:Group) => {
-  if (g.role === 'stable') return '稳定组';
-  if (g.role === 'whitelist') return '白名单';
+export const memberKind = (g:Pick<Group,'role'|'kind'>) => {
+  if (g.role === 'stable') return stageLabels.stable;
+  if (g.role === 'whitelist') return stageLabels.whitelist;
+  if (g.role === 'feedback') return '手动反馈组';
   if (g.role === 'review') return '复核中';
   return ({candidate:'待观察', observation:'观察中', confirmed:'已确认', recent:'近期接收'} as Record<string,string>)[g.kind] || '普通组';
 };
 export const describeSource = (route:Pick<Decision,'group'|'source'|'rule'>) => {
   if (route.source === 'group' && route.group) return '分组 #' + route.group;
+  if (route.source === 'feedback' && route.group) return '反馈组 #' + route.group;
   if (route.source === 'insider' && route.rule) return '内鬼规则 #' + route.rule;
   if (route.source === 'extra' && route.rule) return '额外节点 · 规则 #' + route.rule;
   return sourceLabels[route.source] || '未能判定';
@@ -316,8 +360,15 @@ export const describeSource = (route:Pick<Decision,'group'|'source'|'rule'>) => 
 export function canReceive(g:Group) {
   return g.active && !g.review_at && !g.temporary_host && g.role==='ordinary' && g.kind!=='confirmed';
 }
+export function stageTargets(groups:Group[],source?:Group) {
+  const available=(g:Group)=>g.active && !g.review_at && !g.temporary_host && g.kind!=='confirmed';
+  if(!source || !available(source) || source.address<=0 || source.role==='feedback' || source.role==='review')return [];
+  return groups.filter(g=>g.id!==source.id && g.address===source.address && available(g) &&
+    (g.role==='stable' || g.role==='whitelist'));
+}
 export function mergeProblem(groups:Group[]) {
   if(groups.length<2)return '请选择至少两个组';
+  if(groups.some(g=>g.role==='feedback'))return '手动反馈组不参与合并';
   if(groups.some(g=>!g.active || g.review_at || g.temporary_host))return '归档或维护中的组不能合并';
   if(groups.some(g=>g.kind==='confirmed'))return '确认名单不能直接合并';
   if(groups.some(g=>g.address!==groups[0].address))return '仅能合并同一节点范围内的组';
@@ -331,8 +382,10 @@ export function relevantEvent(e:Change) {
 export function isGroupChange(row:Change,group:Group) {
   return row.address===group.address && (row.group===group.id || !!row.source_groups?.includes(group.id)) && !row.action.startsWith('insider');
 }
-export function emptyGroupProblem(g:Group,board:Pick<Board,'scopes'|'address'|'events'>) {
-  if(g.address!==board.address || !board.scopes.some(s=>s.id===g.address))return '该组不在当前可操作范围内';
+export function emptyGroupProblem(g:Group,board:Pick<Board,'scopes'|'address'|'events'|'feedback'>) {
+  if(g.address===0 || g.role==='feedback'){
+    if(g.address!==0 || g.role!=='feedback' || !board.feedback?.some(f=>f.address===0 && f.role==='feedback' && f.id===g.id))return '请在全站反馈中核对该组';
+  } else if(g.address!==board.address || !board.scopes.some(s=>s.id===g.address))return '该组不在当前可操作范围内';
   if(g.total!==0)return '仅可删除在册成员为零的组';
   if(g.review_at || g.temporary_host)return '请先结束维护或复核临时入口';
   if(board.scopes.some(s=>s.id===g.address && s.receive_group===g.id))return '请先在范围设置中更换新用户接收组';
@@ -376,7 +429,7 @@ export function matchesGroup(group:Group,q:string) {
   const id=numericSearch(q);
   if(id) return group.id===id;
   const needle=q.trim().toLowerCase();
-  return !needle || [group.name, group.normal_host, group.host, group.temporary_host]
+  return !needle || [group.name, group.normal_host, group.host, group.temporary_host, memberKind(group), group.roster_frozen?'名单冻结':'']
     .some(value=>value && value.toLowerCase().includes(needle));
 }
 export function matchingOrigins(group:Group,id:number) {
@@ -400,13 +453,14 @@ export function addressSummaryQuery(host:string):MemberQuery {
   return {address:0,host,valid:1,hours:24,size:1};
 }
 export const selectionLimit=50000;
+export const feedbackLimit=20000;
 
 export type SelectionResult={ids:number[];missing:string[];assigned:number};
 
-// The exact-match endpoint only understands a node scope and optional validity.
+// Exact matches use either a single node scope or the explicit feedback flag, plus optional validity.
 // Never silently drop a visible group, source, search or history restriction.
-export function canPasteSelection(query:MemberQuery) {
-  return Number.isSafeInteger(query.address) && query.address>0 && !query.group && !query.user &&
+export function canPasteSelection(query:MemberQuery,feedback=false) {
+  return Number.isSafeInteger(query.address) && (feedback?query.address===0:query.address>0) && !query.group && !query.user &&
     !query.source && !query.rule && !query.host && !query.filter && !query.q &&
     query.ua===undefined && !query.unbound && !query.all && (query.valid===undefined||query.valid===1);
 }
@@ -472,7 +526,7 @@ export function commandResponse(value:Preview,command:Command,confirming:boolean
   if(command.action==='deleteEmpty' && !blocked.length){
     const rows=value.deleted_groups;
     const ids=normalizedIDs(command.groups||[]);
-    if(!ids.length || !command.address || value.address!==command.address || items.length || !Array.isArray(rows) ||
+    if(!ids.length || !Number.isSafeInteger(command.address) || command.address<0 || value.address!==command.address || items.length || !Array.isArray(rows) ||
         ids.length!==rows.length || ids.length!==command.groups.length ||
         rows.some(row=>!row || row.address!==command.address || typeof row.name!=='string' || typeof row.host!=='string') ||
         normalizedIDs(rows.map(row=>row.id)).join(',')!==ids.join(','))
@@ -510,6 +564,9 @@ export function canonicalRoute(path:string,enabled:boolean) {
   if(host) return '/server/manage?host='+encodeURIComponent(host);
   return groupRoute(numericSearch(params.get('address')||''),id);
 }
+export function feedbackRoute(id?:number) {
+  return '/dns-failover?tab=groups&feedback='+(id||'all');
+}
 export function groupRoute(address?:number,id?:number) {
   const p=new URLSearchParams({tab:'groups'});
   if(address) p.set('address',String(address));
@@ -527,6 +584,7 @@ export function normalizeInsider(raw:Partial<Insider>,mode:'host'|'replace'|'app
   if(!String(raw.name||'').trim()) throw new Error('请填写规则名称');
   if(ids.length+ranges.length>5000)throw new Error('指定用户和 ID 范围合计不能超过 5000 项');
   const result:Insider={
+    ...(typeof raw.exclude_independent==='boolean'?{exclude_independent:raw.exclude_independent}:{}),
     ...(raw.id ? {id:raw.id} : {}),name:(raw.name||'').trim(),host,
     enabled:raw.enabled?1:0,match_user_ids:ids,match_user_id_ranges:ranges,
     extra_nodes,extra_nodes_position:mode==='replace'?'replace':'before',
