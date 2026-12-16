@@ -11,7 +11,7 @@ type PaymentFormField = {
   options?: Array<{ label: string; value: string }>;
 };
 
-export default function PaymentPage() {
+export default function PaymentPage({ readOnly = false }: { readOnly?: boolean } = {}) {
   const [rows, setRows] = useState<any[]>([]);
   const [methods, setMethods] = useState<string[]>([]);
   const [gatewayForm, setGatewayForm] = useState<Record<string, PaymentFormField>>({});
@@ -110,7 +110,7 @@ export default function PaymentPage() {
 
   const columns: any[] = [
     { title: 'ID', dataIndex: 'id', width: 90, render: (id: any) => <><MenuOutlined className="drag-handle" /> {id}</> },
-    { title: '启用', dataIndex: 'enable', width: 90, render: (value: any, row: any) => <Switch size="small" checked={!!Number(value)} onChange={() => toggle(row)} /> },
+    { title: '启用', dataIndex: 'enable', width: 90, render: (value: any, row: any) => <Switch size="small" disabled={readOnly} checked={!!Number(value)} onChange={() => toggle(row)} /> },
     { title: '显示名称', dataIndex: 'name', width: 180 },
     { title: '支付接口', dataIndex: 'payment', width: 160 },
     { title: <span>通知地址 <Tooltip title="支付网关将会把数据通知到本地址，请通过防火墙放行本地址。"><QuestionCircleOutlined /></Tooltip></span>, dataIndex: 'notify_url', width: 420, ellipsis: true },
@@ -125,8 +125,8 @@ export default function PaymentPage() {
     <Spin spinning={loading}>
       <div className="block block-rounded">
         <div className="bg-white">
-          <div className="forest-table-action"><Button icon={<PlusOutlined />} onClick={() => openEdit({})}>添加支付方式</Button></div>
-          <Table className="forest-table" tableLayout="auto" rowKey="id" dataSource={rows} columns={columns} pagination={false} scroll={{ x: 1300 }} />
+          {!readOnly && <div className="forest-table-action"><Button icon={<PlusOutlined />} onClick={() => openEdit({})}>添加支付方式</Button></div>}
+          <Table className="forest-table" tableLayout="auto" rowKey="id" dataSource={rows} columns={readOnly ? columns.filter(c=>c.dataIndex!=='action') : columns} pagination={false} scroll={{ x: 1300 }} />
         </div>
       </div>
     </Spin>

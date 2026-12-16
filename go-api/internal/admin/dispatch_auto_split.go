@@ -87,6 +87,9 @@ func readDispatchAutoSplitSettings(ctx context.Context, q interface {
 }
 func (s *DBService) GetDispatchAutoSplit(ctx context.Context) (DispatchAutoSplitView, error) {
 	out := DispatchAutoSplitView{Operations: []DispatchAutoSplitOperation{}}
+	if err := s.guardLegacyRoute(ctx); err != nil {
+		return out, err
+	}
 	if err := s.ensureDispatchAutoSplitSchema(ctx); err != nil {
 		return out, err
 	}
@@ -125,6 +128,9 @@ func (s *DBService) SaveDispatchAutoSplit(ctx context.Context, v DispatchAutoSpl
 	if v.EntryWindowMinutes < 1 || v.EntryWindowMinutes > 10080 || v.GlobalWindowMinutes < 1 || v.GlobalWindowMinutes > 10080 || v.GlobalMax < 1 || v.GlobalMax > 100 {
 		return fmt.Errorf("%w: 频率窗口为 1–10080 分钟，全局次数为 1–100", ErrDNSProbeInvalidRequest)
 	}
+	if err := s.guardLegacyRoute(ctx); err != nil {
+		return err
+	}
 	if err := s.ensureDispatchAutoSplitSchema(ctx); err != nil {
 		return err
 	}
@@ -134,6 +140,15 @@ func (s *DBService) SaveDispatchAutoSplit(ctx context.Context, v DispatchAutoSpl
 		return err
 	}
 	defer tx.Rollback()
+	if _, err = readDispatchAutoSplitSettings(ctx, tx, true); err != nil {
+		return err
+	}
+	if _, err = tx.ExecContext(ctx, `SELECT pg_advisory_xact_lock(7642309023)`); err != nil {
+		return err
+	}
+	if err = requireLegacyDispatch(ctx, tx); err != nil {
+		return err
+	}
 	_, err = tx.ExecContext(ctx, `UPDATE v2_dispatch_auto_split_settings SET enabled=$1,entry_window_minutes=$2,global_window_minutes=$3,global_max=$4,armed_at=$5 WHERE id=1`, v.Enabled, v.EntryWindowMinutes, v.GlobalWindowMinutes, v.GlobalMax, time.Now().Unix())
 	if err != nil {
 		return err
@@ -284,6 +299,12 @@ func (s *DBService) runDispatchAutoSplitCycle(ctx context.Context) error {
 	return err
 }
 func (s *DBService) dispatchAutoSplitCycle(ctx context.Context) error {
+	if err := s.ensureNodeAddressSchema(ctx); err != nil {
+		return err
+	}
+	if routed, err := routeLifecycleActive(ctx, s.db); err != nil || routed {
+		return err
+	}
 	if err := s.ensureDispatchAutoSplitSchema(ctx); err != nil {
 		return err
 	}
@@ -297,10 +318,9 @@ func (s *DBService) dispatchAutoSplitCycle(ctx context.Context) error {
 	if err = s.ensureDispatchHistorySchema(ctx); err != nil {
 		return err
 	}
-	if err = s.ensureNodeAddressSchema(ctx); err != nil {
-		return err
-	}
-	if _, err = s.db.ExecContext(ctx, `UPDATE v2_dispatch_auto_split_operation o SET status='cancelled',reason='入口恢复、监控变更或探针证据已失效，取消等待',updated_at=$1 WHERE o.status='waiting' AND NOT EXISTS(SELECT 1 FROM v2_dispatch_monitor m JOIN v2_dispatch_monitor_probe b ON b.monitor_id=m.id AND b.probe_id=o.probe_id JOIN v2_dns_probe p ON p.id=b.probe_id JOIN v2_dispatch_monitor_state st ON st.monitor_id=m.id AND st.probe_id=b.probe_id WHERE m.id=o.monitor_id AND m.enabled AND NOT m.deleted AND m.version=o.version AND st.version=m.version AND b.run_id=o.run_id AND p.enabled=1 AND p.last_heartbeat_at>=$1-90 AND NOT st.success AND st.error='timeout' AND st.reported_at>=$1-GREATEST(90,2*(m.check_interval_sec+(m.tcp_timeout_ms+999)/1000)))`, time.Now().Unix()); err != nil {
+	if _, err = s.db.ExecContext(ctx, `UPDATE v2_dispatch_auto_split_operation o SET status='cancelled',reason='入口恢复、监控变更或探针证据已失效，取消等待',updated_at=$1
+ WHERE o.status='waiting' AND EXISTS(SELECT FROM v2_entry_routing WHERE id=1 AND NOT enabled FOR SHARE)
+ AND NOT EXISTS(SELECT 1 FROM v2_dispatch_monitor m JOIN v2_dispatch_monitor_probe b ON b.monitor_id=m.id AND b.probe_id=o.probe_id JOIN v2_dns_probe p ON p.id=b.probe_id JOIN v2_dispatch_monitor_state st ON st.monitor_id=m.id AND st.probe_id=b.probe_id WHERE m.id=o.monitor_id AND m.enabled AND NOT m.deleted AND m.version=o.version AND st.version=m.version AND b.run_id=o.run_id AND p.enabled=1 AND p.last_heartbeat_at>=$1-90 AND NOT st.success AND st.error='timeout' AND st.reported_at>=$1-GREATEST(90,2*(m.check_interval_sec+(m.tcp_timeout_ms+999)/1000)))`, time.Now().Unix()); err != nil {
 		return err
 	}
 	candidates, err := dispatchSplitStates(ctx, s.db)
@@ -344,12 +364,15 @@ func (s *DBService) processDispatchAutoSplit(ctx context.Context, c dispatchSpli
 	if _, err = tx.ExecContext(ctx, `SET LOCAL lock_timeout='500ms'; SET LOCAL statement_timeout='3s'`); err != nil {
 		return false, err
 	}
-	settings, err := readDispatchAutoSplitSettings(ctx, tx, true)
-	if err != nil || !settings.Enabled {
-		return false, err
-	}
 	var locked bool
 	if err = tx.QueryRowContext(ctx, `SELECT pg_try_advisory_xact_lock(7642309023)`).Scan(&locked); err != nil || !locked {
+		return false, err
+	}
+	if routed, err := routeLifecycleActive(ctx, tx); err != nil || routed {
+		return false, err
+	}
+	settings, err := readDispatchAutoSplitSettings(ctx, tx, true)
+	if err != nil || !settings.Enabled {
 		return false, err
 	}
 	entries, err := usersvc.DispatchEntriesFrom(ctx, tx)

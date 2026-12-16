@@ -94,6 +94,16 @@ func TestDBServiceListClientEntryGroupsIncludesMembersAndIPs(t *testing.T) {
 	}
 }
 
+func expectClientEntryMutation(mock sqlmock.Sqlmock, active bool) {
+	mock.ExpectBegin()
+	mock.ExpectQuery(`SELECT enabled FROM v2_entry_routing WHERE id=1 FOR SHARE`).
+		WillReturnRows(sqlmock.NewRows([]string{"enabled"}).AddRow(active))
+	if active {
+		mock.ExpectQuery(`SELECT pg_try_advisory_xact_lock`).
+			WillReturnRows(sqlmock.NewRows([]string{"locked"}).AddRow(true))
+	}
+}
+
 func TestDBServiceSaveClientEntryGroupCreatesMembersAndIPs(t *testing.T) {
 	db, mock, err := sqlmock.New()
 	if err != nil {
@@ -101,12 +111,12 @@ func TestDBServiceSaveClientEntryGroupCreatesMembersAndIPs(t *testing.T) {
 	}
 	defer db.Close()
 
-	service := &DBService{db: db}
+	service := &DBService{db: db, nodeAddressSchemaOK: true}
 	sortA := int64(1)
 	sortB := int64(2)
 
 	expectEnsureClientEntrySchema(mock)
-	mock.ExpectBegin()
+	expectClientEntryMutation(mock, false)
 	mock.ExpectQuery(`INSERT INTO v2_client_entry_group \(code, name, display_name, strategy, hide_member_nodes, "show", remote_enabled, remote_host, remote_ssh_port, remote_ssh_user, remote_ssh_password, remote_group_ref, remote_exclude_names, remote_refresh_sec, created_at, updated_at\)\s+VALUES \(\$1, \$2, \$3, \$4, \$5, \$6, \$7, \$8, \$9, \$10, \$11, \$12, \$13, \$14, \$15, \$16\)\s+RETURNING id`).
 		WithArgs("asia", "Asia", "Asia Entry", "ordered-fallback", int64(1), int64(1), int64(1), "192.0.2.10", int64(2222), "root", "secret", "专线直出 (#15)", `["alice","bob"]`, int64(300), sqlmock.AnyArg(), sqlmock.AnyArg()).
 		WillReturnRows(sqlmock.NewRows([]string{"id"}).AddRow(int64(7)))
@@ -169,12 +179,12 @@ func TestDBServiceSaveClientEntryGroupReplacesMembersAndIPs(t *testing.T) {
 	}
 	defer db.Close()
 
-	service := &DBService{db: db}
+	service := &DBService{db: db, nodeAddressSchemaOK: true}
 	id := int64(7)
 	sortA := int64(1)
 
 	expectEnsureClientEntrySchema(mock)
-	mock.ExpectBegin()
+	expectClientEntryMutation(mock, false)
 	mock.ExpectExec(`UPDATE v2_client_entry_group\s+SET code = \$2,\s+name = \$3,\s+display_name = \$4,\s+strategy = \$5,\s+hide_member_nodes = \$6,\s+"show" = \$7,\s+remote_enabled = \$8,\s+remote_host = \$9,\s+remote_ssh_port = \$10,\s+remote_ssh_user = \$11,\s+remote_ssh_password = \$12,\s+remote_group_ref = \$13,\s+remote_exclude_names = \$14,\s+remote_refresh_sec = \$15,\s+updated_at = \$16\s+WHERE id = \$1`).
 		WithArgs(id, "asia", "Asia", "Asia Entry", "ordered-fallback", int64(0), int64(1), int64(0), "", int64(0), "", "", "", `[]`, int64(300), sqlmock.AnyArg()).
 		WillReturnResult(sqlmock.NewResult(0, 1))
@@ -258,9 +268,9 @@ func TestDBServiceSaveClientEntryGroupAcceptsDomainEntries(t *testing.T) {
 	}
 	defer db.Close()
 
-	service := &DBService{db: db}
+	service := &DBService{db: db, nodeAddressSchemaOK: true}
 	expectEnsureClientEntrySchema(mock)
-	mock.ExpectBegin()
+	expectClientEntryMutation(mock, false)
 	mock.ExpectQuery(`INSERT INTO v2_client_entry_group \(code, name, display_name, strategy, hide_member_nodes, "show", remote_enabled, remote_host, remote_ssh_port, remote_ssh_user, remote_ssh_password, remote_group_ref, remote_exclude_names, remote_refresh_sec, created_at, updated_at\)\s+VALUES \(\$1, \$2, \$3, \$4, \$5, \$6, \$7, \$8, \$9, \$10, \$11, \$12, \$13, \$14, \$15, \$16\)\s+RETURNING id`).
 		WithArgs("asia", "Asia", "Asia Entry", "ordered-fallback", int64(0), int64(1), int64(0), "", int64(0), "", "", "", `[]`, int64(300), sqlmock.AnyArg(), sqlmock.AnyArg()).
 		WillReturnRows(sqlmock.NewRows([]string{"id"}).AddRow(int64(7)))

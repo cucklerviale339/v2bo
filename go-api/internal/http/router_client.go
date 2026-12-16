@@ -46,6 +46,7 @@ func handleClientAppGetVersion(w http.ResponseWriter, r *http.Request, cfg confi
 }
 
 func handleClientAppGetConfig(w http.ResponseWriter, r *http.Request, cfg config.Config, service usersvc.Service) bool {
+	disableResponseCache(w)
 	userID, ok := authenticateClientUser(w, r, service)
 	if !ok {
 		return true
@@ -57,15 +58,20 @@ func handleClientAppGetConfig(w http.ResponseWriter, r *http.Request, cfg config
 		return true
 	}
 
+	r = r.WithContext(usersvc.WithAddressTrace(r.Context()))
 	servers, err := service.Servers(r.Context(), userID, strings.TrimSpace(r.UserAgent()))
 	if err != nil {
 		writeJSON(w, http.StatusInternalServerError, map[string]any{"message": err.Error()})
 		return true
 	}
 
-	body, err := buildClashStandardProfile(cfg, "custom.app.clash.yaml", "app.clash.yaml", subscribe.UUID, servers)
+	if rejectUnavailableSubscription(w, r, "clash", subscribe.UUID, servers) {
+		return true
+	}
+	_, replace := usersvc.ScopedRouteTrace(r.Context())
+	body, err := buildClashStandardProfile(cfg, "custom.app.clash.yaml", "app.clash.yaml", subscribe.UUID, servers, replace)
 	if err != nil {
-		writeJSON(w, http.StatusInternalServerError, map[string]any{"message": err.Error()})
+		writeProfileError(w, err)
 		return true
 	}
 
@@ -78,6 +84,7 @@ func handleClientAppGetConfig(w http.ResponseWriter, r *http.Request, cfg config
 }
 
 func handleClientSubscribe(w http.ResponseWriter, r *http.Request, cfg config.Config, service usersvc.Service) bool {
+	disableResponseCache(w)
 	r = withClientSubscribePathToken(cfg, r)
 	r = withRecoveredClientSubscribeQuery(r)
 	userID, ok := authenticateClientUser(w, r, service)
@@ -91,6 +98,7 @@ func handleClientSubscribe(w http.ResponseWriter, r *http.Request, cfg config.Co
 		return true
 	}
 
+	r = r.WithContext(usersvc.WithAddressTrace(r.Context()))
 	servers, err := service.Servers(r.Context(), userID, strings.TrimSpace(r.UserAgent()))
 	if err != nil {
 		writeJSON(w, http.StatusInternalServerError, map[string]any{"message": err.Error()})
@@ -103,6 +111,17 @@ func handleClientSubscribe(w http.ResponseWriter, r *http.Request, cfg config.Co
 	}
 
 	flag := clientSubscribeFlag(r)
+	if isShadowrocketModuleSubscribeFlag(flag) {
+		writeSubscribeMetadataHeaders(w, cfg, subscribe)
+		writeSubscribeDownloadHeadersWithExtension(w, cfg, ".module")
+		w.Header().Set("Content-Type", "text/plain; charset=utf-8")
+		writePlainText(w, http.StatusOK, buildShadowrocketDoHModule(cfg))
+		return true
+	}
+	if rejectUnavailableSubscription(w, r, flag, subscribe.UUID, servers) {
+		return true
+	}
+	_, replace := usersvc.ScopedRouteTrace(r.Context())
 	w, finishDelivery := trackDispatchDelivery(w, r, service, userID, servers)
 	defer finishDelivery()
 	servers = prependLegacySubscribeInfoServers(cfg, flag, subscribe, servers)
@@ -112,9 +131,9 @@ func handleClientSubscribe(w http.ResponseWriter, r *http.Request, cfg config.Co
 	if isSingboxSubscribeFlag(flag) {
 		writeSubscribeDownloadHeadersWithExtension(w, cfg, ".json")
 		customFile, defaultFile := singBoxTemplateFiles(flag)
-		body, err := buildSingBoxProfile(cfg, customFile, defaultFile, subscribe.UUID, servers)
+		body, err := buildSingBoxProfile(cfg, customFile, defaultFile, subscribe.UUID, servers, replace)
 		if err != nil {
-			writeJSON(w, http.StatusInternalServerError, map[string]any{"message": err.Error()})
+			writeProfileError(w, err)
 			return true
 		}
 		w.Header().Set("Content-Type", "application/json; charset=utf-8")
@@ -134,9 +153,9 @@ func handleClientSubscribe(w http.ResponseWriter, r *http.Request, cfg config.Co
 			customFile = "custom.surfboard.conf"
 			defaultFile = "default.surfboard.conf"
 		}
-		body, err := buildSurgeProfile(cfg, customFile, defaultFile, subscribeURL, subscribeDomain, subscribe, subscribe.UUID, servers, isSurfboard)
+		body, err := buildSurgeProfile(cfg, customFile, defaultFile, subscribeURL, subscribeDomain, subscribe, subscribe.UUID, servers, isSurfboard, replace)
 		if err != nil {
-			writeJSON(w, http.StatusInternalServerError, map[string]any{"message": err.Error()})
+			writeProfileError(w, err)
 			return true
 		}
 		writePlainText(w, http.StatusOK, body)
@@ -146,9 +165,9 @@ func handleClientSubscribe(w http.ResponseWriter, r *http.Request, cfg config.Co
 	if isClashLikeSubscribeFlag(flag) {
 		writeSubscribeDownloadHeaders(w, cfg)
 		customFile, defaultFile := clashLikeTemplateFiles(flag)
-		body, err := buildClashStandardProfile(cfg, customFile, defaultFile, subscribe.UUID, servers)
+		body, err := buildClashStandardProfile(cfg, customFile, defaultFile, subscribe.UUID, servers, replace)
 		if err != nil {
-			writeJSON(w, http.StatusInternalServerError, map[string]any{"message": err.Error()})
+			writeProfileError(w, err)
 			return true
 		}
 		w.Header().Set("Content-Type", "text/yaml; charset=utf-8")
@@ -187,13 +206,6 @@ func handleClientSubscribe(w http.ResponseWriter, r *http.Request, cfg config.Co
 
 	if isSagerNetSubscribeFlag(flag) {
 		writePlainText(w, http.StatusOK, buildSagerNetPayload(subscribe.UUID, servers))
-		return true
-	}
-
-	if isShadowrocketModuleSubscribeFlag(flag) {
-		writeSubscribeDownloadHeadersWithExtension(w, cfg, ".module")
-		w.Header().Set("Content-Type", "text/plain; charset=utf-8")
-		writePlainText(w, http.StatusOK, buildShadowrocketDoHModule(cfg))
 		return true
 	}
 

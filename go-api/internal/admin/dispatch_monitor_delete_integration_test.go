@@ -28,6 +28,14 @@ type dispatchDeleteIntegration struct {
 
 func newDispatchDeleteIntegration(t *testing.T) *dispatchDeleteIntegration {
 	t.Helper()
+	return newDispatchInstallerFixture(t, true)
+}
+
+// An unupgraded fixture starts at exactly the installer schema. Migration
+// tests must not create a current schema and then try to undo its foreign
+// keys, triggers and extra columns by dropping a list of selected tables.
+func newDispatchInstallerFixture(t *testing.T, upgrade bool) *dispatchDeleteIntegration {
+	t.Helper()
 	dsn := os.Getenv("DNS_FAILOVER_TEST_DSN")
 	if dsn == "" {
 		t.Skip("DNS_FAILOVER_TEST_DSN not set")
@@ -69,8 +77,10 @@ func newDispatchDeleteIntegration(t *testing.T) *dispatchDeleteIntegration {
 		t.Fatal(err)
 	}
 	f.exec(string(installer))
-	if err := postgres.EnsureNodeAddressSchema(ctx, db); err != nil {
-		t.Fatal(err)
+	if upgrade {
+		if err := postgres.EnsureNodeAddressSchema(ctx, db); err != nil {
+			t.Fatal(err)
+		}
 	}
 	f.exec(`INSERT INTO v2_server_group(id,name,created_at,updated_at) VALUES(1,'delete regression',1,1);
 INSERT INTO v2_plan(id,group_id,transfer_enable,name,created_at,updated_at) VALUES(1,1,1000000,'delete plan',1,1);

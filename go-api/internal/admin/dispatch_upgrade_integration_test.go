@@ -137,9 +137,10 @@ INSERT INTO v2_runtime_kv(k,v,expire_at,created_at,updated_at) VALUES('legacy-co
 	if err := upgraded.InitializeDispatchMonitorSchema(ctx); err != nil {
 		t.Fatal(err)
 	}
-	var newTables int
-	if err := db.QueryRowContext(ctx, `SELECT count(*) FROM pg_tables WHERE schemaname=current_schema() AND tablename LIKE 'v2_dispatch_%'`).Scan(&newTables); err != nil || newTables != 24 {
-		t.Fatalf("auxiliary tables: %d %v", newTables, err)
+	var newTables, portTables int
+	if err := db.QueryRowContext(ctx, `SELECT count(*),count(*) FILTER(WHERE tablename IN('v2_dispatch_monitor_port','v2_dispatch_monitor_port_state'))
+	 FROM pg_tables WHERE schemaname=current_schema() AND tablename LIKE 'v2_dispatch_%'`).Scan(&newTables, &portTables); err != nil || newTables != 26 || portTables != 2 {
+		t.Fatalf("auxiliary tables: %d, additional port tables: %d, error: %v", newTables, portTables, err)
 	}
 	var versionedEvent, historyStatus bool
 	if err := db.QueryRowContext(ctx, `SELECT

@@ -7,7 +7,7 @@ import (
 
 func TestInvestigationOrdinaryHostFollowsTheMatchedNodeAddressGroup(t *testing.T) {
 	assignments := []InvestigationAssignment{
-		{OriginHost: "base.example", Host: "original.example", GroupID: 92, Generation: 7, OrdinaryAddressGroupID: 3, OrdinaryHost: "ordinary.example"},
+		{OriginHost: "base.example", Host: "original.example", GroupID: 92, Generation: 7, OrdinaryAddressGroupID: 3, OrdinaryHost: "ordinary.example", RootID: 11, RelationVersion: 4, OrdinaryRevision: 8},
 	}
 	for _, tc := range []struct {
 		binding int64
@@ -20,7 +20,7 @@ func TestInvestigationOrdinaryHostFollowsTheMatchedNodeAddressGroup(t *testing.T
 		{3, "other.example", "other.example"},
 	} {
 		origin := AddressGroupHost(tc.in)
-		item := map[string]any{"host": origin, "port": int64(23130)}
+		item := map[string]any{"host": origin, "port": int64(23130), "type": "vmess", "id": int64(12)}
 		applyInvestigationAssignment(item, assignments, tc.binding)
 		if tc.in == tc.out {
 			if item["host"] != origin {
@@ -28,9 +28,9 @@ func TestInvestigationOrdinaryHostFollowsTheMatchedNodeAddressGroup(t *testing.T
 			}
 			continue
 		}
-		want := InvestigationHost{Value: tc.out, GroupID: 92, Generation: 7}
+		want := InvestigationHost{Value: tc.out, GroupID: 92, Generation: 7, RootID: 11, OriginHost: "base.example", RelationVersion: 4, OrdinaryRevision: 8, AddressID: 3, Node: "vmess-12"}
 		if item["host"] != want || item["port"] != int64(23130) {
-			t.Fatalf("binding %d: got %v, want host %v with original port", tc.binding, item, want)
+			t.Fatalf("binding %d: got %#v, want host %#v with original port", tc.binding, item, want)
 		}
 	}
 }
@@ -40,9 +40,9 @@ func TestInvestigationWithoutOrdinaryEntryKeepsExistingPriority(t *testing.T) {
 		assignment := InvestigationAssignment{OriginHost: origin, Host: "group.example", GroupID: 5, Generation: 3}
 		item := map[string]any{"host": AddressGroupHost("base.example")}
 		applyInvestigationAssignment(item, []InvestigationAssignment{assignment}, 2)
-		want := InvestigationHost{Value: assignment.Host, GroupID: assignment.GroupID, Generation: assignment.Generation}
+		want := InvestigationHost{Value: assignment.Host, GroupID: assignment.GroupID, Generation: assignment.Generation, OriginHost: origin, AddressID: 2}
 		if item["host"] != want {
-			t.Fatalf("origin %q: got %v, want %v", origin, item["host"], want)
+			t.Fatalf("origin %q: got %#v, want %#v", origin, item["host"], want)
 		}
 	}
 }

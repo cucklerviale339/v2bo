@@ -165,9 +165,5 @@ func (s *DBService) DeleteInsiderRule(ctx context.Context, id int64) (bool, erro
 }
 
 func parseAdminStringList(raw string) []string {
-	var values []string
-	if json.Unmarshal([]byte(raw), &values) == nil {
-		return values
-	}
-	return []string{}
+	return parseServerStringList(raw)
 }

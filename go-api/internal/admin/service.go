@@ -223,6 +223,7 @@ type ServerRouteSaveRequest struct {
 }
 
 type NodeAddressRuleRecord struct {
+	ArchivedAt         int64    `json:"archived_at,omitempty"`
 	ID                 int64    `json:"id"`
 	GroupID            int64    `json:"group_id"`
 	Name               string   `json:"name"`
@@ -243,6 +244,7 @@ type NodeAddressBindingRecord struct {
 }
 
 type NodeAddressGroupRecord struct {
+	Revision    string                     `json:"revision,omitempty"`
 	FixedHost   string                     `json:"fixed_host,omitempty"`
 	ID          int64                      `json:"id"`
 	Name        string                     `json:"name"`
@@ -267,6 +269,7 @@ type NodeAddressRuleSaveRequest struct {
 }
 
 type NodeAddressGroupSaveRequest struct {
+	Revision    string
 	FixedHost   *string
 	ID          *int64
 	Name        string
@@ -487,6 +490,7 @@ type Service interface {
 }
 
 type DBService struct {
+	addressCache          addressCache
 	onlineGeo             ipgeo.Resolver
 	onlineLocationRefresh func(context.Context) error
 	dispatchCatalog       interface {

@@ -231,6 +231,9 @@ func (s *Service) captureActionTarget(ctx context.Context, tx *sql.Tx, spec acti
 		if p.Changes.Show != nil && *p.Changes.Show != 0 && *p.Changes.Show != 1 {
 			return nil, "", "", ErrValidation
 		}
+		if err := requireDirectNodeEdit(ctx, tx, nil); err != nil {
+			return nil, "", "", err
+		}
 		before, hash, err := loadNodeSnapshot(ctx, tx, p.NodeType, p.NodeID)
 		if err != nil {
 			return nil, "", "", err
@@ -472,6 +475,9 @@ func applyPanelAction(ctx context.Context, tx *sql.Tx, a Action) error {
 	table := nodeTables[p.NodeType]
 	if table == "" {
 		return ErrValidation
+	}
+	if err := requireDirectNodeEdit(ctx, tx, nil); err != nil {
+		return err
 	}
 	sets := []string{}
 	args := []any{p.NodeID}

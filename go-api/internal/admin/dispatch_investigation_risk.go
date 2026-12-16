@@ -85,6 +85,6 @@ AND e.kind='stage_corrected' AND e.payload->>'promotion_hold'='true')`
 // timer, and another branch's failure cannot release it.
 func investigationPromotionHeld(ctx context.Context, tx *sql.Tx, group int64) (bool, error) {
 	var held bool
-	err := tx.QueryRowContext(ctx, `SELECT EXISTS(SELECT 1 FROM v2_dispatch_investigation_member m WHERE m.group_id=$1 AND `+investigationPromotionHold+`)`, group).Scan(&held)
+	err := tx.QueryRowContext(ctx, `SELECT EXISTS(SELECT 1 FROM v2_entry_maintenance WHERE group_id=$1) OR EXISTS(SELECT 1 FROM v2_dispatch_investigation_member m WHERE m.group_id=$1 AND `+investigationPromotionHold+`)`, group).Scan(&held)
 	return held, err
 }

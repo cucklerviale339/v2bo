@@ -61,6 +61,16 @@ func decodeDispatchRiskPayload(kind string, raw json.RawMessage) (dispatchRiskPa
 			return payload, errors.New("unsupported risk event schema version")
 		}
 	}
+	// A newly discovered group without a source cannot move a watched
+	// member. Validate its roster, but keep it out of the second JSON pass.
+	if kind == "started" && envelope["source_group_ids"] == nil && envelope["merged_group_ids"] == nil {
+		if ids := envelope["user_ids"]; ids != nil {
+			if err := json.Unmarshal(ids, &payload.Users); err != nil {
+				return payload, err
+			}
+			delete(envelope, "user_ids")
+		}
+	}
 	selected := make(map[string]json.RawMessage)
 	for _, field := range bytes.Fields([]byte(dispatchRiskFields + fields)) {
 		key := string(field)

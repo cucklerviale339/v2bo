@@ -49,6 +49,10 @@ func main() {
 		if err := runResetTraffic(os.Args[2:]); err != nil {
 			exitWithErr(err)
 		}
+	case "migrate-routes":
+		if err := runMigrateRoutes(os.Args[2:]); err != nil {
+			exitWithErr(err)
+		}
 	case "migrate-config":
 		if err := runMigrateConfig(os.Args[2:]); err != nil {
 			exitWithErr(err)
@@ -743,6 +747,7 @@ func printUsage() {
   go run ./cmd/ops create-admin --admin-email=admin@example.com [--admin-password=xxx] [--dsn=...]
   go run ./cmd/ops seed-demo [--admin-email=admin@example.com] [--admin-password=xxx] [--dsn=...]
   go run ./cmd/ops reset-traffic [--dsn=...]
+  go run ./cmd/ops migrate-routes [--scope=ID] [--groups=27=1,14=2] [--rollback] [--confirm=REVIEWED_DIGEST]
   go run ./cmd/ops migrate-config [--legacy-root=...] [--target-root=...]
   go run ./cmd/ops migrate-mysql --source-env=../.env [--target-dsn=...] [--install-sql=...]
   go run ./cmd/ops inspect-merge-mysql --source-host=127.0.0.1 --source-port=3306 --source-database=legacy --source-username=root --source-password=xxx [--target-dsn=...]

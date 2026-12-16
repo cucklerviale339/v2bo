@@ -6,12 +6,15 @@ import (
 	"encoding/json"
 	"strconv"
 	"time"
+
+	usersvc "forest/go-api/internal/user"
 )
 
 type InvestigationRelease struct {
-	ID       int64    `json:"id"`
-	Revision int64    `json:"revision"`
-	UserIDs  []string `json:"user_ids"`
+	ID            int64    `json:"id"`
+	Revision      int64    `json:"revision"`
+	UserIDs       []string `json:"user_ids"`
+	EffectiveOnly bool     `json:"effective_only,omitempty"`
 }
 
 // Releasing global ownership restores the existing business selectors. It
@@ -29,6 +32,12 @@ func (s *DBService) ReleaseInvestigation(ctx context.Context, v InvestigationRel
 	}
 	defer tx.Rollback()
 	if err = acquireInvestigationLock(ctx, tx, true); err != nil {
+		return err
+	}
+	if err = requireLegacyDispatch(ctx, tx); err != nil {
+		return err
+	}
+	if err = requireEntryEditable(ctx, tx, v.ID); err != nil {
 		return err
 	}
 	groups, err := readInvestigationGroupsWhere(ctx, tx, `g.active AND g.id=$1 AND g.route_scope='global'`, v.ID)
@@ -58,6 +67,18 @@ func (s *DBService) ReleaseInvestigation(ctx context.Context, v InvestigationRel
 	if err = lockInvestigationAddresses(ctx, tx); err != nil {
 		return err
 	}
+	if v.EffectiveOnly {
+		asOf, _ := addressClock()
+		_, active, e := usersvc.InvestigationSubscriptionCounts(ctx, tx, asOf)
+		if e != nil {
+			return e
+		}
+		for _, id := range ids {
+			if !active[g.ID][id] {
+				return splitEditInvalid("所选成员已不由此组下发，请刷新后核对")
+			}
+		}
+	}
 	raw, _ := json.Marshal(ids)
 	now := time.Now().Unix()
 	if _, err = tx.ExecContext(ctx, `DELETE FROM v2_dispatch_global_member WHERE group_id=$1 AND user_id IN(SELECT value::bigint FROM jsonb_array_elements_text($2::jsonb))`, g.ID, string(raw)); err != nil {
@@ -79,6 +100,9 @@ func (s *DBService) ReleaseInvestigation(ctx context.Context, v InvestigationRel
 }
 
 func resetReleasedInvestigationBusinessGroups(ctx context.Context, tx *sql.Tx, userIDs string, now int64) error {
+	if err := requireNoBusinessHold(ctx, tx, userIDs); err != nil {
+		return err
+	}
 	_, err := tx.ExecContext(ctx, `UPDATE v2_dispatch_investigation_group
 		SET normal_since=0,normal_checkpoints='{}',epoch_at=$2,ready_at=0,generation=generation+1,revision=revision+1
 		WHERE route_scope='business' AND active AND id IN(SELECT group_id FROM v2_dispatch_investigation_member

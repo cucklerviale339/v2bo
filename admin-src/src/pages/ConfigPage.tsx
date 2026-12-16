@@ -345,7 +345,7 @@ function isSwitchField(fieldKey: string, value: any) {
   return /enable|status|force|verify|https|mode|register|expire|close/.test(String(fieldKey));
 }
 
-export default function ConfigPage() {
+export default function ConfigPage({ readOnly = false }: { readOnly?: boolean } = {}) {
   const [form] = Form.useForm();
   const [loading, setLoading] = useState(false);
   const [saving, setSaving] = useState(false);
@@ -377,7 +377,7 @@ export default function ConfigPage() {
       setData(d);
       setPlans(Array.isArray(planData) ? planData : []);
       form.setFieldsValue(flattenConfig(d));
-      loadTelegramStatus();
+      if (!readOnly) loadTelegramStatus();
     } catch (e: any) {
       message.error(e.message || '配置加载失败');
     } finally {
@@ -530,8 +530,8 @@ export default function ConfigPage() {
     <div className="content-heading">系统配置</div>
     <Card className="block-card">
       <Spin spinning={loading}>
-        <Form form={form} layout="vertical"><Tabs size="large" activeKey={activeGroup} onChange={setActiveGroup} items={tabItems} /></Form>
-        <div className="config-save-bar"><Button type="primary" loading={saving} onClick={save}>保存配置</Button></div>
+        <Form form={form} layout="vertical" disabled={readOnly}><Tabs size="large" activeKey={activeGroup} onChange={setActiveGroup} items={tabItems} /></Form>
+        {!readOnly && <div className="config-save-bar"><Button type="primary" loading={saving} onClick={save}>保存配置</Button></div>}
       </Spin>
     </Card>
   </div>;

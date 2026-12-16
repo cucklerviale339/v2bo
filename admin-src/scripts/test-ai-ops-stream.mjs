@@ -8,7 +8,7 @@ import {renderToStaticMarkup} from 'react-dom/server';
 import React from 'react';
 const require=createRequire(import.meta.url);
 const streamSource=await readFile(new URL('../src/pages/aiOpsStream.ts',import.meta.url),'utf8');
-const compiled=ts.transpileModule(streamSource.replace(/^import .*from '\.\.\/lib\/api';\n/,''),{compilerOptions:{module:ts.ModuleKind.ESNext,target:ts.ScriptTarget.ES2020}}).outputText;
+const compiled=ts.transpileModule(streamSource.replace(/^import .*from '\.\.\/lib\/api';\r?\n/,''),{compilerOptions:{module:ts.ModuleKind.ESNext,target:ts.ScriptTarget.ES2020}}).outputText;
 const {aiStreamParser}=await import(`data:text/javascript;base64,${Buffer.from(compiled).toString('base64')}`);
 const markdownSource=await readFile(new URL('../src/pages/AIOpsMarkdown.tsx',import.meta.url),'utf8');
 let markdownCompiled=ts.transpileModule(markdownSource,{compilerOptions:{module:ts.ModuleKind.ESNext,target:ts.ScriptTarget.ES2020,jsx:ts.JsxEmit.React}}).outputText;

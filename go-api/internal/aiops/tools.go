@@ -349,7 +349,7 @@ func safeAIError(e error) error {
 		code, message := panelOperationErrorText(panelError)
 		return &PanelOperationError{Status: panelError.Status, Code: code, Message: message, NotExecuted: panelError.NotExecuted && panelOperationNotExecutedCode(code)}
 	}
-	for _, v := range []error{ErrForbidden, ErrValidation, ErrConflict, ErrNotFound, ErrBusy, ErrUnavailable} {
+	for _, v := range []error{errNeedsRoutePreview, ErrForbidden, ErrValidation, ErrConflict, ErrNotFound, ErrBusy, ErrUnavailable} {
 		if errors.Is(e, v) {
 			return v
 		}
@@ -370,6 +370,8 @@ func toolErrorContent(err error) string {
 	var nodeValidation *admin.ManagedServerValidationError
 	var panelError *PanelOperationError
 	switch {
+	case errors.Is(err, errNeedsRoutePreview):
+		code, message = "route_preview_required", errNeedsRoutePreview.Error()
 	case errors.As(err, &nodeValidation):
 		code, message = "invalid_arguments", "节点参数校验未通过，未执行节点保存："+nodeValidation.Error()+"。请查询参考节点并按操作定义补齐或修正参数，不要猜测协议或重复提交相同参数"
 	case errors.As(err, &panelError):

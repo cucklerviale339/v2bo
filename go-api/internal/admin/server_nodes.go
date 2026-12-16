@@ -184,6 +184,9 @@ func (s *DBService) DeleteManagedServer(ctx context.Context, serverType string, 
 	}
 	defer tx.Rollback()
 
+	if _, err := tx.ExecContext(ctx, "SELECT pg_advisory_xact_lock(7642309023)"); err != nil {
+		return false, errors.New("删除失败")
+	}
 	if _, err := tx.ExecContext(ctx, `DELETE FROM v2_node_address_binding WHERE server_type = $1 AND server_id = $2`, strings.TrimSpace(serverType), id); err != nil {
 		return false, errors.New("删除失败")
 	}
@@ -198,6 +201,7 @@ func (s *DBService) DeleteManagedServer(ctx context.Context, serverType string, 
 	if err := tx.Commit(); err != nil {
 		return false, errors.New("删除失败")
 	}
+	s.addressCache.clear()
 	return true, nil
 }
 
@@ -965,6 +969,15 @@ func (s *DBService) managedServerExists(ctx context.Context, table string, id in
 }
 
 func (s *DBService) insertManagedServer(ctx context.Context, def managedServerDefinition, values map[string]any) (int64, error) {
+	return insertManagedServerTx(ctx, s.db, def, values)
+}
+
+type nodeWriter interface {
+	QueryRowContext(context.Context, string, ...any) *sql.Row
+	ExecContext(context.Context, string, ...any) (sql.Result, error)
+}
+
+func insertManagedServerTx(ctx context.Context, db nodeWriter, def managedServerDefinition, values map[string]any) (int64, error) {
 	columns := make([]string, 0, len(def.columns))
 	args := make([]any, 0, len(def.columns))
 	for _, column := range def.columns {
@@ -985,7 +998,7 @@ func (s *DBService) insertManagedServer(ctx context.Context, def managedServerDe
 	}
 
 	var id int64
-	err := s.db.QueryRowContext(
+	err := db.QueryRowContext(
 		ctx,
 		`INSERT INTO `+quoteIdentifier(def.table)+` (`+strings.Join(columns, ", ")+`)
 VALUES (`+strings.Join(placeholders, ", ")+`)
@@ -996,6 +1009,9 @@ RETURNING id`,
 }
 
 func (s *DBService) updateManagedServerRecord(ctx context.Context, def managedServerDefinition, id int64, values map[string]any) error {
+	return updateManagedServerTx(ctx, s.db, def, id, values)
+}
+func updateManagedServerTx(ctx context.Context, db nodeWriter, def managedServerDefinition, id int64, values map[string]any) error {
 	sets := make([]string, 0, len(def.columns))
 	args := make([]any, 0, len(def.columns)+1)
 	args = append(args, id)
@@ -1016,7 +1032,7 @@ func (s *DBService) updateManagedServerRecord(ctx context.Context, def managedSe
 		return errors.New("missing update values")
 	}
 
-	result, err := s.db.ExecContext(
+	result, err := db.ExecContext(
 		ctx,
 		`UPDATE `+quoteIdentifier(def.table)+`
 SET `+strings.Join(sets, ", ")+`

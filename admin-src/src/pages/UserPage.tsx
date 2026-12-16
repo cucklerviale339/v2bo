@@ -5,6 +5,8 @@ import { AccountBookOutlined, CopyOutlined, DeleteOutlined, DownOutlined, EditOu
 import dayjs from 'dayjs';
 import { apiGet, apiPost, bytes, bytesToGB, bytesToGBText, gbToBytes, getAdminPath, unixTime } from '../lib/api';
 import LegacyFilterDrawer, { FilterButton } from '../components/LegacyFilterDrawer';
+import { useRouting } from './route-plan/data';
+import { UserRouteDrawer } from './route-plan/Members';
 
 const periodText: Record<string, string> = {
   month_price: '月付',
@@ -401,6 +403,8 @@ export function userFormValuesToPayload(values: any = {}) {
 }
 
 export default function UserPage() {
+  const active = useRouting();
+  const [routingUser, setRoutingUser] = useState(0);
   const [rows, setRows] = useState<any[]>([]);
   const [total, setTotal] = useState(0);
   const [loading, setLoading] = useState(false);
@@ -488,6 +492,7 @@ export default function UserPage() {
   };
 
   const rowMenu = (row: any): MenuProps['items'] => [
+    ...(active ? [{ key: 'route', label: <span><SolutionOutlined /> 下发去向</span>, onClick: () => setRoutingUser(Number(row.id)) }] : []),
     { key: 'edit', label: <span><EditOutlined /> 编辑</span>, onClick: async () => { const d = await apiGet('/user/getUserInfoById', { id: row.id }).catch(() => ({ data: row })); const data = d.data || row; form.resetFields(); setEdit(data); form.setFieldsValue(userToAdminFormValues(data)); } },
     { key: 'assign', label: <span><UserAddOutlined /> 分配订单</span>, onClick: () => setAssignUser(row) },
     { key: 'copy', label: <span><CopyOutlined /> 复制订阅URL</span>, onClick: () => copySubscribe(row) },
@@ -539,7 +544,7 @@ export default function UserPage() {
       </div>
       <Table className="forest-table" rowKey="id" loading={loading} columns={columns} dataSource={rows} pagination={{ total, current: page.current, pageSize: page.pageSize, size: 'small', showSizeChanger: true, pageSizeOptions: [10, 50, 100, 150] }} scroll={{ x: 1700 }} onChange={(pagination: any, _filters: any, sorter: any) => load({ current: pagination.current, pageSize: pagination.pageSize, sort: sorter.field || page.sort, sort_type: sorter.order === 'ascend' ? 'ASC' : 'DESC' })} />
     </Card>
-    <Modal title="编辑用户" open={!!edit} onCancel={() => { setEdit(null); form.resetFields(); }} onOk={save} width={720} destroyOnHidden>
+    <Modal title={active ? <Space>编辑用户<Button type="link" size="small" onClick={()=>setRoutingUser(Number(edit?.id))}>下发去向</Button></Space> : '编辑用户'} open={!!edit} onCancel={() => { setEdit(null); form.resetFields(); }} onOk={save} width={720} destroyOnHidden>
       <Form form={form} layout="vertical" className="modal-grid-form user-edit-form">
         <Form.Item name="email" label="邮箱"><Input placeholder="请输入邮箱" /></Form.Item>
         <Form.Item name="invite_user_email" label="邀请人邮箱"><Input placeholder="请输入邀请人邮箱" /></Form.Item>
@@ -566,6 +571,7 @@ export default function UserPage() {
         <Form.Item name="remarks" label="备注" className="form-col-full"><Input.TextArea rows={4} placeholder="请在这里记录.." /></Form.Item>
       </Form>
     </Modal>
+    {active && routingUser > 0 && <UserRouteDrawer id={routingUser} close={()=>setRoutingUser(0)}/>}
     <UserTrafficModal user={trafficUser} open={!!trafficUser} onClose={() => setTrafficUser(null)} />
     <UserAssignOrderModal user={assignUser} open={!!assignUser} plans={plans} onClose={() => setAssignUser(null)} onDone={() => load()} />
     <UserGenerateModal open={generateOpen} plans={plans} onClose={() => setGenerateOpen(false)} onDone={() => load()} />

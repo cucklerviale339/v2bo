@@ -73,6 +73,9 @@ func (s *DBService) EditDispatchSplitGroups(ctx context.Context, req DispatchSpl
 		}
 		seen[v.ID] = true
 	}
+	if err := s.guardLegacyRoute(ctx); err != nil {
+		return err
+	}
 	if err := s.ensureDispatchAutoSplitSchema(ctx); err != nil {
 		return err
 	}
@@ -91,6 +94,9 @@ func (s *DBService) EditDispatchSplitGroups(ctx context.Context, req DispatchSpl
 		return err
 	}
 	if _, err = tx.ExecContext(ctx, `SELECT pg_advisory_xact_lock(7642309023)`); err != nil {
+		return err
+	}
+	if err = requireLegacyDispatch(ctx, tx); err != nil {
 		return err
 	}
 	tables := []string{"v2_insider_rule", "v2_node_address_rule", "v2_node_address_group", "v2_node_address_binding"}
@@ -122,6 +128,15 @@ func (s *DBService) EditDispatchSplitGroups(ctx context.Context, req DispatchSpl
 			}
 		}
 		if v.Host != g.Host || v.IDRange != g.IDRange {
+			var protected bool
+			if err = tx.QueryRowContext(ctx, `SELECT EXISTS(SELECT 1 FROM v2_entry_maintenance h
+			  JOIN v2_dispatch_investigation_group d ON d.id=h.group_id
+			  WHERE h.monitor_id=$1 OR d.monitor_id=$1 OR h.host IN($2,$3) OR d.host IN($2,$3))`, g.MonitorID, g.Host, v.Host).Scan(&protected); err != nil {
+				return err
+			}
+			if protected {
+				return splitEditInvalid("关联分配正在维护，暂不能通过旧版编辑修改范围和地址")
+			}
 			if !g.Active {
 				return splitEditInvalid("已二分或已停止监控的分组只能修改父子关系；请编辑当前子分组的范围和地址")
 			}

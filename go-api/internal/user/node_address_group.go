@@ -41,6 +41,16 @@ func (s *DBService) loadNodeAddressSelector(ctx context.Context) (*nodeAddressSe
 }
 
 func loadNodeAddressSelectorFrom(ctx context.Context, q DispatchQueryer) (*nodeAddressSelector, error) {
+	return loadAddressGroups(ctx, q, 0)
+}
+
+func loadAddressGroups(ctx context.Context, q DispatchQueryer, includeGroup int64) (*nodeAddressSelector, error) {
+	filter := "g.enabled = 1"
+	var args []any
+	if includeGroup > 0 {
+		filter = "(g.enabled = 1 OR g.id = $1)"
+		args = append(args, includeGroup)
+	}
 	selector := &nodeAddressSelector{
 		bindings:   make(map[string]int64),
 		rules:      make(map[int64][]nodeAddressRule),
@@ -48,10 +58,10 @@ func loadNodeAddressSelectorFrom(ctx context.Context, q DispatchQueryer) (*nodeA
 	}
 
 	rows, err := q.QueryContext(ctx, `SELECT r.id, r.group_id, r.host, r.match_user_ids, r.match_user_id_ranges, r.extra_nodes, r.extra_nodes_position
-FROM v2_node_address_rule r
-JOIN v2_node_address_group g ON g.id = r.group_id
-WHERE g.enabled = 1 AND r.enabled = 1
-ORDER BY r.group_id ASC, r.sort ASC NULLS LAST, r.id ASC`)
+FROM v2_node_address_group g
+JOIN v2_node_address_rule r ON g.id = r.group_id
+WHERE `+filter+` AND r.enabled = 1
+ORDER BY r.group_id ASC, r.sort ASC NULLS LAST, r.id ASC`, args...)
 	if err != nil {
 		return nil, fmt.Errorf("query node address rules: %w", err)
 	}
@@ -94,10 +104,10 @@ ORDER BY r.group_id ASC, r.sort ASC NULLS LAST, r.id ASC`)
 	}
 
 	bindingRows, err := q.QueryContext(ctx, `SELECT b.server_type, b.server_id, b.address_group_id, g.fixed_host
-FROM v2_node_address_binding b
-JOIN v2_node_address_group g ON g.id = b.address_group_id
-WHERE g.enabled = 1
-ORDER BY b.server_type ASC, b.server_id ASC`)
+FROM v2_node_address_group g
+JOIN v2_node_address_binding b ON g.id = b.address_group_id
+WHERE `+filter+`
+ORDER BY b.server_type ASC, b.server_id ASC`, args...)
 	if err != nil {
 		return nil, fmt.Errorf("query node address bindings: %w", err)
 	}

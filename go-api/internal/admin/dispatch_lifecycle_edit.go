@@ -117,13 +117,9 @@ func editInvestigationMembers(ctx context.Context, tx *sql.Tx, g InvestigationGr
 			out.Added = append(out.Added, id)
 		}
 	}
-	// Omitted inactive assignments also leave the editable, explicit roster;
-	// temporarily disabling a rule must not silently re-add a removed user later.
-	var omitted bool
-	if err = tx.QueryRowContext(ctx, `SELECT EXISTS(SELECT 1 FROM v2_dispatch_investigation_member WHERE group_id=$1 AND user_id NOT IN(SELECT value::bigint FROM jsonb_array_elements_text($2::jsonb)))`, g.ID, string(rawIDs)).Scan(&omitted); err != nil {
-		return out, err
-	}
-	out.Changed = len(out.Added) > 0 || omitted
+	// A visible roster is a projection. Only remove the differences against
+	// that projection and leave dormant, unrelated origin rows untouched.
+	out.Changed = len(out.Added)+len(out.Removed) > 0
 	if !out.Changed && v.Host == g.Host {
 		return out, nil
 	}
@@ -135,6 +131,11 @@ func editInvestigationMembers(ctx context.Context, tx *sql.Tx, g InvestigationGr
 	}
 	transfers := []transfer{}
 	found := map[int64]bool{}
+	removed := make(map[int64]bool, len(out.Removed))
+	for _, id := range out.Removed {
+		removed[id] = true
+	}
+	var detach []transfer
 	sources := map[int64]map[int64]bool{}
 	expectedAssignments := []usersvc.InvestigationAssignment{}
 	for _, a := range assignments {
@@ -143,6 +144,9 @@ func editInvestigationMembers(ctx context.Context, tx *sql.Tx, g InvestigationGr
 				return out, splitEditInvalid(fmt.Sprintf("用户%d仍由旧全站分组管理，请先退出全站管理", a.UserID))
 			}
 			if usersvc.DispatchEntryContains(baseByHost[a.OriginHost], a.UserID) {
+				if found[a.UserID] {
+					return out, splitEditInvalid("新增成员同时命中多个来源，请先核对具体业务关系")
+				}
 				found[a.UserID] = true
 				if a.GroupID != g.ID {
 					transfers = append(transfers, transfer{a.RootID, a.OriginHost, a.UserID, a.GroupID})
@@ -155,7 +159,12 @@ func editInvestigationMembers(ctx context.Context, tx *sql.Tx, g InvestigationGr
 			}
 		}
 		if a.GroupID == g.ID {
-			if !wanted[a.UserID] {
+			if removed[a.UserID] && usersvc.DispatchEntryContains(baseByHost[a.OriginHost], a.UserID) {
+				if found[a.UserID] {
+					return out, splitEditInvalid("移出成员同时命中多个来源，请先核对具体业务关系")
+				}
+				found[a.UserID] = true
+				detach = append(detach, transfer{a.RootID, a.OriginHost, a.UserID, a.GroupID})
 				continue
 			}
 			a.Host = v.Host
@@ -179,11 +188,39 @@ func editInvestigationMembers(ctx context.Context, tx *sql.Tx, g InvestigationGr
 	projectInvestigationMemberHosts(base, expectedAssignments, out.ExpectedHosts)
 	// Reset only entrants' personal clocks. Existing members keep their earned
 	// days; a returning member cannot reuse a receipt from a previous admission.
-	if _, err = tx.ExecContext(ctx, `DELETE FROM v2_dispatch_stability_receipt d USING v2_dispatch_investigation_member m WHERE m.group_id=$1 AND m.user_id NOT IN(SELECT value::bigint FROM jsonb_array_elements_text($2::jsonb)) AND d.origin_host=m.origin_host AND d.user_id=m.user_id`, g.ID, string(rawIDs)); err != nil {
-		return out, err
+	if len(detach) != len(removed) {
+		return out, splitEditInvalid("待移出成员的来源已变化，请刷新后重试")
 	}
-	if _, err = tx.ExecContext(ctx, `DELETE FROM v2_dispatch_investigation_member WHERE group_id=$1 AND user_id NOT IN(SELECT value::bigint FROM jsonb_array_elements_text($2::jsonb))`, g.ID, string(rawIDs)); err != nil {
-		return out, err
+	if len(detach) > 0 {
+		raw, _ := json.Marshal(detach)
+		var attached int
+		if err = tx.QueryRowContext(ctx, `SELECT count(*) FROM v2_entry_scope_member b
+ JOIN v2_dispatch_investigation_member m USING(user_id,link_id)
+ JOIN jsonb_to_recordset($1::jsonb) x(root_id bigint,origin_host text,user_id bigint,group_id bigint)
+ ON (m.root_id,m.origin_host,m.user_id,m.group_id)=(x.root_id,x.origin_host,x.user_id,x.group_id)`, string(raw)).Scan(&attached); err != nil {
+			return out, err
+		}
+		if attached > 0 {
+			return out, splitEditInvalid("所选成员仍在按地址组分配，请直接转入目标组，不能单独移除")
+		}
+		if v.StopAdmission {
+			actor, _ := ctx.Value(addressActor{}).(int64)
+			if _, err = tx.ExecContext(ctx, `INSERT INTO v2_entry_exit(root_id,origin_host,user_id,actor,at)
+		SELECT root_id,origin_host,user_id,$2,$3 FROM jsonb_to_recordset($1::jsonb) x(root_id bigint,origin_host text,user_id bigint)
+		ON CONFLICT(root_id,origin_host,user_id) DO UPDATE SET actor=EXCLUDED.actor,at=EXCLUDED.at`, string(raw), actor, time.Now().Unix()); err != nil {
+				return out, err
+			}
+		}
+		if _, err = tx.ExecContext(ctx, `DELETE FROM v2_dispatch_stability_receipt d USING jsonb_to_recordset($1::jsonb) x(origin_host text,user_id bigint) WHERE d.origin_host=x.origin_host AND d.user_id=x.user_id`, string(raw)); err != nil {
+			return out, err
+		}
+		result, e := tx.ExecContext(ctx, `DELETE FROM v2_dispatch_investigation_member m USING jsonb_to_recordset($1::jsonb) x(root_id bigint,origin_host text,user_id bigint,group_id bigint) WHERE (m.root_id,m.origin_host,m.user_id,m.group_id)=(x.root_id,x.origin_host,x.user_id,x.group_id)`, string(raw))
+		if e != nil {
+			return out, e
+		}
+		if n, e := result.RowsAffected(); e != nil || n != int64(len(detach)) {
+			return out, splitEditInvalid("移出成员的关系已变化，未提交")
+		}
 	}
 	if len(transfers) > 0 {
 		raw, _ := json.Marshal(transfers)
@@ -199,6 +236,9 @@ func editInvestigationMembers(ctx context.Context, tx *sql.Tx, g InvestigationGr
 		}
 	}
 	for source, sourceMembers := range sources {
+		if err = requireEntryEditable(ctx, tx, source); err != nil {
+			return out, err
+		}
 		var sourceRoot int64
 		if err = tx.QueryRowContext(ctx, `UPDATE v2_dispatch_investigation_group SET revision=revision+1 WHERE id=$1 RETURNING root_id`, source).Scan(&sourceRoot); err != nil {
 			return out, err
@@ -241,6 +281,9 @@ func editFeedbackRoster(ctx context.Context, tx *sql.Tx, g InvestigationGroup, h
 	now := time.Now().Unix()
 	if len(out.Added) > 0 {
 		added, _ := json.Marshal(out.Added)
+		if e := requireNoBusinessHold(ctx, tx, string(added)); e != nil {
+			return out, e
+		}
 		var userID, groupID int64
 		err := tx.QueryRowContext(ctx, `SELECT user_id,group_id FROM v2_dispatch_global_member
 			WHERE user_id IN(SELECT value::bigint FROM jsonb_array_elements_text($1::jsonb)) ORDER BY user_id LIMIT 1`, string(added)).Scan(&userID, &groupID)

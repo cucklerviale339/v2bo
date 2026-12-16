@@ -68,6 +68,17 @@ func (p investigationBusinessMove) verify(ctx context.Context, tx *sql.Tx, befor
 		})
 		return out
 	}
+	// PostgreSQL stamps only the transferred relationships with a new version.
+	for i, a := range actual {
+		if a.GroupID == target.ID && p.users[a.UserID] {
+			actual[i].RelationVersion = 0
+		}
+	}
+	for i, a := range expected {
+		if a.GroupID == target.ID && p.users[a.UserID] {
+			expected[i].RelationVersion = 0
+		}
+	}
 	if !reflect.DeepEqual(ordered(expected), ordered(actual)) {
 		return splitEditInvalid("迁移改变了预期之外的业务下发关系，已回滚")
 	}

@@ -16,6 +16,68 @@ const fixedClientEntryGroupStrategy = "ordered-fallback"
 const defaultClientEntryRemoteSSHPort int64 = 0
 const defaultClientEntryRemoteRefreshSec int64 = 300
 
+var (
+	ErrClientEntryHistory = errors.New("历史来源为只读，请保留分组并停用展示")
+	ErrClientEntryChanged = errors.New("节点、分组或下发模式已变化，请刷新后重试")
+)
+
+// The display API exposes only the number of retained sources. A disabled
+// remote source can still contain history and must be protected on deletion.
+func ClientEntrySourceCount(group ClientEntryGroupRecord) int {
+	n := len(group.IPs)
+	if group.RemoteEnabled || group.RemoteHost != "" || group.RemoteGroupRef != "" ||
+		group.RemoteSSHUser != "" || group.RemoteSSHPassword != "" || len(group.RemoteExcludeNames) != 0 ||
+		(group.RemoteSSHPort != 0 && group.RemoteSSHPort != 22) ||
+		(group.RemoteRefreshSec != 0 && group.RemoteRefreshSec != defaultClientEntryRemoteRefreshSec) {
+		n++
+	}
+	return n
+}
+
+// Lock the mode until commit. A concurrent node deletion also removes group
+// memberships. Serialize it with edits so a stale form cannot resurrect one.
+func clientEntryMutationMode(ctx context.Context, tx *sql.Tx) (bool, error) {
+	var active bool
+	if err := tx.QueryRowContext(ctx, `SELECT enabled FROM v2_entry_routing WHERE id=1 FOR SHARE`).Scan(&active); err != nil {
+		return false, ErrUnavailable
+	}
+	if active {
+		if err := acquireInvestigationLock(ctx, tx, false); err != nil {
+			return false, ErrClientEntryChanged
+		}
+	}
+	return active, nil
+}
+
+func validateClientDisplayMembers(ctx context.Context, tx *sql.Tx, members []ClientEntryGroupMemberSaveRequest) error {
+	byType := map[string]map[int64]bool{}
+	for _, m := range members {
+		kind := strings.TrimSpace(m.ServerType)
+		if _, ok := managedServerDefinitions[kind]; !ok || m.ServerID <= 0 {
+			return ErrClientEntryChanged
+		}
+		if byType[kind] == nil {
+			byType[kind] = map[int64]bool{}
+		}
+		byType[kind][m.ServerID] = true
+	}
+	for _, kind := range sortedRouteKeys(byType) {
+		ids := sortedRouteKeys(byType[kind])
+		args := make([]any, len(ids))
+		marks := make([]string, len(ids))
+		for i, id := range ids {
+			args[i] = id
+			marks[i] = fmt.Sprintf("$%d", i+1)
+		}
+		var count int
+		query := "SELECT count(*) FROM " + quoteIdentifier(managedServerDefinitions[kind].table) + " WHERE id IN (" + strings.Join(marks, ",") + ")"
+		if err := tx.QueryRowContext(ctx, query, args...).Scan(&count); err != nil || count != len(ids) {
+			return ErrClientEntryChanged
+		}
+	}
+	return nil
+}
+
 type clientEntryGroupRow struct {
 	ID                 int64
 	Code               string
@@ -137,14 +199,14 @@ func (s *DBService) SaveClientEntryGroup(ctx context.Context, req ClientEntryGro
 	if err := s.ensureClientEntrySchema(ctx); err != nil {
 		return false, err
 	}
+	if err := s.ensureNodeAddressSchema(ctx); err != nil {
+		return false, err
+	}
 
 	req.Code = strings.TrimSpace(req.Code)
 	req.Name = strings.TrimSpace(req.Name)
 	req.DisplayName = strings.TrimSpace(req.DisplayName)
 	req.Strategy = normalizeClientEntryGroupStrategy(req.Strategy)
-	if err := normalizeClientEntryRemoteSaveRequest(&req); err != nil {
-		return false, err
-	}
 	if req.Code == "" {
 		return false, errors.New("入口组标识不能为空")
 	}
@@ -154,15 +216,35 @@ func (s *DBService) SaveClientEntryGroup(ctx context.Context, req ClientEntryGro
 	if req.DisplayName == "" {
 		req.DisplayName = req.Name
 	}
-	if len(req.IPs) == 0 && !req.RemoteEnabled {
-		return false, errors.New("入口IP不能为空")
-	}
-
 	tx, err := s.db.BeginTx(ctx, nil)
 	if err != nil {
 		return false, errors.New("保存失败")
 	}
 	defer tx.Rollback()
+	scoped, err := clientEntryMutationMode(ctx, tx)
+	if err != nil {
+		return false, err
+	}
+	if scoped {
+		if len(req.IPs) != 0 || req.RemoteEnabled || req.RemoteHost != "" || req.RemoteSSHPort != 0 ||
+			req.RemoteSSHUser != "" || req.RemoteSSHPassword != "" || req.RemoteGroupRef != "" ||
+			req.RemoteRefreshSec != 0 || len(req.RemoteExcludeNames) != 0 {
+			return false, ErrClientEntryHistory
+		}
+		if req.Code == "__subscription_extra__" || req.Show != nil && *req.Show != 0 && *req.Show != 1 || req.ID != nil && req.Members == nil {
+			return false, ErrClientEntryChanged
+		}
+		if err := validateClientDisplayMembers(ctx, tx, req.Members); err != nil {
+			return false, err
+		}
+	} else {
+		if err := normalizeClientEntryRemoteSaveRequest(&req); err != nil {
+			return false, err
+		}
+		if len(req.IPs) == 0 && !req.RemoteEnabled {
+			return false, errors.New("入口IP不能为空")
+		}
+	}
 
 	now := time.Now().Unix()
 	show := int64(1)
@@ -171,7 +253,25 @@ func (s *DBService) SaveClientEntryGroup(ctx context.Context, req ClientEntryGro
 	}
 
 	groupID := int64(0)
-	if req.ID == nil {
+	if scoped && req.ID == nil {
+		if err := tx.QueryRowContext(ctx, `INSERT INTO v2_client_entry_group
+ (code,name,display_name,strategy,hide_member_nodes,"show",created_at,updated_at)
+ VALUES ($1,$2,$3,$4,$5,$6,$7,$7) RETURNING id`, req.Code, req.Name, req.DisplayName,
+			req.Strategy, boolToInt64(req.HideMemberNodes), show, now).Scan(&groupID); err != nil {
+			return false, errors.New("创建客户端分组失败")
+		}
+	} else if scoped {
+		groupID = *req.ID
+		result, err := tx.ExecContext(ctx, `UPDATE v2_client_entry_group SET name=$3,display_name=$4,
+ hide_member_nodes=$5,"show"=$6,updated_at=$7 WHERE id=$1 AND code=$2`,
+			groupID, req.Code, req.Name, req.DisplayName, boolToInt64(req.HideMemberNodes), show, now)
+		if err != nil {
+			return false, errors.New("保存客户端分组失败")
+		}
+		if n, err := result.RowsAffected(); err != nil || n != 1 {
+			return false, ErrClientEntryChanged
+		}
+	} else if req.ID == nil {
 		if err := tx.QueryRowContext(ctx, `INSERT INTO v2_client_entry_group (code, name, display_name, strategy, hide_member_nodes, "show", remote_enabled, remote_host, remote_ssh_port, remote_ssh_user, remote_ssh_password, remote_group_ref, remote_exclude_names, remote_refresh_sec, created_at, updated_at)
 VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16)
 RETURNING id`,
@@ -240,6 +340,8 @@ WHERE id = $1`,
 		if _, err := tx.ExecContext(ctx, `DELETE FROM v2_client_entry_group_ip WHERE entry_group_id = $1`, groupID); err != nil {
 			return false, errors.New("保存失败")
 		}
+	}
+	if req.ID != nil {
 		if _, err := tx.ExecContext(ctx, `DELETE FROM v2_client_entry_group_member WHERE entry_group_id = $1`, groupID); err != nil {
 			return false, errors.New("保存失败")
 		}
@@ -393,18 +495,40 @@ func (s *DBService) DeleteClientEntryGroup(ctx context.Context, id int64) (bool,
 	if id <= 0 {
 		return false, errors.New("入口组不存在")
 	}
+	if err := s.ensureNodeAddressSchema(ctx); err != nil {
+		return false, err
+	}
 
 	tx, err := s.db.BeginTx(ctx, nil)
 	if err != nil {
 		return false, errors.New("删除失败")
 	}
 	defer tx.Rollback()
+	scoped, err := clientEntryMutationMode(ctx, tx)
+	if err != nil {
+		return false, err
+	}
+	if scoped {
+		var protected bool
+		if err := tx.QueryRowContext(ctx, `SELECT remote_enabled<>0 OR remote_host<>'' OR remote_group_ref<>''
+ OR remote_ssh_user<>'' OR remote_ssh_password<>'' OR remote_ssh_port NOT IN (0,22)
+ OR remote_refresh_sec NOT IN (0,300) OR trim(remote_exclude_names) NOT IN ('','[]','null')
+ OR EXISTS(SELECT FROM v2_client_entry_group_ip WHERE entry_group_id=$1)
+ FROM v2_client_entry_group WHERE id=$1 FOR UPDATE`, id).Scan(&protected); err != nil {
+			return false, ErrClientEntryChanged
+		}
+		if protected {
+			return false, ErrClientEntryHistory
+		}
+	}
 
 	if _, err := tx.ExecContext(ctx, `DELETE FROM v2_client_entry_group_member WHERE entry_group_id = $1`, id); err != nil {
 		return false, errors.New("删除失败")
 	}
-	if _, err := tx.ExecContext(ctx, `DELETE FROM v2_client_entry_group_ip WHERE entry_group_id = $1`, id); err != nil {
-		return false, errors.New("删除失败")
+	if !scoped {
+		if _, err := tx.ExecContext(ctx, `DELETE FROM v2_client_entry_group_ip WHERE entry_group_id = $1`, id); err != nil {
+			return false, errors.New("删除失败")
+		}
 	}
 	result, err := tx.ExecContext(ctx, `DELETE FROM v2_client_entry_group WHERE id = $1`, id)
 	if err != nil {

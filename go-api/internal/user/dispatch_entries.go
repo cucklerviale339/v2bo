@@ -11,6 +11,7 @@ import (
 	"strings"
 
 	"forest/go-api/internal/platform/addrutil"
+	"forest/go-api/internal/platform/postgres"
 	"forest/go-api/internal/platform/userselector"
 	"forest/go-api/internal/subscribelink"
 )
@@ -19,7 +20,8 @@ type DispatchQueryer interface {
 	QueryContext(context.Context, string, ...any) (*sql.Rows, error)
 }
 
-// DispatchEntry describes configured ID ownership, not account eligibility.
+// DispatchEntry describes configured ownership in legacy mode and effective
+// ownership for eligible subscribers in scoped mode.
 // IDs remain strings so JavaScript cannot round large identifiers.
 type DispatchEntry struct {
 	Host         string   `json:"host"`
@@ -38,9 +40,7 @@ type dispatchRuleScope struct {
 	spans []dispatchSpan
 }
 
-// DispatchEntries projects enabled nodes and address rules over the positive ID space.
-// Original rules ignore account existence, permissions, status, UA, plan and age;
-// investigation overrides apply only to accounts that still exist.
+// DispatchEntries keeps legacy selector semantics until explicit activation.
 func (s *DBService) DispatchEntries(ctx context.Context) ([]DispatchEntry, error) {
 	if s.db == nil {
 		return nil, ErrUnavailable
@@ -48,11 +48,22 @@ func (s *DBService) DispatchEntries(ctx context.Context) ([]DispatchEntry, error
 	if err := s.ensureNodeAddressSchema(ctx); err != nil {
 		return nil, err
 	}
+	active, err := postgres.RoutingActive(ctx, s.db)
+	if err != nil {
+		return nil, err
+	}
+	if active {
+		entries, _, err := routeCatalog(ctx, s.db)
+		return entries, err
+	}
 	nodes, err := loadDispatchNodes(ctx, s.db)
 	if err != nil {
 		return nil, err
 	}
-	assignments, err := LoadInvestigationAssignments(ctx, s.db, 0)
+	if err := projectScopedOrigins(ctx, s.db, nodes.addresses); err != nil {
+		return nil, err
+	}
+	assignments, err := loadInvestigationAssignments(ctx, s.db, 0, nil, 0)
 	if err != nil {
 		return nil, err
 	}
@@ -75,7 +86,14 @@ func DispatchEntriesFrom(ctx context.Context, q DispatchQueryer) ([]DispatchEntr
 // Return ownership and effective investigation members from the same projection.
 // A shared destination alone cannot admit members whose original source vanished.
 func DispatchEntriesWithInvestigationMembersFrom(ctx context.Context, q DispatchQueryer) ([]DispatchEntry, map[int64]InvestigationMembers, error) {
-	entries, err := DispatchEntriesBeforeInvestigationFrom(ctx, q)
+	active, err := postgres.RoutingActive(ctx, q)
+	if err != nil {
+		return nil, nil, err
+	}
+	if active {
+		return routeCatalog(ctx, q)
+	}
+	entries, err := legacyEntriesBeforeInvestigation(ctx, q)
 	if err != nil {
 		return nil, nil, err
 	}
@@ -84,8 +102,23 @@ func DispatchEntriesWithInvestigationMembersFrom(ctx context.Context, q Dispatch
 
 // Original configured ownership, before investigation assignments split it.
 func DispatchEntriesBeforeInvestigationFrom(ctx context.Context, q DispatchQueryer) ([]DispatchEntry, error) {
+	active, err := postgres.RoutingActive(ctx, q)
+	if err != nil {
+		return nil, err
+	}
+	if active {
+		entries, _, err := routeCatalog(ctx, q)
+		return entries, err
+	}
+	return legacyEntriesBeforeInvestigation(ctx, q)
+}
+
+func legacyEntriesBeforeInvestigation(ctx context.Context, q DispatchQueryer) ([]DispatchEntry, error) {
 	nodes, err := loadDispatchNodes(ctx, q)
 	if err != nil {
+		return nil, err
+	}
+	if err := projectScopedOrigins(ctx, q, nodes.addresses); err != nil {
 		return nil, err
 	}
 	servers := make([]map[string]any, 0, len(nodes.servers))
@@ -268,6 +301,7 @@ func configuredDispatchEntries(ctx context.Context, servers []map[string]any, ad
 	}
 	insiderScopes, insiderCovered := dispatchRuleScopes(insiderRules)
 	entries := make(map[string]*dispatchOwnership)
+	processed := map[int64][]dispatchSpan{}
 	for _, server := range servers {
 		if err := ctx.Err(); err != nil {
 			return nil, err
@@ -279,16 +313,34 @@ func configuredDispatchEntries(ctx context.Context, servers []map[string]any, ad
 				addDispatchOwnership(entries, host, scope.spans, fmt.Sprintf("内鬼管理规则 #%d", scope.rule.ID))
 			}
 		}
+		var group int64
 		var nodeRules []nodeAddressRule
 		if addresses != nil {
-			group := addresses.bindings[nodeAddressServerKey(fmt.Sprint(server["type"]), mapInt64(server["id"]))]
+			group = addresses.bindings[nodeAddressServerKey(fmt.Sprint(server["type"]), mapInt64(server["id"]))]
 			nodeRules = addresses.rules[group]
 		}
-		addressScopes, addressCovered := dispatchRuleScopes(nodeRules)
-		for _, scope := range addressScopes {
-			host, keep := dispatchManagedHost(scope.rule, base, false)
-			if keep {
-				addDispatchOwnership(entries, host, subtractDispatchSpans(scope.spans, insiderCovered), fmt.Sprintf("节点地址规则 #%d", scope.rule.ID))
+		// A group can serve many nodes. When a before-extra rule uses the
+		// node's own address, its projection must still run for every node.
+		addressCovered, cached := processed[group]
+		if !cached {
+			scopes, covered := dispatchRuleScopes(nodeRules)
+			addressCovered = covered
+			cacheable := true
+			for _, scope := range scopes {
+				host, keep := dispatchManagedHost(scope.rule, base, false)
+				if keep {
+					if len(scope.rule.ExtraNodes) > 0 {
+						cacheable = false
+					}
+					label := fmt.Sprintf("节点地址规则 #%d", scope.rule.ID)
+					if scope.rule.ID < 0 {
+						label = fmt.Sprintf("地址组 #%d 成员归属", group)
+					}
+					addDispatchOwnership(entries, host, subtractDispatchSpans(scope.spans, insiderCovered), label)
+				}
+			}
+			if cacheable {
+				processed[group] = addressCovered
 			}
 		}
 		remaining := subtractDispatchSpans([]dispatchSpan{{1, math.MaxInt64}}, mergeDispatchSpans(append(append([]dispatchSpan{}, insiderCovered...), addressCovered...)))

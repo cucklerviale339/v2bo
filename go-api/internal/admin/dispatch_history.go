@@ -210,6 +210,10 @@ func (s *DBService) writeDispatchHistory(ctx context.Context, tx *sql.Tx, batch 
  SELECT DISTINCT r.source,r.target_id,r.probe_id,m.host,m.check_port AS port,m.host AS name,m.check_interval_sec,m.tcp_timeout_ms,p.name AS probe_name
  FROM requested r JOIN v2_dispatch_monitor m ON m.id=r.target_id JOIN v2_dns_probe p ON p.id=r.probe_id WHERE r.source='entry'
  UNION ALL
+ SELECT DISTINCT r.source,r.target_id,r.probe_id,m.host,t.port,m.host,m.check_interval_sec,m.tcp_timeout_ms,p.name
+ FROM requested r JOIN v2_dispatch_monitor_port t ON t.id=r.target_id JOIN v2_dispatch_monitor m ON m.id=t.monitor_id
+ JOIN v2_dns_probe p ON p.id=r.probe_id WHERE r.source='entry'
+ UNION ALL
  SELECT DISTINCT r.source,r.target_id,r.probe_id,t.host,t.port,t.name,t.check_interval_sec,t.tcp_timeout_ms,p.name
  FROM requested r JOIN v2_dispatch_check_target t ON t.id=r.target_id JOIN v2_dns_probe p ON p.id=r.probe_id WHERE r.source='pool' AND t.kind='pool')
  SELECT t.source,t.target_id,t.probe_id,t.host,t.port,t.name,t.probe_name,t.check_interval_sec,t.tcp_timeout_ms,h.payload

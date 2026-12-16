@@ -388,7 +388,7 @@ ORDER BY m.user_id`, g.ID, g.Host, g.NormalSince, min(time.Now().Unix(), g.Norma
 	}
 	// A stage shares one concrete roster and entrance. Each member retains
 	// their original origin_host selector even when coming from another root.
-	targets, err := readInvestigationGroupsWhere(ctx, tx, `g.active AND g.route_scope='business' AND g.lifecycle_role=$1`, role)
+	targets, err := readInvestigationGroupsWhere(ctx, tx, `g.active AND g.route_scope='business' AND g.lifecycle_role=$1 AND NOT EXISTS(SELECT 1 FROM v2_entry_maintenance h WHERE h.group_id=g.id)`, role)
 	if err != nil {
 		return err
 	}

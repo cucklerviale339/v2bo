@@ -160,6 +160,7 @@ func buildLoonPayload(userUUID string, servers []map[string]any) string {
 	var builder strings.Builder
 	for _, server := range servers {
 		serverType, normalized := normalizeSubscribeServer(server)
+		userUUID := subscribelink.Credential(userUUID, normalized)
 		switch serverType {
 		case "shadowsocks":
 			builder.WriteString(buildLoonShadowsocksLine(userUUID, normalized))
@@ -399,6 +400,7 @@ func buildQuantumultXPayload(userUUID string, servers []map[string]any) string {
 	var builder strings.Builder
 	for _, server := range servers {
 		serverType, normalized := normalizeSubscribeServer(server)
+		userUUID := subscribelink.Credential(userUUID, normalized)
 		switch serverType {
 		case "shadowsocks":
 			builder.WriteString(buildQuantumultXShadowsocksLine(userUUID, normalized))
@@ -419,7 +421,7 @@ func buildQuantumultXPayload(userUUID string, servers []map[string]any) string {
 
 func buildQuantumultXShadowsocksLine(userUUID string, server map[string]any) string {
 	parts := []string{
-		"shadowsocks=" + serverString(server, "host") + ":" + subscribePortString(server),
+		"shadowsocks=" + formatHost(serverString(server, "host")) + ":" + subscribePortString(server),
 		"method=" + serverString(server, "cipher"),
 		"password=" + subscribeShadowsocksPassword(userUUID, server),
 	}
@@ -489,7 +491,7 @@ func buildQuantumultXVmessLine(userUUID string, server map[string]any) string {
 	}
 
 	parts := []string{
-		"vmess=" + serverString(server, "host") + ":" + subscribePortString(server),
+		"vmess=" + formatHost(serverString(server, "host")) + ":" + subscribePortString(server),
 		"method=" + method,
 		"password=" + userUUID,
 		"fast-open=true",
@@ -549,7 +551,7 @@ func buildQuantumultXVlessLine(userUUID string, server map[string]any) string {
 	}
 
 	parts := []string{
-		"vless=" + serverString(server, "host") + ":" + subscribePortString(server),
+		"vless=" + formatHost(serverString(server, "host")) + ":" + subscribePortString(server),
 		"method=none",
 		"password=" + userUUID,
 		"fast-open=true",
@@ -564,7 +566,7 @@ func buildQuantumultXTrojanLine(userUUID string, server map[string]any) string {
 	tlsSettings := subscribeTLSSettings(server)
 	host := firstNonEmptyString(serverString(server, "server_name"), stringValue(tlsSettings["server_name"]), serverString(server, "host"))
 	parts := []string{
-		"trojan=" + serverString(server, "host") + ":" + subscribePortString(server),
+		"trojan=" + formatHost(serverString(server, "host")) + ":" + subscribePortString(server),
 		"password=" + userUUID,
 		"tls-verification=" + strconv.FormatBool(!(serverBoolValue(server["allow_insecure"]) || serverMapBool(tlsSettings, "allow_insecure"))),
 		"fast-open=true",
@@ -633,7 +635,7 @@ func buildShadowsocksSIP008Profile(subscribe usersvc.Subscribe, servers []map[st
 			"remarks":     serverString(normalized, "name"),
 			"server":      serverString(normalized, "host"),
 			"server_port": serverInt64(normalized, "port"),
-			"password":    subscribe.UUID,
+			"password":    subscribelink.Credential(subscribe.UUID, normalized),
 			"method":      serverString(normalized, "cipher"),
 		})
 	}
@@ -660,10 +662,13 @@ func isSIP008ShadowsocksCipher(cipher string) bool {
 	}
 }
 
-func buildClashStandardProfile(cfg config.Config, customFile, defaultFile, userUUID string, servers []map[string]any) (string, error) {
+func buildClashStandardProfile(cfg config.Config, customFile, defaultFile, userUUID string, servers []map[string]any, replacement bool) (string, error) {
 	template, err := loadRuleTemplate(cfg, customFile, defaultFile)
 	if err != nil {
 		return "", err
+	}
+	if replacement && !replacementClashTemplate(template) {
+		return "", errSubscriptionTemplate
 	}
 
 	proxies := make([]any, 0)
@@ -738,10 +743,13 @@ func loadRuleTemplateRaw(cfg config.Config, customFile, defaultFile string) ([]b
 	return raw, nil
 }
 
-func buildSurgeProfile(cfg config.Config, customFile, defaultFile, subscribeURL, subscribeDomain string, subscribe usersvc.Subscribe, userUUID string, servers []map[string]any, surfboard bool) (string, error) {
+func buildSurgeProfile(cfg config.Config, customFile, defaultFile, subscribeURL, subscribeDomain string, subscribe usersvc.Subscribe, userUUID string, servers []map[string]any, surfboard, replacement bool) (string, error) {
 	raw, err := loadRuleTemplateRaw(cfg, customFile, defaultFile)
 	if err != nil {
 		return "", err
+	}
+	if replacement && !replacementSurgeTemplate(string(raw)) {
+		return "", errSubscriptionTemplate
 	}
 
 	proxies := make([]string, 0, len(servers))
@@ -1012,7 +1020,7 @@ func filterEmptyStrings(values []string) []string {
 	return filtered
 }
 
-func buildSingBoxProfile(cfg config.Config, customFile, defaultFile, userUUID string, servers []map[string]any) (string, error) {
+func buildSingBoxProfile(cfg config.Config, customFile, defaultFile, userUUID string, servers []map[string]any, replacement bool) (string, error) {
 	raw, err := loadRuleTemplateRaw(cfg, customFile, defaultFile)
 	if err != nil {
 		return "", err
@@ -1021,6 +1029,9 @@ func buildSingBoxProfile(cfg config.Config, customFile, defaultFile, userUUID st
 	template := map[string]any{}
 	if err := json.Unmarshal(raw, &template); err != nil {
 		return "", fmt.Errorf("decode sing-box profile: %w", err)
+	}
+	if replacement && !replacementSingBoxTemplate(template) {
+		return "", errSubscriptionTemplate
 	}
 
 	proxies := make([]map[string]any, 0, len(servers))
@@ -1310,27 +1321,22 @@ func buildSingBoxHysteria2Outbound(userUUID string, server map[string]any) map[s
 
 func assignSingBoxHysteriaPorts(proxy map[string]any, server map[string]any) {
 	rawPort := firstNonEmptyString(serverString(server, "mport"), serverString(server, "port"))
-	if rawPort == "" {
-		proxy["server_port"] = serverInt64(server, "port")
-		return
-	}
 	parts := strings.Split(rawPort, ",")
 	if len(parts) == 1 && !strings.Contains(parts[0], "-") {
-		parsed, _ := strconv.ParseInt(strings.TrimSpace(parts[0]), 10, 64)
-		proxy["server_port"] = parsed
+		if port, err := strconv.ParseUint(strings.TrimSpace(parts[0]), 10, 16); err == nil && port > 0 {
+			proxy["server_port"] = int64(port)
+		}
 		return
 	}
 	portRanges := make([]string, 0, len(parts))
 	for _, part := range parts {
 		part = strings.TrimSpace(part)
-		if strings.Contains(part, "-") {
-			portRanges = append(portRanges, strings.ReplaceAll(part, "-", ":"))
+		if !strings.Contains(part, "-") {
+			// A singleton in a hopping list is a range of length one.
+			// Omitting it would change the rendered primary port.
+			part += "-" + part
 		}
-	}
-	if len(portRanges) == 0 {
-		parsed, _ := strconv.ParseInt(strings.TrimSpace(parts[0]), 10, 64)
-		proxy["server_port"] = parsed
-		return
+		portRanges = append(portRanges, strings.ReplaceAll(part, "-", ":"))
 	}
 	proxy["server_ports"] = portRanges
 }
@@ -1972,6 +1978,9 @@ func normalizeSubscribeServer(server map[string]any) (string, map[string]any) {
 		}
 		normalized["type"] = serverType
 	}
+	if usersvc.NormalizeRoutePort(normalized) == 0 {
+		return "", normalized
+	}
 	if serverType == "hysteria" && serverInt64(normalized, "version") == 2 {
 		return "hysteria2", normalized
 	}
@@ -2166,7 +2175,7 @@ func clashPrimaryPortString(server map[string]any) (string, bool) {
 func clashPortHopping(server map[string]any) string {
 	for _, raw := range []string{serverString(server, "mport"), serverString(server, "port")} {
 		raw = strings.TrimSpace(raw)
-		if strings.Contains(raw, "-") {
+		if strings.ContainsAny(raw, "-,") {
 			return raw
 		}
 	}
@@ -2668,7 +2677,9 @@ func encodeQuery(params map[string]string) string {
 }
 
 func rawURLEncode(value string) string {
-	return strings.ReplaceAll(url.PathEscape(value), "+", "%20")
+	// PathEscape already encodes a space as %20. A literal plus is part
+	// of the node name, including when that name distinguishes two routes.
+	return strings.ReplaceAll(url.PathEscape(value), "+", "%2B")
 }
 
 func encodeURIComponent(value string) string {

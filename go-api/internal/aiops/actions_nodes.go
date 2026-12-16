@@ -11,7 +11,35 @@ import (
 	"time"
 
 	"forest/go-api/internal/admin"
+	"forest/go-api/internal/platform/postgres"
 )
+
+var errNeedsRoutePreview = errors.New("本站已启用分组下发。请到节点管理预览受影响的用户和节点后提交")
+
+// Older action cards can outlive a routing switch. Check on both proposal and
+// approval, leaving unrelated edits such as renames available in either mode.
+func requireDirectNodeEdit(ctx context.Context, tx *sql.Tx, changes map[string]any) error {
+	if changes != nil {
+		affectsRoutes := false
+		for _, name := range []string{"host", "port", "show", "group_id", "independent_entry"} {
+			if _, ok := changes[name]; ok {
+				affectsRoutes = true
+				break
+			}
+		}
+		if !affectsRoutes {
+			return nil
+		}
+	}
+	active, err := postgres.RoutingActive(ctx, tx)
+	if err != nil {
+		return err
+	}
+	if active {
+		return errNeedsRoutePreview
+	}
+	return nil
+}
 
 type nodeUpdatePayload struct {
 	NodeType string         `json:"node_type"`
@@ -67,6 +95,9 @@ func (s *Service) captureNodeUpdateAction(ctx context.Context, tx *sql.Tx, spec 
 	if admin.ValidateAIManagedNodeChanges(p.NodeType, p.Changes) != nil {
 		return nil, "", "", ErrValidation
 	}
+	if err := requireDirectNodeEdit(ctx, tx, p.Changes); err != nil {
+		return nil, "", "", err
+	}
 	row, snapshot, err := loadNodeUpdateRow(ctx, tx, p.NodeType, p.NodeID, true)
 	if err != nil {
 		return nil, "", "", err
@@ -89,6 +120,9 @@ func applyNodeUpdateAction(ctx context.Context, tx *sql.Tx, a Action) error {
 	var p nodeUpdatePayload
 	if a.Kind != "node_update" || json.Unmarshal(a.Payload, &p) != nil || p.NodeID != a.TargetID || p.NodeType != a.TargetType {
 		return ErrValidation
+	}
+	if err := requireDirectNodeEdit(ctx, tx, p.Changes); err != nil {
+		return err
 	}
 	row, _, err := loadNodeUpdateRow(ctx, tx, p.NodeType, p.NodeID, true)
 	if err != nil {

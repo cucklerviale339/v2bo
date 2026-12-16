@@ -1,0 +1,214 @@
+.eo-board,
+.eo-detail,
+.eo-form,
+.eo-form fieldset,
+.eo-impact,
+.eo-checks {
+  display: flex;
+  flex-direction: column;
+  min-width: 0;
+  gap: 16px;
+  font-variant-numeric: tabular-nums;
+  color: #263342;
+}
+.eo-mobile {
+  display: none;
+}
+@media (max-width: 767px) {
+  .eo-mobile {
+    display: block;
+    margin-top: 4px;
+  }
+}
+.eo-form .ant-alert.ant-alert-info,
+.eo-detail .ant-alert.ant-alert-info {
+  background: #f1f6fb;
+  border-color: #cbddec;
+  color: #253c55;
+}
+.eo-form .ant-alert.ant-alert-warning,
+.eo-detail .ant-alert.ant-alert-warning {
+  background: #fff8ea;
+  border-color: #f0d7a9;
+  color: #65420b;
+}
+.eo-form .ant-alert-message,
+.eo-detail .ant-alert-message,
+.eo-detail .ant-alert-description {
+  color: inherit;
+  overflow-wrap: anywhere;
+}
+.eo-form .eo-caption,
+.eo-detail .eo-caption {
+  overflow-wrap: anywhere;
+}
+.eo-board .ant-table-cell .ant-btn {
+  padding-inline: 6px;
+}
+.eo-board {
+  padding: 18px 24px 26px;
+}
+.eo-detail h3,
+.eo-detail h4,
+.eo-detail p,
+.eo-form p {
+  margin: 0;
+  overflow-wrap: anywhere;
+}
+.eo-detail h3 {
+  font-size: 18px;
+  font-weight: 600;
+}
+.eo-detail h4 {
+  margin-top: 8px;
+}
+.eo-caption,
+.eo-form small,
+.eo-checks small,
+.eo-detail p,
+.eo-form p {
+  font-size: 13px;
+  color: #606d7d;
+  line-height: 1.65;
+}
+.eo-detail details {
+  border-block: 1px solid #e7e9ed;
+  padding: 14px 0;
+}
+.eo-detail summary {
+  cursor: pointer;
+}
+.eo-detail .ar-line {
+  padding-top: 10px;
+}
+.eo-numbers {
+  display: grid;
+  grid-template-columns: repeat(3, 1fr);
+  gap: 12px;
+  color: #606d7d;
+  font-size: 13px;
+  padding: 14px 0;
+  border-block: 1px solid #e7e9ed;
+}
+.eo-numbers strong {
+  display: block;
+  color: #172334;
+  font-size: 21px;
+  font-weight: 600;
+  margin-top: 4px;
+}
+.eo-form {
+  padding-block: 8px;
+}
+.eo-form fieldset {
+  border: 0;
+  padding: 0;
+  margin: 0;
+}
+.eo-form label:not(.ant-checkbox-wrapper) {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+.eo-form .ant-select,
+.eo-form .ant-input-number-group-wrapper {
+  width: 100%;
+}
+.eo-impact {
+  background: #f5f8fb;
+  border-left: 3px solid #3475ac;
+  padding: 14px;
+  gap: 8px;
+}
+.eo-path,
+.eo-counts {
+  display: flex;
+  align-items: center;
+  gap: 12px;
+  flex-wrap: wrap;
+  overflow-wrap: anywhere;
+}
+.eo-record {
+  padding: 0 0 14px;
+  border-bottom: 1px solid #e7eaee;
+  line-height: 1.8;
+  overflow-wrap: anywhere;
+}
+.eo-record .ar-between > span {
+  font-size: 12px;
+  color: #637080;
+}
+.eo-counts {
+  font-size: 13px;
+  color: #43546a;
+}
+.eo-warning {
+  color: #995308;
+}
+.eo-host {
+  overflow-wrap: anywhere;
+  text-align: left;
+}
+.eo-search {
+  max-width: 350px;
+}
+.eo-board .ant-table-cell {
+  overflow-wrap: anywhere;
+}
+.eo-board .ant-segmented {
+  max-width: 100%;
+  overflow-x: auto;
+}
+@media (max-width: 680px) {
+  .eo-board {
+    padding: 12px 8px;
+    gap: 12px;
+  }
+  .eo-board .ant-table-cell {
+    padding: 8px 4px !important;
+    font-size: 12px;
+  }
+  .eo-board .ant-segmented-item-label {
+    padding-inline: 8px;
+    font-size: 13px;
+  }
+  .eo-numbers {
+    gap: 6px;
+    font-size: 12px;
+  }
+  .eo-counts {
+    gap: 6px 10px;
+  }
+  .eo-detail .ar-between,
+  .eo-record .ar-between {
+    flex-wrap: wrap;
+  }
+}
+
+.eo-overview {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px 22px;
+  font-size: 13px;
+  color: #455467;
+  font-variant-numeric: tabular-nums;
+}
+.eo-overview b {
+  color: #132c46;
+  font-size: 15px;
+}
+.eo-route-row {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) auto;
+  gap: 12px;
+  padding: 10px 0;
+  align-items: start;
+  overflow-wrap: anywhere;
+  border-bottom: 1px solid #eff1f4;
+}
+.eo-route-row:last-child {
+  border: 0;
+}
+.eo-board .eo-search.ant-input-search {
+  max-width: 460px;
+}

@@ -1,17 +1,32 @@
-import React, { useEffect, useMemo, useRef, useState } from 'react';
-import { Button, Card, Form, Input, InputNumber, Modal, Popconfirm, Segmented, Select, Space, Spin, Switch, Table, Tag, message } from 'antd';
-import { DeleteOutlined, PlusOutlined } from '@ant-design/icons';
+import React, { useEffect, useRef, useState } from 'react';
+import {
+  Alert,
+  Button,
+  Dropdown,
+  Empty,
+  Form,
+  Input,
+  InputNumber,
+  Modal,
+  Popconfirm,
+  Segmented,
+  Select,
+  Space,
+  Spin,
+  Switch,
+  message,
+} from 'antd';
+import { DeleteOutlined, PlusOutlined, DownOutlined, LeftOutlined, RightOutlined } from '@ant-design/icons';
 import { apiGet, apiPost } from '../lib/api';
-
-function splitList(value: any): string[] {
-  if (Array.isArray(value)) return value.map((item) => String(item).trim()).filter(Boolean);
-  return String(value || '').split(/[\n,]+/).map((item) => item.trim()).filter((item, index, arr) => !!item && arr.indexOf(item) === index);
-}
-
-function splitLines(value: any): string[] {
-  const values = Array.isArray(value) ? value : String(value || '').split(/\r?\n/);
-  return values.map((item) => String(item).trim()).filter(Boolean);
-}
+import AddressReport from './AddressReport';
+import { GlobalSearch } from './AddressMembers';
+import { confirmChange, type Group } from './AddressShared';
+import { chooseGroup } from './AddressModel';
+import { Overview } from './AddressOverview';
+import { VersionHistory, Review, type Action } from './AddressChange';
+import { UserEmailSelect, splitList, splitLines } from './AddressPicker';
+export { UserEmailSelect } from './AddressPicker';
+import './AddressReport.css';
 
 function normalizeRule(rule: any = {}, index = 0) {
   return {
@@ -21,7 +36,7 @@ function normalizeRule(rule: any = {}, index = 0) {
     extra_nodes: splitLines(rule.extra_nodes).join('\n'),
     extra_nodes_position: rule.extra_nodes_position === 'before' ? 'before' : 'replace',
     enabled: rule.enabled === undefined ? true : !!Number(rule.enabled),
-    sort: rule.sort ?? index,
+    sort: rule.id ? rule.sort : (rule.sort ?? index),
   };
 }
 
@@ -45,207 +60,256 @@ function savePayload(values: any) {
       extra_nodes: splitLines(rule.extra_nodes),
       extra_nodes_position: rule.extra_nodes_position === 'before' ? 'before' : 'replace',
       enabled: rule.enabled ? 1 : 0,
-      sort: rule.sort ?? index,
+      sort: rule.id ? rule.sort : (rule.sort ?? index),
     })),
   };
 }
 
-function ruleSummary(rule: any) {
-  const parts: string[] = [];
-  if (splitList(rule.match_user_ids).length) parts.push('明确ID');
-  if (splitList(rule.match_user_id_ranges).length) parts.push('ID范围');
-  const extraNodeCount = splitLines(rule.extra_nodes).length;
-  if (extraNodeCount) parts.push(`额外节点 ${extraNodeCount}`);
-  return parts.length ? parts.join(' / ') : '未配置条件';
+type EditMode = 'batch' | 'settings' | 'create';
+function ruleProblem(rule: any) {
+  const ids = splitList(rule.match_user_ids);
+  const ranges = splitList(rule.match_user_id_ranges);
+  if (!ids.length && !ranges.length) return '请选择用户或填写用户 ID 范围';
+  if (ids.some((id) => !/^[1-9]\d*$/.test(id))) return '用户 ID 必须为正整数';
+  if (
+    ranges.some(
+      (s) => !/^([1-9]\d*)\s*-\s*([1-9]\d*)$/.test(s) || Number(s.split('-')[0]) > Number(s.split('-')[1]),
+    )
+  )
+    return '请填写从小到大的 ID 范围，例如 1-100';
+  if (!String(rule.host || '').trim() && !splitLines(rule.extra_nodes).length) return '请填写下发地址或额外节点';
+}
+function RuleList({ form, current, select }: { form: any; current: number; select: (n: number) => void }) {
+  const rules = Form.useWatch('rules', { form, preserve: true }) || form.getFieldValue('rules') || [];
+  return (
+    <Form.List name="rules">
+      {(fields, { add, remove }) => {
+        const field = fields[current];
+        return (
+          <>
+            <div className="ar-batch-picker">
+              <Select
+                showSearch
+                optionFilterProp="label"
+                aria-label="选择要修改的规则"
+                placeholder="尚无规则"
+                style={{ flex: 1, minWidth: 150 }}
+                value={field?.name}
+                onChange={select}
+                options={fields.map((f) => {
+                  const item = rules[f.name] || {};
+                  const title = [
+                    item.id ? '#' + item.id : '新规则 ' + (f.name + 1),
+                    item.name,
+                    item.host || '额外节点',
+                  ]
+                    .filter(Boolean)
+                    .join('  ·  ');
+                  return { label: title, value: f.name };
+                })}
+              />
+              <Space.Compact>
+                <Button
+                  aria-label="上一条规则"
+                  icon={<LeftOutlined />}
+                  disabled={!current}
+                  onClick={() => select(current - 1)}
+                />
+                <Button
+                  aria-label="下一条规则"
+                  icon={<RightOutlined />}
+                  disabled={current >= fields.length - 1}
+                  onClick={() => select(current + 1)}
+                />
+              </Space.Compact>
+              <Button
+                icon={<PlusOutlined />}
+                onClick={() => {
+                  select(fields.length);
+                  add(
+                    normalizeRule({
+                      name: '',
+                      host: '',
+                      enabled: 1,
+                      sort: Math.max(-1, ...rules.map((r: any) => r?.sort ?? 0)) + 1,
+                    }),
+                  );
+                }}
+              >
+                添加规则
+              </Button>
+            </div>
+            {field && (
+              <div className="ar-batch-current" key={field.key}>
+                <div className="ar-between">
+                  <span className="ar-muted">
+                    第 {current + 1} / {fields.length} 条 · 切换规则保留本次编辑，核对后统一保存
+                  </span>
+                  <Popconfirm
+                    title="从本次配置中移除这条规则？"
+                    okText="移除"
+                    cancelText="取消"
+                    onConfirm={() => {
+                      remove(field.name);
+                      select(Math.max(0, current - 1));
+                    }}
+                  >
+                    <Button type="text" danger size="small" icon={<DeleteOutlined />}>
+                      移除
+                    </Button>
+                  </Popconfirm>
+                </div>
+                <div className="form-grid">
+                  <div className="form-col-8">
+                    <Form.Item name={[field.name, 'name']} label="规则名称">
+                      <Input maxLength={255} />
+                    </Form.Item>
+                  </div>
+                  <div className="form-col-10">
+                    <Form.Item name={[field.name, 'host']} label="下发地址">
+                      <Input maxLength={255} placeholder="域名或 IP" />
+                    </Form.Item>
+                  </div>
+                  <div className="form-col-3">
+                    <Form.Item name={[field.name, 'sort']} label="排序">
+                      <InputNumber style={{ width: '100%' }} min={0} max={2147483647} precision={0} />
+                    </Form.Item>
+                  </div>
+                  <div className="form-col-3">
+                    <Form.Item name={[field.name, 'enabled']} label="启用" valuePropName="checked">
+                      <Switch />
+                    </Form.Item>
+                  </div>
+                  <div className="form-col-12">
+                    <Form.Item name={[field.name, 'match_user_ids']} label="明确用户">
+                      <UserEmailSelect />
+                    </Form.Item>
+                  </div>
+                  <div className="form-col-12">
+                    <Form.Item name={[field.name, 'match_user_id_ranges']} label="用户 ID 范围">
+                      <Select mode="tags" tokenSeparators={[',', '，']} placeholder="例如 1-100，回车确认" />
+                    </Form.Item>
+                  </div>
+                  <details className="form-col-24" open={!!rules[current]?.extra_nodes}>
+                    <summary>额外节点设置</summary>
+                    <Form.Item name={[field.name, 'extra_nodes']} label="额外节点" extra="每行一条完整节点链接。">
+                      <Input.TextArea rows={3} autoComplete="off" />
+                    </Form.Item>
+                    <Form.Item name={[field.name, 'extra_nodes_position']} label="下发方式">
+                      <Segmented
+                        options={[
+                          { label: '覆盖原节点', value: 'replace' },
+                          { label: '置于原节点之前', value: 'before' },
+                        ]}
+                      />
+                    </Form.Item>
+                  </details>
+                </div>
+              </div>
+            )}
+          </>
+        );
+      }}
+    </Form.List>
+  );
 }
 
-function validateUserIDs(_: any, value: any) {
-  const invalid = splitList(value).find((item) => !/^[1-9]\d*$/.test(item));
-  return invalid ? Promise.reject(new Error('用户ID必须是正整数')) : Promise.resolve();
-}
-
-function validateUserIDRanges(_: any, value: any) {
-  const invalid = splitList(value).find((item) => !/^[1-9]\d*\s*-\s*[1-9]\d*$/.test(item));
-  return invalid ? Promise.reject(new Error('ID范围格式应为起始ID-结束ID')) : Promise.resolve();
-}
-
-type UserLookupOption = {
-  value: string;
-  label: string;
-  email?: string;
-};
-
-function mergeUserLookupOptions(current: UserLookupOption[], rows: any): UserLookupOption[] {
-  const next = new Map(current.map((item) => [item.value, item]));
-  (Array.isArray(rows) ? rows : []).forEach((row: any) => {
-    const id = String(row?.id || '').trim();
-    const email = String(row?.email || '').trim();
-    if (!/^[1-9]\d*$/.test(id) || !email) return;
-    next.set(id, { value: id, label: `${email}（ID: ${id}）`, email });
-  });
-  return Array.from(next.values());
-}
-
-export function UserEmailSelect({ value, onChange, id, selectionOnly = false }: { value?: any; onChange?: (value: string[]) => void; id?: string; selectionOnly?: boolean }) {
-  const selectedIDs = splitList(value);
-  const selectedKey = selectedIDs.join(',');
-  const [options, setOptions] = useState<UserLookupOption[]>([]);
-  const [searchResultIDs, setSearchResultIDs] = useState<string[]>([]);
-  const [searching, setSearching] = useState(false);
-  const [searchAttempted, setSearchAttempted] = useState(false);
-  const [searchFailed, setSearchFailed] = useState(false);
-  const [pickerOpen, setPickerOpen] = useState(false);
-  const searchTimer = useRef<ReturnType<typeof window.setTimeout> | null>(null);
-  const searchSequence = useRef(0);
-  const hydratedIDs = useRef(new Set<string>());
-
-  useEffect(() => {
-    if (!selectedKey) return;
-    let active = true;
-    // The lookup API accepts at most 100 IDs; keep large fixed rosters within that limit.
-    const missing = selectedIDs.filter(item => !hydratedIDs.current.has(item));
-    void (async () => {
-      for (let start = 0; active && start < missing.length; start += 100) {
-        const batch = missing.slice(start, start + 100);
-        try {
-          const res = await apiGet('/user/lookup', { ids: batch.join(',') });
-          if (!active) return;
-          batch.forEach(item => hydratedIDs.current.add(item));
-          setOptions((current) => mergeUserLookupOptions(current, res?.data));
-        } catch { return; }
-      }
-    })();
-    return () => { active = false; };
-  }, [selectedKey]);
-
-  useEffect(() => () => {
-    if (searchTimer.current !== null) window.clearTimeout(searchTimer.current);
-  }, []);
-
-  const selectOptions = useMemo(() => {
-    const known = new Map(options.map((item) => [item.value, item]));
-    const next = new Map<string, UserLookupOption>();
-    [...searchResultIDs, ...selectedIDs].forEach((id) => {
-      if (next.has(id)) return;
-      next.set(id, known.get(id) || { value: id, label: `用户 ID: ${id}` });
-    });
-    return Array.from(next.values());
-  }, [options, searchResultIDs, selectedKey]);
-
-  const search = (raw: string) => {
-    if (searchTimer.current !== null) window.clearTimeout(searchTimer.current);
-    const keyword = raw.trim();
-    const sequence = ++searchSequence.current;
-    setSearchFailed(false);
-    setSearchResultIDs([]);
-    if (!keyword) {
-      setSearching(false);
-      setSearchAttempted(false);
-      return;
-    }
-
-    setSearchAttempted(true);
-    searchTimer.current = window.setTimeout(async () => {
-      setSearching(true);
-      try {
-        const params = /^[1-9]\d*$/.test(keyword) ? { ids: keyword } : { keyword, limit: 20 };
-        const res = await apiGet('/user/lookup', params);
-        if (sequence !== searchSequence.current) return;
-        const resultOptions = mergeUserLookupOptions([], res?.data);
-        setOptions((current) => mergeUserLookupOptions(current, res?.data));
-        setSearchResultIDs(resultOptions.map((item) => item.value));
-      } catch {
-        if (sequence === searchSequence.current) setSearchFailed(true);
-      } finally {
-        if (sequence === searchSequence.current) setSearching(false);
-      }
-    }, 350);
-  };
-
-  return <Select
-    id={id}
-    className={selectionOnly ? 'investigation-roster-select' : undefined}
-    mode={selectionOnly ? 'multiple' : 'tags'}
-    allowClear
-    showSearch
-    filterOption={selectionOnly ? (_, option) => !!option && searchResultIDs.includes(option.value) && !selectedIDs.includes(option.value) : false}
-    open={selectionOnly ? pickerOpen : undefined}
-    onOpenChange={selectionOnly ? setPickerOpen : undefined}
-    onSelect={selectionOnly ? () => setPickerOpen(false) : undefined}
-    tokenSeparators={[',', '，']}
-    value={selectedIDs}
-    options={selectOptions}
-    loading={searching}
-    maxTagCount={selectionOnly ? undefined : 'responsive'}
-    placeholder="输入邮箱搜索，或输入用户ID"
-    onSearch={search}
-    onChange={(values) => {
-      const items = splitList(values);
-      const optionByEmail = new Map(options.filter((item) => item.email).map((item) => [String(item.email).toLowerCase(), item.value]));
-      const ids: string[] = [];
-      let invalid = false;
-      items.forEach((item) => {
-        if (/^[1-9]\d*$/.test(item)) {
-          ids.push(item);
-          return;
-        }
-        const matchedID = optionByEmail.get(item.toLowerCase());
-        if (matchedID) ids.push(matchedID);
-        else invalid = true;
-      });
-      if (invalid) message.warning('邮箱需要从检索结果中选择');
-      onChange?.(Array.from(new Set(ids)));
-    }}
-    notFoundContent={searching ? <Spin size="small" /> : searchFailed ? '检索失败' : searchAttempted ? '未找到用户' : '输入邮箱或用户ID'}
-  />;
-}
-
-export default function NodeAddressPage() {
-  const [rows, setRows] = useState<any[]>([]);
-  const [loading, setLoading] = useState(false);
+export default function NodeAddressPage({path=''}:{path?:string}) {
+  const params = new URLSearchParams(path.split('?')[1]);
+  const [rows, setRows] = useState<Group[]>([]);
+  const [selected, selectGroup] = useState<number>();
+  const [loading, setLoading] = useState(true);
+  const [error, fail] = useState('');
   const [saving, setSaving] = useState(false);
-  const [togglingID, setTogglingID] = useState<any>(null);
+  const [togglingID, setTogglingID] = useState<number>();
   const [edit, setEdit] = useState<any>(null);
+  const [mode, setMode] = useState<EditMode>('settings');
+  const [current, selectRule] = useState(0);
   const [form] = Form.useForm();
+  const [overview, openOverview] = useState<{ view: string; q?: string }>();
+  const [versions, openVersions] = useState<number>();
+  const [batch, review] = useState<Action>();
+  const [canPreview, allow] = useState(false);
+  const [epoch, renew] = useState(0);
+  const [preview, togglePreview] = useState(false);
+  const sequence = useRef(0);
+  const group = chooseGroup(rows, selected);
 
-  const load = async () => {
+  const load = async (created?: string) => {
+    const ticket = ++sequence.current;
     setLoading(true);
+    fail('');
     try {
-      const res = await apiGet('/server/address/fetch');
-      setRows(Array.isArray(res.data) ? res.data : []);
+      const res = await apiGet('/server/address/fetch', {}, { cache: 'no-store' });
+      if (sequence.current !== ticket) return;
+      if (!Array.isArray(res.data)) throw new Error('地址组数据不完整，请重试');
+      const list: Group[] = res.data;
+      setRows(list);
+      const added = created && list.find((g) => g.name === created && !rows.some((r) => r.id === g.id));
+      selectGroup((prev) => (added ? added.id : chooseGroup(list, prev)?.id));
+      renew((v) => v + 1);
     } catch (e: any) {
-      message.error(e.message || '加载失败');
+      if (sequence.current === ticket) fail(e.message || '读取失败');
     } finally {
-      setLoading(false);
+      if (sequence.current === ticket) setLoading(false);
     }
   };
-
-  useEffect(() => { load(); }, []);
-
-  const openEditor = (row?: any) => {
-    const next = normalizeGroup(row || { name: '', description: '', enabled: true });
-    setEdit(next);
-    form.resetFields();
-    form.setFieldsValue(next);
+  const changed = () => {
+    review(undefined);
+    openVersions(undefined);
+    setEdit(null);
+    togglePreview(false);
+    void load();
   };
-
+  useEffect(() => {
+    void load();
+    return () => {
+      sequence.current++;
+    };
+  }, []);
+  const openEditor = (nextMode: EditMode) => {
+    const next = normalizeGroup(nextMode === 'create' ? { name: '', description: '', enabled: true } : group);
+    next.rules = next.rules.filter((r: any) => !r.archived_at);
+    setMode(nextMode);
+    selectRule(0);
+    setEdit(next);
+  };
   const save = async () => {
     setSaving(true);
     try {
-      const values = await form.validateFields();
-      await apiPost('/server/address/save', savePayload({ ...edit, ...values }));
-      message.success('保存成功');
+      await form.validateFields();
+      // Only one rule is mounted at a time. Include untouched and previously
+      // visited rows, along with their original IDs, in the reviewed draft.
+      const values = form.getFieldsValue(true);
+      const draft = { ...edit, ...values, rules: mode === 'settings' ? edit.rules : (values.rules ?? edit.rules) };
+      if (mode !== 'settings') {
+        for (const [i, r] of draft.rules.entries()) {
+          const problem = ruleProblem(r);
+          if (problem) {
+            selectRule(i);
+            message.warning('第 ' + (i + 1) + ' 条规则，' + problem);
+            return;
+          }
+        }
+      }
+      if (edit.id) {
+        const res = await apiGet('/server/address/report', { id: edit.id }, { cache: 'no-store' });
+        allow(!!res.data?.CanPreview && !!res.data?.Enabled && !!edit.enabled);
+        review({ group: edit.id, operation: 'batch', revision: edit.revision, config: savePayload(draft) });
+        return;
+      }
+      await apiPost('/server/address/save', savePayload(draft));
+      message.success('已创建地址组');
       setEdit(null);
-      load();
+      void load(draft.name);
     } catch (e: any) {
       if (!e?.errorFields) message.error(e.message || '保存失败');
     } finally {
       setSaving(false);
     }
   };
-
   const drop = async (row: any) => {
-    await apiPost('/server/address/drop', { id: row.id }, { form: true });
+    await apiPost('/server/address/drop', { id: row.id, revision: row.revision }, { form: true });
     message.success('已删除');
     load();
   };
@@ -253,78 +317,206 @@ export default function NodeAddressPage() {
   const toggleEnabled = async (row: any, enabled: boolean) => {
     setTogglingID(row.id);
     try {
-      await apiPost('/server/address/save', savePayload({ ...normalizeGroup(row), enabled }));
+      if (!(await confirmChange(row, enabled ? '启用' : '停用'))) return;
+      await apiPost('/server/address/save', {
+        id: row.id,
+        enabled: enabled ? 1 : 0,
+        toggle_only: 1,
+        revision: row.revision,
+      });
       message.success('保存成功');
       load();
     } catch (e: any) {
       message.error(e.message || '保存失败');
       load();
     } finally {
-      setTogglingID(null);
+      setTogglingID(undefined);
     }
   };
 
-  const columns: any[] = [
-    { title: 'ID', dataIndex: 'id', width: 80 },
-    { title: '地址组名称', dataIndex: 'name', width: 180 },
-    { title: '说明', dataIndex: 'description', render: (value: any) => value || '-' },
-    { title: '统一入口', dataIndex: 'fixed_host', width: 152, render: (value: string) => value || '—' },
-    { title: '规则', dataIndex: 'rules', width: 260, render: (rules: any[]) => {
-      const list = Array.isArray(rules) ? rules : [];
-      if (!list.length) return '无规则';
-      return <Space wrap>{list.map((rule, index) => <Tag key={rule.id || index}>{rule.name || ruleSummary(rule)}</Tag>)}</Space>;
-    } },
-    { title: '绑定节点', dataIndex: 'bindings', width: 150, render: (bindings: any[]) => {
-      const count = Array.isArray(bindings) ? bindings.length : 0;
-      return count ? `${count} 个节点` : '-';
-    } },
-    { title: '启用', dataIndex: 'enabled', width: 90, render: (enabled: any, row: any) => <Switch size="small" checked={!!Number(enabled)} loading={togglingID === row.id} onChange={(checked) => toggleEnabled(row, checked)} /> },
-    { title: '操作', dataIndex: 'action', align: 'right', width: 120, render: (_: any, row: any) => <Space split={<span className="ant-divider ant-divider-vertical" />}><a onClick={() => openEditor(row)}>编辑</a><Popconfirm title="确认删除？" onConfirm={() => drop(row)}><a>删除</a></Popconfirm></Space> },
-  ];
-
-  return <div className="legacy-page node-address-page">
-    <div className="content-heading">节点地址</div>
-    <Spin spinning={loading}>
-      <Card className="block-card" styles={{ body: { padding: 0 } }}>
-        <div className="forest-table-action"><Button icon={<PlusOutlined />} onClick={() => openEditor()}>新建地址组</Button></div>
-        <Table className="forest-table" rowKey="id" tableLayout="auto" columns={columns} dataSource={rows} pagination={false} scroll={{ x: 760 }} />
-      </Card>
-    </Spin>
-
-    <Modal title={edit?.id ? '编辑地址组' : '新建地址组'} open={!!edit} onCancel={() => setEdit(null)} onOk={save} okText="提交" confirmLoading={saving} width={960} destroyOnHidden>
-      <Form form={form} layout="vertical" className="legacy-node-address-form">
-        <Form.Item name="id" hidden><Input /></Form.Item>
-        <Form.Item name="name" label="地址组名称" rules={[{ required: true, message: '请输入地址组名称' }]}><Input placeholder="请输入地址组名称" /></Form.Item>
-        <Form.Item name="description" label="说明"><Input placeholder="请输入说明" /></Form.Item>
-        <Form.Item name="fixed_host" label="统一入口" tooltip="为此地址组实际下发的节点使用统一地址。留空恢复原地址规则。"><Input maxLength={253} /></Form.Item>
-        <Form.List name="rules">
-          {(fields, { add, remove }) => <>
-            <div className="node-address-rule-head">
-              <span>地址规则</span>
-              <Button size="small" icon={<PlusOutlined />} onClick={() => add({ name: '', host: '', extra_nodes: '', extra_nodes_position: 'replace', enabled: true, sort: fields.length })}>添加规则</Button>
-            </div>
-            {fields.map((field, index) => <div key={field.key} className="node-address-rule-item">
-              <div className="node-address-rule-title">
-                <span>规则 {index + 1}</span>
-                <Button size="small" danger icon={<DeleteOutlined />} onClick={() => remove(field.name)} />
-              </div>
-              <div className="form-grid">
-                <div className="form-col-8"><Form.Item name={[field.name, 'name']} label="规则名称"><Input placeholder="规则名称" /></Form.Item></div>
-                <div className="form-col-10"><Form.Item name={[field.name, 'host']} label="节点下发地址" dependencies={[['rules', field.name, 'extra_nodes']]} extra="额外节点为空时使用。" rules={[{ validator: async (_, value) => {
-                  const extraNodes = splitLines(form.getFieldValue(['rules', field.name, 'extra_nodes']));
-                  if (!String(value || '').trim() && !extraNodes.length) throw new Error('下发地址和额外节点至少填写一个');
-                } }]}><Input placeholder="example.com" /></Form.Item></div>
-                <div className="form-col-3"><Form.Item name={[field.name, 'sort']} label="排序"><InputNumber style={{ width: '100%' }} min={0} /></Form.Item></div>
-                <div className="form-col-3"><Form.Item name={[field.name, 'enabled']} label="启用" valuePropName="checked"><Switch /></Form.Item></div>
-                <div className="form-col-8"><Form.Item name={[field.name, 'match_user_ids']} label="明确用户" rules={[{ validator: validateUserIDs }]}><UserEmailSelect /></Form.Item></div>
-                <div className="form-col-8"><Form.Item name={[field.name, 'match_user_id_ranges']} label="用户ID范围" rules={[{ validator: validateUserIDRanges }]}><Select mode="tags" tokenSeparators={[',']} placeholder="例如 1-100，回车确认" /></Form.Item></div>
-                <div className="form-col-24"><Form.Item name={[field.name, 'extra_nodes']} label="额外下发节点" extra="一行一个完整节点 URI；可覆盖命中规则绑定的本站节点，或保留本站节点并置于其之前。"><Input.TextArea rows={4} placeholder={'trojan://password@example.com:443#备用节点\nvless://uuid@example.com:443?...'} /></Form.Item></div>
-                <div className="form-col-12"><Form.Item name={[field.name, 'extra_nodes_position']} label="额外节点方式"><Segmented block options={[{ label: '覆盖原节点', value: 'replace' }, { label: '置于原节点之前', value: 'before' }]} /></Form.Item></div>
-              </div>
-            </div>)}
-          </>}
-        </Form.List>
-      </Form>
-    </Modal>
-  </div>;
+  const remove = async () => {
+    if (!group) return;
+    try {
+      if (await confirmChange(group, '删除')) await drop(group);
+    } catch (e: any) {
+      message.error(e.message || '删除失败');
+    }
+  };
+  const actions: Record<string, () => void> = {
+    history: () => openVersions(group.id),
+    settings: () => openEditor('settings'),
+    create: () => openEditor('create'),
+    versions: () => openVersions(0),
+    toggle: () => void toggleEnabled(group, !Number(group.enabled)),
+    remove,
+    hosts: () => openOverview({ view: 'hosts' }),
+    issues: () => openOverview({ view: 'issues' }),
+  };
+  return (
+    <div className="legacy-page node-address-page">
+      <div className="content-heading ar-heading">
+        <div className="ar-title">
+          <h1>入口管理</h1>
+          {group && (
+            <>
+              <span className="ar-separator" />
+              {rows.length > 1 ? (
+                <Select
+                  className="ar-group-select"
+                  aria-label="切换地址组"
+                  showSearch
+                  optionFilterProp="label"
+                  value={group.id}
+                  onChange={(v) => {
+                    selectGroup(v);
+                    togglePreview(false);
+                  }}
+                  options={rows.map((g) => ({
+                    value: g.id,
+                    label: g.name + '  ·  #' + g.id + (g.enabled ? '' : '（停用）'),
+                  }))}
+                />
+              ) : (
+                <strong className="ar-group-name" title={group.name}>
+                  {group.name}
+                </strong>
+              )}
+              <span className={'ar-status ' + (group.enabled ? 'is-on' : '')}>
+                {group.enabled ? '已启用' : '已停用'}
+              </span>
+              <span className="ar-binding-count">{group.bindings?.length || 0} 个节点</span>
+            </>
+          )}
+        </div>
+        <div className="ar-head-actions">
+          {group && !preview && <GlobalSearch groups={rows} current={group} />}
+          {group && !preview && (
+            <Dropdown
+              trigger={['click']}
+              placement="bottomRight"
+              menu={{
+                onClick: ({ key }) => actions[key]?.(),
+                items: [
+                  { key: 'settings', label: '地址组设置' },
+                  { key: 'history', label: '本组版本' },
+                  { key: 'create', label: '新建地址组' },
+                  { key: 'versions', label: '全部版本' },
+                  { type: 'divider' },
+                  { key: 'hosts', label: '跨组入口关联' },
+                  { key: 'issues', label: '跨组检查' },
+                  { type: 'divider' },
+                  { key: 'toggle', label: (group.enabled ? '停用' : '启用') + '当前组', danger: !!group.enabled },
+                  { key: 'remove', label: '删除当前组', danger: true },
+                ],
+              }}
+            >
+              <Button loading={togglingID === group.id} disabled={loading || !!error}>
+                组管理 <DownOutlined />
+              </Button>
+            </Dropdown>
+          )}
+          {preview && <Button onClick={() => togglePreview(false)}>退出预览</Button>}
+        </div>
+      </div>
+      <Spin spinning={loading}>
+        {error ? (
+          <Alert type="error" message={error} action={<Button onClick={() => void load()}>重试</Button>} />
+        ) : group ? (
+          <AddressReport
+            key={group.id}
+            initialGroup={Number(params.get('allocation')) || 0}
+            initialHost={params.get('host') || ''}
+            group={group}
+            changed={changed}
+            refresh={epoch}
+            preview={preview}
+            toggle={togglePreview}
+            batch={() => openEditor('batch')}
+            lookup={(q) => openOverview({ view: 'hosts', q })}
+          />
+        ) : (
+          !loading && (
+            <Empty className="ar-no-group" description="还没有地址组">
+              <Space>
+                <Button onClick={() => openVersions(0)}>全部版本</Button>
+                <Button type="primary" icon={<PlusOutlined />} onClick={() => openEditor('create')}>
+                  新建地址组
+                </Button>
+              </Space>
+            </Empty>
+          )
+        )}
+      </Spin>
+      {overview && (
+        <Overview
+          groups={rows}
+          initial={overview.view}
+          initialQuery={overview.q}
+          close={() => openOverview(undefined)}
+        />
+      )}
+      {versions !== undefined && (
+        <VersionHistory group={versions} changed={changed} close={() => openVersions(undefined)} />
+      )}
+      {edit && (
+        <Modal
+          open
+          title={
+            mode === 'batch'
+              ? '批量编辑规则 · ' + edit.name
+              : mode === 'create'
+                ? '新建地址组'
+                : '地址组设置 · #' + edit.id
+          }
+          onCancel={() => setEdit(null)}
+          onOk={save}
+          okText={edit.id ? '核对变更' : '创建'}
+          cancelText="取消"
+          confirmLoading={saving}
+          width={mode === 'settings' ? 530 : 860}
+          destroyOnHidden
+          maskClosable={false}
+        >
+          <Form
+            form={form}
+            initialValues={edit}
+            clearOnDestroy
+            layout="vertical"
+            className="legacy-node-address-form"
+          >
+            {mode !== 'batch' && (
+              <>
+                <Form.Item
+                  name="name"
+                  label="地址组名称"
+                  rules={[{ required: true, whitespace: true, message: '请输入地址组名称' }]}
+                >
+                  <Input maxLength={255} />
+                </Form.Item>
+                <Form.Item name="description" label="说明">
+                  <Input placeholder="可选" />
+                </Form.Item>
+                <Form.Item name="fixed_host" label="统一入口" extra="设置后优先使用该地址，留空按规则下发。">
+                  <Input maxLength={253} placeholder="可选" />
+                </Form.Item>
+              </>
+            )}
+            {mode === 'settings' && (
+              <details>
+                <summary>已绑定节点 · {edit.bindings?.length || 0}</summary>
+                <div className="ar-wrap">
+                  {(edit.bindings || []).map((b: any) => b.server_type + ' #' + b.server_id).join('、') ||
+                    '暂无绑定'}
+                </div>
+              </details>
+            )}
+            {mode !== 'settings' && <RuleList form={form} current={current} select={selectRule} />}
+          </Form>
+        </Modal>
+      )}
+      {batch && (
+        <Review action={batch} close={() => review(undefined)} canPreview={canPreview} changed={changed} />
+      )}
+    </div>
+  );
 }

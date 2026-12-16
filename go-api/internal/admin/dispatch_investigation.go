@@ -59,6 +59,7 @@ type InvestigationGroup struct {
 	NormalSince              int64                       `json:"normal_since"`
 	NormalObservedAt         int64                       `json:"normal_observed_at"`
 	MemberCount              int                         `json:"member_count"`
+	EffectiveUserIDs         []string                    `json:"effective_user_ids,omitempty"`
 	ValidSubscriptionCount   int                         `json:"valid_subscription_count"`
 	PulledCount              int64                       `json:"pulled_count"`
 	PulledUserIDs            []string                    `json:"-"`
@@ -109,6 +110,9 @@ func (s *DBService) ensureInvestigation(ctx context.Context) error {
 	if err := s.ensureDispatchHistorySchema(ctx); err != nil {
 		return err
 	}
+	if routed, err := routeLifecycleActive(ctx, s.db); err != nil || routed {
+		return err
+	}
 	if err := s.ensureDispatchAutoSplitSchema(ctx); err != nil {
 		return err
 	}
@@ -146,6 +150,9 @@ func (s *DBService) migrateInvestigationNames(ctx context.Context) error {
 	}
 	defer tx.Rollback()
 	if _, err = tx.ExecContext(ctx, `SELECT pg_advisory_xact_lock(7642309023)`); err != nil {
+		return err
+	}
+	if routed, err := routeLifecycleActive(ctx, tx); err != nil || routed {
 		return err
 	}
 	groups, err := readInvestigationGroups(ctx, tx, true)
@@ -195,7 +202,7 @@ func readInvestigationGroupsWhere(ctx context.Context, q dispatchQueryer, predic
 SELECT m.group_id,jsonb_agg(m.user_id::text ORDER BY m.user_id) AS ids
 FROM selected g JOIN (SELECT m.group_id,m.user_id FROM v2_dispatch_investigation_member m JOIN selected sg ON sg.id=m.group_id AND sg.route_scope='business'
 UNION SELECT w.group_id,w.user_id FROM v2_dispatch_global_member w) m ON m.group_id=g.id JOIN v2_user u ON u.id=m.user_id GROUP BY m.group_id)
-SELECT g.id,g.root_id,g.parent_id,g.legacy_root_id,g.name,g.kind,g.host,g.monitor_id,g.active,g.manual_only,g.revision,g.generation,g.epoch_at,g.ready_at,g.config_key,g.reason,g.no_pull_count,COALESCE(c.confirmed_at,0),COALESCE(r.ids,'[]'::jsonb),g.route_scope,g.lifecycle_role,g.policy,g.normal_since,g.normal_checkpoints,
+SELECT g.id,g.root_id,g.parent_id,g.legacy_root_id,g.name,g.kind,COALESCE(NULLIF(g.temporary_host,''),g.host),COALESCE(NULLIF(g.temporary_monitor_id,0),g.monitor_id),g.active,g.manual_only,g.revision,g.generation,g.epoch_at,g.ready_at,g.config_key,g.reason,g.no_pull_count,COALESCE(c.confirmed_at,0),COALESCE(r.ids,'[]'::jsonb),g.route_scope,g.lifecycle_role,g.policy,g.normal_since,g.normal_checkpoints,
 (SELECT COALESCE(jsonb_agg(DISTINCT d.user_id::text),'[]'::jsonb) FROM v2_dispatch_investigation_delivery d JOIN v2_user u ON u.id=d.user_id
  WHERE d.group_id=g.id AND d.generation=g.generation AND
  (g.route_scope<>'global' OR EXISTS(SELECT 1 FROM v2_dispatch_global_member w WHERE w.user_id=d.user_id AND w.group_id=g.id AND d.delivered_at>=w.joined_at))),
@@ -264,6 +271,9 @@ func (s *DBService) GetInvestigationCategory(ctx context.Context, page int64, ca
 	if err := s.ensureInvestigation(ctx); err != nil {
 		return out, err
 	}
+	if err := s.guardLegacyRoute(ctx); err != nil {
+		return out, err
+	}
 	var err error
 	out.Settings, err = readInvestigationSettings(ctx, s.db, false)
 	if err != nil {
@@ -282,10 +292,12 @@ func (s *DBService) GetInvestigationCategory(ctx context.Context, page int64, ca
 		return out, err
 	}
 	out.Groups = projectInvestigationGroups(out.Groups, members, true)
-	if out.SiteValidSubscriptionCount, err = loadInvestigationMemberCounts(ctx, s.db, out.Groups, time.Now().Unix()); err != nil {
+	asOf, _ := addressClock()
+	if out.SiteValidSubscriptionCount, err = loadInvestigationMemberCounts(ctx, s.db, out.Groups, asOf); err != nil {
 		return out, err
 	}
-	visibleEvents := ` FROM v2_dispatch_investigation_event e WHERE NOT EXISTS(SELECT 1 FROM v2_dispatch_investigation_group g JOIN v2_dispatch_monitor m ON m.id=g.monitor_id WHERE g.id=e.group_id AND m.deleted)`
+	// Audit remains visible after a monitor is retired or replaced.
+	visibleEvents := ` FROM v2_dispatch_investigation_event e WHERE TRUE`
 	const lifecycleEvents = `(e.kind IN('stable_promoted','whitelist_promoted','whitelist_failed_over','whitelist_bisected','whitelist_returned','observation_imported','stage_corrected') OR (e.kind IN('recovered','no_pulls','filtered','bisected','branch_fault') AND COALESCE(e.payload->'before'->>'lifecycle_role','') IN('stable','whitelist','review')))`
 	const screeningEvents = `(e.kind IN('filtered','bisected','no_pulls','branch_fault','recovered','observation_corrected','observation_repaired','confirmation_corrected') AND NOT ` + lifecycleEvents + `)`
 	switch category {
@@ -346,10 +358,14 @@ func loadInvestigationMemberCounts(ctx context.Context, q dispatchQueryer, group
 	for i := range groups {
 		group := &groups[i]
 		group.ValidSubscriptionCount = 0
+		group.EffectiveUserIDs = nil
 		for _, rawID := range group.UserIDs {
 			id, _ := strconv.ParseInt(rawID, 10, 64)
 			if recipients[group.ID][id] {
 				group.ValidSubscriptionCount++
+				if group.RouteScope == "global" {
+					group.EffectiveUserIDs = append(group.EffectiveUserIDs, rawID)
+				}
 			}
 		}
 	}
@@ -466,6 +482,9 @@ func (s *DBService) SaveInvestigation(ctx context.Context, v InvestigationSettin
 	if _, err = tx.ExecContext(ctx, `SELECT pg_advisory_xact_lock(7642309023)`); err != nil {
 		return err
 	}
+	if err = requireLegacyDispatch(ctx, tx); err != nil {
+		return err
+	}
 	current, err := readInvestigationSettings(ctx, tx, true)
 	if err != nil {
 		return err
@@ -539,6 +558,12 @@ func (s *DBService) cleanupInvestigationDeliveries(ctx context.Context) error {
 	if err := s.ensureNodeAddressSchema(ctx); err != nil {
 		return err
 	}
+	if routed, err := routeLifecycleActive(ctx, s.db); err != nil || routed {
+		if err != nil {
+			return err
+		}
+		return s.cleanupRouteEvidence(ctx)
+	}
 	_, err := s.db.ExecContext(ctx, `WITH incidents AS (DELETE FROM v2_dispatch_investigation_incident d WHERE reported_at<$1 AND NOT EXISTS(SELECT 1 FROM v2_dispatch_investigation_group g WHERE g.id=d.group_id AND g.active AND g.generation=d.generation)), cleared AS (DELETE FROM v2_dispatch_investigation_delivery_recent d WHERE delivered_at<$1 AND NOT EXISTS(SELECT 1 FROM v2_dispatch_investigation_group g WHERE g.id=d.group_id AND g.active AND g.generation=d.generation)) DELETE FROM v2_dispatch_investigation_delivery d WHERE delivered_at<$1 AND NOT EXISTS(SELECT 1 FROM v2_dispatch_investigation_group g WHERE g.id=d.group_id AND g.active AND g.generation=d.generation)`, time.Now().Add(-90*24*time.Hour).Unix())
 	return err
 }
@@ -564,6 +589,13 @@ func (s *DBService) investigationCycle(ctx context.Context) error {
 	if err := s.ensureInvestigation(ctx); err != nil {
 		return fmt.Errorf("准备入口筛选: %w", err)
 	}
+	routed, err := routeLifecycleActive(ctx, s.db)
+	if err != nil {
+		return err
+	}
+	if routed {
+		return s.runScopedAutomation(ctx)
+	}
 	settings, err := readInvestigationSettings(ctx, s.db, false)
 	if err != nil || !settings.Enabled {
 		return err
@@ -571,7 +603,7 @@ func (s *DBService) investigationCycle(ctx context.Context) error {
 	bootstrapErr := s.bootstrapInvestigation(ctx)
 	// Scheduling needs only IDs; each action loads its current group again under
 	// the shared lock. Do not materialize all rosters for this inventory pass.
-	rows, err := s.db.QueryContext(ctx, `SELECT id FROM v2_dispatch_investigation_group WHERE active AND NOT manual_only ORDER BY id`)
+	rows, err := s.db.QueryContext(ctx, `SELECT id FROM v2_dispatch_investigation_group WHERE active AND NOT manual_only AND NOT EXISTS(SELECT 1 FROM v2_entry_maintenance h WHERE h.group_id=v2_dispatch_investigation_group.id) ORDER BY id`)
 	if err != nil {
 		return errors.Join(bootstrapErr, err)
 	}
@@ -672,6 +704,10 @@ func (s *DBService) beginInvestigationBootstrap(ctx context.Context) (*sql.Tx, e
 		tx.Rollback()
 		return nil, err
 	}
+	if routed, err := routeLifecycleActive(ctx, tx); err != nil || routed {
+		tx.Rollback()
+		return nil, err
+	}
 	return tx, nil
 }
 
@@ -696,7 +732,7 @@ func (s *DBService) discoverInvestigationGroups(ctx context.Context) error {
 			return err
 		}
 	}
-	rows, err := tx.QueryContext(ctx, `SELECT m.id,m.host,COALESCE(g.root_group_id,0) FROM v2_dispatch_monitor m LEFT JOIN v2_dispatch_auto_split_group g ON g.monitor_id=m.id WHERE m.enabled AND NOT m.deleted AND EXISTS(SELECT 1 FROM v2_dispatch_monitor_probe b WHERE b.monitor_id=m.id) AND NOT EXISTS(SELECT 1 FROM v2_dispatch_investigation_group i WHERE i.monitor_id=m.id OR (i.active AND i.ordinary_host=m.host AND i.ordinary_address_group_id>0)) ORDER BY m.id`)
+	rows, err := tx.QueryContext(ctx, `SELECT m.id,m.host,COALESCE(g.root_group_id,0) FROM v2_dispatch_monitor m LEFT JOIN v2_dispatch_auto_split_group g ON g.monitor_id=m.id WHERE m.enabled AND NOT m.deleted AND NOT EXISTS(SELECT 1 FROM v2_entry_maintenance h WHERE h.host=m.host) AND EXISTS(SELECT 1 FROM v2_dispatch_monitor_probe b WHERE b.monitor_id=m.id) AND NOT EXISTS(SELECT 1 FROM v2_dispatch_investigation_group i WHERE i.monitor_id=m.id OR (i.active AND i.temporary_monitor_id=m.id) OR (i.active AND i.ordinary_host=m.host AND i.ordinary_address_group_id>0)) ORDER BY m.id`)
 	if err != nil {
 		return err
 	}
@@ -723,7 +759,11 @@ func (s *DBService) discoverInvestigationGroups(ctx context.Context) error {
 	if len(originals) == 0 {
 		return tx.Commit()
 	}
-	entries, err := usersvc.DispatchEntriesFrom(ctx, tx)
+	hosts := make([]string, 0, len(originals))
+	for _, o := range originals {
+		hosts = append(hosts, o.host)
+	}
+	entries, err := usersvc.DispatchEntriesForHostsFrom(ctx, tx, hosts)
 	if err != nil {
 		return err
 	}
@@ -760,6 +800,24 @@ func (s *DBService) discoverInvestigationGroups(ctx context.Context) error {
 		if len(ids) == 0 {
 			continue
 		}
+		var excluded []int64
+		var excludedJSON []byte
+		if err = tx.QueryRowContext(ctx, `SELECT COALESCE(jsonb_agg(user_id),'[]') FROM v2_entry_exit WHERE origin_host=$1`, o.host).Scan(&excludedJSON); err != nil {
+			return err
+		}
+		if err = json.Unmarshal(excludedJSON, &excluded); err != nil {
+			return err
+		}
+		if len(excluded) > 0 {
+			skipped := map[int64]bool{}
+			for _, id := range excluded {
+				skipped[id] = true
+			}
+			_, ids = investigationPullPartition(ids, skipped)
+			if len(ids) == 0 {
+				continue
+			}
+		}
 		var overlap bool
 		if err = tx.QueryRowContext(ctx, `SELECT EXISTS(SELECT 1 FROM v2_dispatch_investigation_member m WHERE m.origin_host=$1 AND m.user_id=ANY($2::bigint[]))`, o.host, ids).Scan(&overlap); err != nil {
 			return err
@@ -777,6 +835,9 @@ func (s *DBService) discoverInvestigationGroups(ctx context.Context) error {
 			return err
 		}
 		if _, err = tx.ExecContext(ctx, `INSERT INTO v2_dispatch_investigation_member(root_id,origin_host,user_id,group_id) SELECT $1,$2,id,$1 FROM unnest($3::bigint[]) AS ids(id)`, root, o.host, ids); err != nil {
+			return err
+		}
+		if err = bindAdmittedMembers(ctx, tx, root, o.host, ids); err != nil {
 			return err
 		}
 		refresh, err := appendInvestigationAudit(ctx, tx, root, root, "started", 0, map[string]any{"host": o.host, "user_ids": ids})
@@ -857,6 +918,8 @@ type InvestigationOrdinaryEntry struct {
 }
 
 type InvestigationEdit struct {
+	StopAdmission bool                        `json:"stop_admission,omitempty"`
+	VisibleBefore *[]string                   `json:"visible_before,omitempty"`
 	ID            int64                       `json:"id"`
 	Revision      int64                       `json:"revision"`
 	Name          string                      `json:"name"`
@@ -887,6 +950,9 @@ func (s *DBService) EditInvestigation(ctx context.Context, v InvestigationEdit) 
 	if _, err = tx.ExecContext(ctx, `SELECT pg_advisory_xact_lock(7642309023)`); err != nil {
 		return err
 	}
+	if err = requireLegacyDispatch(ctx, tx); err != nil {
+		return err
+	}
 	groups, err := readInvestigationGroups(ctx, tx, true)
 	if err != nil {
 		return err
@@ -896,6 +962,9 @@ func (s *DBService) EditInvestigation(ctx context.Context, v InvestigationEdit) 
 		if x.ID == v.ID {
 			g = x
 		}
+	}
+	if err = requireEntryEditable(ctx, tx, v.ID); err != nil {
+		return err
 	}
 	if g.ID == 0 || g.Revision != v.Revision {
 		return splitEditInvalid("分组已变化，请刷新后重试")
@@ -980,6 +1049,18 @@ func (s *DBService) EditInvestigation(ctx context.Context, v InvestigationEdit) 
 			return err
 		}
 	}
+	if v.StopAdmission && (g.RouteScope != "business" || v.UserIDs == nil) {
+		return splitEditInvalid("停止接收仅适用于移出具体业务成员")
+	}
+	if v.VisibleBefore != nil {
+		beforeIDs := append([]string{}, (*v.VisibleBefore)...)
+		currentIDs := append([]string{}, g.UserIDs...)
+		sort.Strings(beforeIDs)
+		sort.Strings(currentIDs)
+		if strings.Join(beforeIDs, ",") != strings.Join(currentIDs, ",") {
+			return splitEditInvalid("可编辑名单已变化，请重新核对成员差异")
+		}
+	}
 	memberEdit, err := editInvestigationMembers(ctx, tx, g, &v)
 	if err != nil {
 		return err
@@ -1035,7 +1116,7 @@ func investigationCloneMonitor(ctx context.Context, tx *sql.Tx, source int64, ho
 // switch is off: disabling automation must not undo dispatch or singleton locks.
 func investigationManaged(ctx context.Context, tx *sql.Tx, entry usersvc.DispatchEntry) (bool, error) {
 	var exists bool
-	err := tx.QueryRowContext(ctx, `SELECT EXISTS(SELECT 1 FROM v2_dispatch_investigation_group WHERE active AND host=$1)`, entry.Host).Scan(&exists)
+	err := tx.QueryRowContext(ctx, `SELECT EXISTS(SELECT 1 FROM v2_dispatch_investigation_group WHERE active AND (host=$1 OR temporary_host=$1)) OR EXISTS(SELECT 1 FROM v2_entry_maintenance WHERE host=$1)`, entry.Host).Scan(&exists)
 	if err != nil || exists {
 		return exists, err
 	}

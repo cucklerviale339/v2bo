@@ -27,6 +27,9 @@ func (s *DBService) RecordSubscribeAccess(ctx context.Context, userID int64, cli
 	clientIP = normalizeSubscribeAccessIP(clientIP)
 	userAgent = truncateSubscribeAccessValue(userAgent, 2048)
 	now := time.Now().Unix()
+	if active, _ := ScopedRouteTrace(ctx); active {
+		now = routeTime()
+	}
 	_, err := s.db.ExecContext(ctx, `INSERT INTO v2_subscribe_access_log (user_id, client_ip, user_agent, accessed_at, created_at)
 VALUES ($1, $2, $3, $4, $4)`, userID, clientIP, userAgent, now)
 	if err != nil {

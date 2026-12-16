@@ -76,7 +76,11 @@ PRIMARY KEY(group_id,generation,entry_revision,user_id))`,
 	// Repair only untouched system-created singleton non-recipients. The birth
 	// audit is authoritative; never infer innocence from a current missing log,
 	// rewrite past audits, or override a later administrator's decision.
-	`DO $$ BEGIN IF to_regclass('v2_dispatch_monitor') IS NOT NULL THEN WITH corrected AS (
+	`DO $$ BEGIN
+IF to_regclass('v2_entry_routing') IS NOT NULL THEN
+ IF EXISTS (SELECT FROM v2_entry_routing WHERE id=1 AND enabled) THEN RETURN; END IF;
+END IF;
+IF to_regclass('v2_dispatch_monitor') IS NOT NULL THEN WITH corrected AS (
 UPDATE v2_dispatch_investigation_group g SET kind='observation',name='观察',manual_only=FALSE,
 observation_repair_pending=TRUE,revision=revision+1,reason='历史未拉取单人组分类已纠正，等待分配健康观察入口'
 WHERE g.active AND g.kind='confirmed' AND g.name='实锤内鬼' AND g.manual_only AND g.revision=1 AND g.generation=1

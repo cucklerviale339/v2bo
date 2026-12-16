@@ -1,15 +1,15 @@
 import React, { useEffect, useRef, useState } from 'react';
-import { Alert, Button, Card, Form, Input, InputNumber, Modal, Select, Space, Switch, Table, Tabs, Tag, Tooltip, Typography, message } from 'antd';
+import { Alert, Button, Checkbox, Form, Input, InputNumber, Modal, Select, Space, Switch, Table, Tabs, Tag, Tooltip, Typography, message } from 'antd';
 import { apiGet, apiJsonPost, apiPut, unwrapData, unwrapList } from '../lib/api';
 import DispatchMonitorStatus, { type DispatchMonitorStatusEntry } from './DispatchMonitorStatus';
-import { UserEmailSelect } from './NodeAddressPage';
+import { UserEmailSelect } from './AddressPicker';
 import '../styles/investigation.css';
 
 type Settings = { enabled: boolean; lifecycle_enabled: boolean; scope: 'all' | 'multi_range'; revision: number; entry_window_minutes: number; global_window_minutes: number; global_max: number };
 type OrdinaryEntry = { host: string; address_group_id: number };
-type Group = { id: number; root_id: number; parent_id: number; name: string; kind: string; host: string; monitor_id: number; manual_only: boolean; revision: number; reason: string; user_ids: string[]; manual_roster_user_ids?: string[]; no_pull_count: number; confirmed_at?: number; route_scope: 'business' | 'global'; lifecycle_role: 'ordinary' | 'stable' | 'whitelist' | 'review'; normal_since: number; normal_observed_at: number; member_count: number; valid_subscription_count: number; pulled_count: number; policy: 'smart' | 'failover' | 'fixed'; observation_repair_pending?: boolean; promotion_blocked_count?: number; promotion_hold_count?: number; confirmation_proof?: { version?: number; user_id?: number; first_failure_at?: number }; ordinary_entry?: OrdinaryEntry };
+type Group = { id: number; root_id: number; parent_id: number; name: string; kind: string; host: string; monitor_id: number; manual_only: boolean; revision: number; reason: string; user_ids: string[]; effective_user_ids?: string[]; excluded_user_ids?: string[]; manual_roster_user_ids?: string[]; no_pull_count: number; confirmed_at?: number; route_scope: 'business' | 'global'; lifecycle_role: 'ordinary' | 'stable' | 'whitelist' | 'review'; normal_since: number; normal_observed_at: number; member_count: number; valid_subscription_count: number; pulled_count: number; policy: 'smart' | 'failover' | 'fixed'; observation_repair_pending?: boolean; promotion_blocked_count?: number; promotion_hold_count?: number; confirmation_proof?: { version?: number; user_id?: number; first_failure_at?: number }; ordinary_entry?: OrdinaryEntry };
 type AddressGroup = { id: number; name: string; enabled: number | boolean };
-type GroupEdit = Group & { member_ids: string[]; ordinary_host?: string; ordinary_address_group_id?: number };
+type GroupEdit = Group & { stop_admission?: boolean; member_ids: string[]; ordinary_host?: string; ordinary_address_group_id?: number };
 const canEditOrdinaryEntry = (g?: Group) => g?.route_scope === 'business' && (g.lifecycle_role === 'stable' || g.lifecycle_role === 'whitelist');
 const canEditMembers = (g?: Group) => g?.manual_roster_user_ids !== undefined || canEditOrdinaryEntry(g);
 const editableMemberIDs = (g?: Group) => g?.manual_roster_user_ids ?? g?.user_ids ?? [];
@@ -30,6 +30,7 @@ function memberRanges(ids: string[]) {
  return ranges.join(', ');
 }
 const processStates: Record<string, [string, string]> = {
+ "维护中，暂停自动处理":["维护中","waiting"],
  '正常观察中': ['观察中', 'active'],
  '等待入口正常后开始观察': ['待入口恢复', 'waiting'],
  '等待入口恢复正常后重新观察': ['待入口恢复', 'waiting'],
@@ -101,7 +102,7 @@ function processState(g: Group, enabled?: boolean) {
  return { label, tone, detail: g.reason || '等待自动处理' };
 }
 
-export default function DispatchInvestigationPanel({ active = true }: { active?: boolean }) {
+export default function DispatchInvestigationPanel({ active = true, allocation, changed }: { active?: boolean; allocation?: number; changed?:()=>void }) {
  const [form] = Form.useForm<Settings>(), [editForm] = Form.useForm<GroupEdit>();
  const editingMemberIDs = Form.useWatch('member_ids', editForm);
  const [settings, setSettings] = useState<Settings>(), [groups, setGroups] = useState<Group[]>([]), [events, setEvents] = useState<Event[]>([]);
@@ -113,16 +114,13 @@ export default function DispatchInvestigationPanel({ active = true }: { active?:
  const [historyIssue, setHistoryIssue] = useState<{ event_id: number; group_id: number }>();
  const [saving, setSaving] = useState(false), [editing, setEditing] = useState<Group>(), [page, setPage] = useState(1), [total, setTotal] = useState(0);
  const [action, setAction] = useState<{ group: Group; kind: 'confirm' | 'trigger' }>(), [actionBusy, setActionBusy] = useState(false), [actionError, setActionError] = useState('');
- const [filter, setFilter] = useState('all'), [releasing, setReleasing] = useState<Group>(), [releaseIDs, setReleaseIDs] = useState('');
- const [section, setSection] = useState('ordinary'), [searches, setSearches] = useState<Record<string, string>>({});
+ const [releasing, setReleasing] = useState<Group>(), [releaseIDs, setReleaseIDs] = useState('');
+ const [effectiveOnly, setEffectiveOnly] = useState(true);
  const [historyCategory, setHistoryCategory] = useState('screening');
  const editingManualRoster = editing?.manual_roster_user_ids !== undefined;
  const editingMemberCount = canEditMembers(editing) ? parseMemberIDs(editingMemberIDs ?? editableMemberIDs(editing)).length : editing?.user_ids.length || 0;
  useEffect(() => { if (editing && singletonManual(editing, editingMemberCount)) editForm.setFieldValue('manual_only', true); }, [editing, editingMemberCount]);
- const stageGroups = (role: string) => groups.filter(g => g.lifecycle_role === role);
- const ordinaryGroups = groups.filter(g => g.lifecycle_role !== 'stable' && g.lifecycle_role !== 'whitelist');
- const orderedGroups = [...stageGroups('stable'), ...stageGroups('whitelist'), ...ordinaryGroups];
- const visibleGroups = filter === 'all' ? orderedGroups : ordinaryGroups.filter(g => filter === 'manual' ? g.manual_only || singletonManual(g) : !singletonManual(g) && !g.manual_only);
+ const selectedGroup=groups.find(g=>g.id===allocation);
  const openEditor = (g: Group) => {
   editForm.resetFields();
   setEditing(g);
@@ -192,11 +190,11 @@ export default function DispatchInvestigationPanel({ active = true }: { active?:
     ...(!editing.ordinary_entry ? { host: values.host } : {}),
     manual_only: singletonManual(editing, editingMemberCount) || values.manual_only,
     policy: values.policy,
-    ...(canEditMembers(editing) && membersChanged ? { user_ids: memberIDs } : {}),
+    ...(canEditMembers(editing) && membersChanged ? { user_ids: memberIDs, ...(editing.route_scope === 'business' ? {visible_before:editing.user_ids,stop_admission:!!values.stop_admission} : {}) } : {}),
     ...(canEditOrdinaryEntry(editing) && ordinaryEntryChanged ? { ordinary_entry: { host: ordinaryHost, address_group_id: addressGroupID } } : {}),
    });
    setEditing(undefined);
-   message.success('分组已保存');
+   message.success('分组已保存'); changed?.();
    await load();
   }
   catch (e: any) { if (!e.errorFields) message.error(e.message || '保存失败'); } finally { setSaving(false); }
@@ -204,9 +202,9 @@ export default function DispatchInvestigationPanel({ active = true }: { active?:
  const release = async () => {
   if (!releasing) return;
   const ids = [...new Set(releaseIDs.split(/[\s,，]+/).filter(Boolean))];
-  if (!ids.length || ids.some(id => !releasing.user_ids.includes(id))) { message.error('请填写本组的具体用户 ID'); return; }
+  if (!ids.length || ids.some(id => !(effectiveOnly ? releasing.effective_user_ids || [] : [...releasing.user_ids, ...(releasing.excluded_user_ids || [])]).includes(id))) { message.error('请填写本组的具体用户 ID'); return; }
   setSaving(true);
-  try { await apiJsonPost(endpoint + '/release', { id: releasing.id, revision: releasing.revision, user_ids: ids }); setReleasing(undefined); message.success('已恢复原业务下发'); await load(); }
+  try { await apiJsonPost(endpoint + '/release', { id: releasing.id, revision: releasing.revision, user_ids: ids, effective_only: effectiveOnly }); setReleasing(undefined); message.success('已退出所选全站分配'); changed?.(); await load(); }
   catch (e: any) { message.error(e.message || '操作失败'); } finally { setSaving(false); }
  };
  const runAction = async () => {
@@ -214,45 +212,23 @@ export default function DispatchInvestigationPanel({ active = true }: { active?:
   setActionBusy(true); setActionError(''); generation.current++;
   try {
    await apiJsonPost(endpoint + '/' + action.kind, { id: action.group.id, revision: action.group.revision });
-   message.success(action.kind === 'confirm' ? '入口已确认，开始新一轮观察' : '本轮处理已完成'); setAction(undefined); await load();
+   message.success(action.kind === 'confirm' ? '入口已确认，开始新一轮观察' : '本轮处理已完成'); setAction(undefined); changed?.(); await load();
   } catch (e: any) { setActionError(e.message || '操作失败，请刷新后重试'); }
   finally { setActionBusy(false); }
  };
- const renderGroupTable = (rows: Group[], maintenance = false, emptyText = '暂无分组') => (
-  <Table<Group> className="forest-table investigation-groups" rowKey="id" size="small" dataSource={rows} pagination={{ pageSize: 15, showSizeChanger: false }} scroll={{ x: 1340 }} columns={[
-   { title: '分组', width: 120, render: (_, g) => <div className="investigation-group-name"><span className={`investigation-kind-dot kind-${g.kind}`} /><strong>{g.name}</strong><span className="investigation-group-number">#{g.id}</span></div> },
-   { title: '成员总数', dataIndex: 'member_count', width: 85, align: 'right', render: (count: number) => <Tooltip title="组内名册去重人数，包含当前未命中本组下发的成员"><span className="investigation-number">{count.toLocaleString()}</span></Tooltip> },
-   { title: '有效订阅', dataIndex: 'valid_subscription_count', width: 85, align: 'right', render: (count: number) => <Tooltip title="有未到期套餐、未封禁、剩余流量大于 0，且能收到本组入口的人数。依赖客户端的规则按最近一次拉取判断。同一账号可能命中多个组。"><span className="investigation-number">{count.toLocaleString()}</span></Tooltip> },
-   { title: '已拉取人数', dataIndex: 'pulled_count', width: 90, align: 'right', render: (count: number, group: Group) => <Tooltip title={group.ordinary_entry ? "当前命中本组且成功收到本组普通节点入口的人数。启用此统计后记录，入口配置变更后重新计数。" : "当前命中本组，且本轮有本入口成功下发回执的去重人数"}><span className="investigation-number">{count.toLocaleString()}</span></Tooltip> },
-   { title: maintenance ? '成员 ID' : 'ID 范围', width: 160, render: (_, g) => { const ranges = memberRanges(g.user_ids); return ranges ? <Typography.Paragraph className="investigation-id-ranges" copyable={{ text: ranges }} ellipsis={{ rows: 2, tooltip: <div className="investigation-ranges-tooltip">{ranges}</div> }}>{ranges}</Typography.Paragraph> : '—'; } },
-   { title: '下发入口', width: 184, render: (_, g) => <><Typography.Text className="investigation-host" copyable>{g.ordinary_entry?.host || g.host}</Typography.Text>{g.ordinary_entry && <div><Typography.Text type="secondary">仅所选节点地址组</Typography.Text></div>}</> },
-   { title: '监控状态', width: 140, render: (_, g) => {
-    if (error) return <Tag>状态读取失败</Tag>;
-    const monitor = monitors.find(m => m.id === g.monitor_id && m.host === g.host);
-    const ordinaryMonitor = monitors.find(m => !m.deleted && m.host === g.ordinary_entry?.host);
-    const status = monitor ? <DispatchMonitorStatus entry={monitor} /> : <Tag>状态待刷新</Tag>;
-    return g.ordinary_entry?.host ? <>{ordinaryMonitor?.check_port ? `${ordinaryMonitor.check_port} ` : ''}{ordinaryMonitor ? <DispatchMonitorStatus entry={ordinaryMonitor} /> : <Tag>未纳入监控</Tag>}</> : status;
-   } },
-   { title: '自动处理', width: 110, render: (_, g) => { const state = processState(g, settings?.enabled); return <div className="investigation-process"><Tooltip title={state.detail}><span tabIndex={0} className={`investigation-process-state tone-${state.tone}`}>{state.label}</span></Tooltip>{g.no_pull_count > 0 && <span className="investigation-caption">未拉取 ×{g.no_pull_count}</span>}</div>; } },
-   { title: '操作', width: 200, fixed: 'right', className: 'investigation-actions', render: (_, g) => <Space size={0}><Button type="link" disabled={saving || actionBusy} onClick={() => openEditor(g)}>编辑</Button>{!g.ordinary_entry && !g.manual_only && g.policy !== 'fixed' && !singletonManual(g) && <><Button type="link" disabled={!settings?.enabled || saving || actionBusy} onClick={() => { setActionError(''); setAction({ group: g, kind: 'confirm' }); }}>确认入口</Button><Button type="link" disabled={!settings?.enabled || saving || actionBusy} onClick={() => { setActionError(''); setAction({ group: g, kind: 'trigger' }); }}>立即触发</Button></>}</Space> },
-  ]} expandable={{ columnWidth: 32, expandedRowRender: g => <div className="investigation-details"><div className="investigation-detail-meta"><span>类型：{g.lifecycle_role === 'stable' ? '稳定组' : g.lifecycle_role === 'whitelist' ? '老实人' : g.lifecycle_role === 'review' ? '老实人复核' : g.parent_id === 0 && g.kind === 'candidate' ? '初始入口' : kindName[g.kind]}</span><span>{g.route_scope === 'global' ? '全站下发' : '业务范围下发'}</span><span>策略：{policyNames[g.policy] || '智能筛选'}</span><span>原始组：#{g.root_id}</span>{g.parent_id > 0 && <span>父组：#{g.parent_id}</span>}</div>{g.normal_since > 0 && settings?.lifecycle_enabled && <div className="investigation-detail-reason">{g.ordinary_entry ? '原入口历史健康观察' : '入口健康观察'} {Math.max(0, ((g.normal_observed_at || g.normal_since) - g.normal_since) / 86400).toFixed(1)} 天（不等于个人晋级计时） · {g.lifecycle_role === 'stable' ? '每人拉取A后再观察7天' : g.lifecycle_role === 'whitelist' ? '持续监控' : '每人成功拉取后观察3天'}</div>}{g.route_scope === 'global' && <Button size="small" style={{ marginBottom: 12 }} onClick={() => { setReleasing(g); setReleaseIDs(g.user_ids.join(', ')); }}>退出全站管理</Button>}{(g.promotion_blocked_count || 0) > 0 && <div className="investigation-detail-reason">{(g.promotion_hold_count || 0) > 0 ? `独立复核：${g.promotion_hold_count} 人，本组确认故障并完成细分前不参与晋级，正常时长不会自动解除。` : `暂停计时：${g.promotion_blocked_count} 人仍在候选追查中或已确认实锤。另一分支确认故障且本分支正常后，才从解除暂停时开始计时；未拉取者按健康入口的实际拉取时间观察。`}</div>}{g.confirmation_proof?.version === 1 && <div className="investigation-detail-reason">实锤依据：入口先确认健康，本轮首次失败前仅用户 {g.confirmation_proof.user_id} 成功拉取，随后连续故障已确认。</div>}{g.reason && <div className="investigation-detail-reason">处理说明：{g.reason}</div>}<div className="investigation-members"><span className="investigation-caption">成员 ID</span><Typography.Text copyable>{g.user_ids.join(', ')}</Typography.Text></div></div> }} locale={{ emptyText }} />
- );
- const renderMaintenance = (role: 'stable' | 'whitelist') => {
-  const all = stageGroups(role), keyword = (searches[role] || '').trim().toLowerCase();
-  const rows = all.filter(g => !keyword || g.name.toLowerCase().includes(keyword) || g.host.toLowerCase().includes(keyword) || g.ordinary_entry?.host.toLowerCase().includes(keyword) || String(g.id) === keyword || g.user_ids.includes(keyword));
-  return <Card className="block-card" styles={{ body: { padding: 0 } }}>
-   <div className="investigation-maintenance-toolbar">
-    <Space wrap><Input aria-label={role === 'stable' ? '搜索稳定组' : '搜索老实人组'} placeholder="组名 / 入口 / 用户 ID" allowClear value={searches[role] || ''} onChange={e => setSearches(current => ({ ...current, [role]: e.target.value }))} className="investigation-maintenance-search" /><Typography.Text type="secondary">{rows.length} 个分组 · {rows.reduce((sum, g) => sum + g.user_ids.length, 0).toLocaleString()} 人</Typography.Text></Space>
-    <Button onClick={() => void load()}>刷新</Button>
-   </div>
-   {renderGroupTable(rows, true, role === 'stable' ? '暂无稳定组' : '暂无老实人组')}
-  </Card>;
- };
  return <div className="investigation-panel">
-  <div className="investigation-heading"><Space size={10}><Typography.Text strong>谁是卧底</Typography.Text><span className={`investigation-switch-state${settings?.enabled ? ' is-on' : ''}`}>{settings?.enabled ? '运行中' : '已关闭'}</span></Space><span className="investigation-caption">{groups.length} 个分组{siteValidSubscriptions !== undefined && ` · 全站有效订阅（去重）${siteValidSubscriptions.toLocaleString()} 人`}</span></div>
+  {!allocation && <div className="investigation-heading"><Space size={10}><Typography.Text strong>自动处理</Typography.Text><span className={`investigation-switch-state${settings?.enabled ? ' is-on' : ''}`}>{settings?.enabled ? '运行中' : '已关闭'}</span></Space><span className="investigation-caption">{groups.length} 个分组{siteValidSubscriptions !== undefined && ` · 全站有效订阅（去重）${siteValidSubscriptions.toLocaleString()} 人`}</span></div>}
   {error && <Alert type="error" showIcon message={error} style={{ marginBottom: 12 }} />}
   {workerError && <Alert type="error" showIcon message={workerError} style={{ marginBottom: 12 }} />}
   {historyIssue && <Alert type="warning" showIcon message={`分组 #${historyIssue.group_id} 的筛选历史事件 #${historyIssue.event_id} 待核对。自动晋级和单人确认已暂停，故障筛选继续运行。`} style={{ marginBottom: 12 }} />}
+  {allocation ? (selectedGroup ? <Space wrap>
+    <Button disabled={saving || actionBusy} onClick={()=>openEditor(selectedGroup)}>编辑成员与策略</Button>
+    {selectedGroup.route_scope==='global' && <Button onClick={()=>{setReleasing(selectedGroup);setEffectiveOnly(true);setReleaseIDs((selectedGroup.effective_user_ids||[]).join(', '))}}>退出全站管理</Button>}
+    {!selectedGroup.ordinary_entry && !selectedGroup.manual_only && selectedGroup.policy!=='fixed' && !singletonManual(selectedGroup) &&
+     <><Button disabled={!settings?.enabled || saving || actionBusy} onClick={()=>{setActionError('');setAction({group:selectedGroup,kind:'confirm'})}}>确认入口</Button>
+     <Button danger type="text" disabled={!settings?.enabled || saving || actionBusy} onClick={()=>{setActionError('');setAction({group:selectedGroup,kind:'trigger'})}}>人工触发</Button></>}
+    {!!selectedGroup.excluded_user_ids?.length && <Typography.Text type="secondary">{selectedGroup.excluded_user_ids.length} 名未显示成员保留原分配</Typography.Text>}
+  </Space> : <Typography.Text type="secondary">{settings ? '此分配没有可编辑的当前成员' : '正在读取分配…'}</Typography.Text>) : <>
   <Form form={form} layout="vertical" disabled={!settings || saving} className="investigation-settings">
    <Form.Item name="enabled" label="总开关" valuePropName="checked"><Switch aria-label="谁是卧底总开关" /></Form.Item>
    <Form.Item name="lifecycle_enabled" label="稳定与老实人" valuePropName="checked" tooltip="成功拉取原入口并观察3天后，进入稳定组、领取入口A；成功拉取A后再观察7天，进入老实人、领取入口B。按具体用户晋级，保留原节点下发范围。"><Switch aria-label="稳定与老实人" /></Form.Item>
@@ -262,11 +238,6 @@ export default function DispatchInvestigationPanel({ active = true }: { active?:
    <Form.Item name="global_max" label="窗口内最多次数" rules={[{ required: true }]}><InputNumber min={1} max={100} precision={0} /></Form.Item>
    <Space className="investigation-settings-actions"><Button type="primary" disabled={!settings} loading={saving} onClick={save}>保存</Button><Button onClick={() => { initialized.current = false; void load(); }}>刷新</Button></Space>
   </Form>
-  <Tabs activeKey={section} onChange={setSection} className="investigation-maintenance-tabs" items={[
-   { key: 'ordinary', label: `入口分组 (${orderedGroups.length})`, children: <Card className="block-card" styles={{ body: { padding: 0 } }}><div className="investigation-maintenance-toolbar"><Space><Select aria-label="分组分类" value={filter} onChange={setFilter} style={{ width: 140 }} options={[{ value: 'all', label: '全部分组' }, { value: 'ordinary', label: '自动组' }, { value: 'manual', label: '仅人工' }]} /><Typography.Text type="secondary">{visibleGroups.length} 个分组</Typography.Text></Space></div>{renderGroupTable(visibleGroups)}</Card> },
-   { key: 'stable', label: `稳定组 (${stageGroups('stable').length})`, children: renderMaintenance('stable') },
-   { key: 'whitelist', label: `老实人组 (${stageGroups('whitelist').length})`, children: renderMaintenance('whitelist') },
-  ]} />
   <div className="investigation-history-heading"><Space><Typography.Text strong>历史记录</Typography.Text><Select aria-label="历史分类" value={historyCategory} style={{ width: 160 }} onChange={value => { generation.current++; setEvents([]); setTotal(0); setPage(1); setHistoryCategory(value); }} options={[{ value: 'screening', label: '故障与筛选' }, { value: 'lifecycle', label: '稳定与老实人' }, { value: 'management', label: '管理操作' }]} /></Space><span className="investigation-caption">{total} 条记录</span></div>
   <Table<Event> rowKey="id" size="small" dataSource={events} pagination={{ current: page, pageSize: 20, total, onChange: setPage, showSizeChanger: false }} scroll={{ x: 1100 }} columns={[
    { title: '时间', render: (_, e) => stamp(e.created_at) }, { title: '原始组 / 来源组', render: (_, e) => e.root_id ? `#${e.root_id} / #${e.group_id}` : '—' },
@@ -274,11 +245,12 @@ export default function DispatchInvestigationPanel({ active = true }: { active?:
    { title: '拉取 / 未拉取', render: (_, e) => e.payload.pulled_ids ? `${e.payload.pulled_ids.length} / ${e.payload.unpulled_ids?.length || 0}` : '—' },
    { title: '处理后入口', render: (_, e) => e.payload.partitions?.map((p, i) => <div key={i}>#{p.group_id} · {p.kind === 'confirmed' && !(e.payload.confirmation?.version === 1 && p.user_ids.length === 1 && p.user_ids[0] === e.payload.confirmation.user_id) ? '单人待复核' : p.name || kindName[p.kind]} · {p.user_ids.length} 人 → {p.host}{p.merged_into ? '（归并）' : ''}</div>) || e.payload.host || '—' },
   ]} expandable={{ expandedRowRender: e => <div>{e.payload.evidence?.mode && <div>执行方式：{e.payload.evidence.mode === 'manual' ? '人工立即触发' : e.payload.evidence.mode === 'observation_repair' ? '历史观察组补发' : '自动触发'} · 截止依据：{({ established_incident: '已记录故障起点', first_observed_failure: '首次观察失败', manual_snapshot: '人工操作时点', original_unpulled_partition: '原筛选未拉取分支' } as Record<string, string>)[e.payload.evidence.cutoff_source || ''] || '—'}</div>}{e.payload.evidence?.warnings?.map((warning, i) => <div key={i}>{warning}</div>)}{e.payload.before && <div>原入口：{e.payload.before.host}</div>}{e.payload.user_ids && <div>相关用户 ID：{e.payload.user_ids.join(', ')}</div>}{e.payload.pulled_ids && <><div>已拉取 ID：{e.payload.pulled_ids.join(', ') || '无'}</div><div>未拉取 ID：{e.payload.unpulled_ids?.join(', ') || '无'}</div>{e.payload.recent_ids && <><div>120分钟内拉取 ID：{e.payload.recent_ids.join(', ') || '无'}</div><div>更早拉取 ID：{e.payload.older_ids?.join(', ') || '无'}</div></>}</>}{e.payload.evidence?.controls && Object.entries(e.payload.evidence.controls).map(([probe, hosts]) => <div key={probe}>探针 #{probe} · 正常对照：{hosts.join(', ')}</div>)}{e.payload.reason && <div>{e.payload.reason}</div>}</div> }} locale={{ emptyText: '暂无记录' }} />
+  </>}
   <Modal open={!!editing} title={editingManualRoster ? `编辑${editing?.name}` : editing?.lifecycle_role === 'stable' ? '编辑稳定组' : editing?.lifecycle_role === 'whitelist' ? '编辑老实人组' : '编辑分组'} width={canEditMembers(editing) ? 960 : 520} onCancel={() => setEditing(undefined)} onOk={saveEdit} confirmLoading={saving} okText="保存" destroyOnClose>
    <Form form={editForm} layout="vertical" className={canEditMembers(editing) ? 'investigation-maintenance-form' : undefined}>
     <div className="investigation-edit-fields">
      <Form.Item name="name" label="组名" rules={[{ required: true }]}><Input maxLength={200} /></Form.Item>
-     {!editing?.ordinary_entry && <Form.Item name="host" label="下发地址" rules={[{ required: true }]}><Input /></Form.Item>}
+     {!editing?.ordinary_entry && <Form.Item name="host" label="下发地址" rules={[{ required: true }]}><Input readOnly /></Form.Item>}
      <Form.Item name="policy" label="自动策略" rules={[{ required: true }]}><Select options={Object.entries(policyNames).map(([value, label]) => ({ value, label }))} /></Form.Item>
      <Form.Item name="manual_only" label="仅人工操作" valuePropName="checked"><Switch disabled={!!editing && singletonManual(editing, editingMemberCount)} /></Form.Item>
      {canEditOrdinaryEntry(editing) && <>
@@ -291,12 +263,17 @@ export default function DispatchInvestigationPanel({ active = true }: { active?:
     {canEditOrdinaryEntry(editing) && addressGroupsError && <Alert type="warning" message={addressGroupsError} showIcon />}
     {canEditMembers(editing) ? <div className="investigation-edit-members">
      <Form.Item name="member_ids" label={`用户成员（${editingMemberCount} 人）`} tooltip={editingManualRoster ? '输入用户 ID 或邮箱，从结果中选择后保存。移除成员后恢复其原有下发规则。' : '按具体用户保存。移出后恢复原业务下发；新增成员从成功拉取新入口后重新计时。'} rules={[{ validator: (_, value) => { const ids = parseMemberIDs(value); return (editingManualRoster || ids.length > 0) && ids.length <= 20000 && ids.every(id => /^[1-9]\d*$/.test(id)) ? Promise.resolve() : Promise.reject(new Error(editingManualRoster ? '请选择最多20000个具体用户，不支持ID范围' : '请选择1至20000个具体用户，不支持ID范围')); } }]}><UserEmailSelect key={editing?.id} selectionOnly={editingManualRoster} /></Form.Item>
+     {editing?.route_scope==='business' && <Form.Item name="stop_admission" valuePropName="checked"><Checkbox>移出时同时解除这条业务分配，停止自动接收。未勾选时回到普通观察。</Checkbox></Form.Item>}
      <div className="investigation-edit-member-ids"><Typography.Text type="secondary">成员 ID</Typography.Text><Typography.Paragraph copyable={{ text: memberRanges(editingMemberIDs ?? editableMemberIDs(editing)) }} ellipsis={{ rows: 3, expandable: true, symbol: '展开' }}>{memberRanges(editingMemberIDs ?? editableMemberIDs(editing)) || '—'}</Typography.Paragraph></div>
     </div> : <Form.Item label="ID 范围"><Input.TextArea aria-label="ID 范围" readOnly value={editing ? memberRanges(editing.user_ids) || '—' : ''} autoSize={{ minRows: 2, maxRows: 5 }} /></Form.Item>}
    </Form>
   </Modal>
-  <Modal open={!!releasing} title="退出全站管理" onCancel={() => setReleasing(undefined)} onOk={release} confirmLoading={saving} okText="恢复原业务下发" destroyOnClose>
+  <Modal open={!!releasing} title="退出全站管理" onCancel={() => setReleasing(undefined)} onOk={release} confirmLoading={saving} okText="确认退出" destroyOnClose>
    <Typography.Paragraph>选中的用户退出全站入口覆盖，恢复原业务规则及有效业务分组下发，之后可以使用原有规则指定入口。</Typography.Paragraph>
+   <Select style={{width:'100%', marginBottom:12}} value={effectiveOnly ? 'current' : 'all'} aria-label="退出范围"
+    options={[{value:'current', label:'当前有效下发 · '+(releasing?.valid_subscription_count || 0)+' 人'},{value:'all', label:'完整名册 · '+(releasing?.member_count || 0)+' 人（含订阅无效和被覆盖成员）'}]}
+    onChange={v => {setEffectiveOnly(v==='current'); setReleaseIDs((v==='current' ? releasing?.effective_user_ids || [] : [...(releasing?.user_ids || []), ...(releasing?.excluded_user_ids || [])]).join(', '));}} />
+   <Alert type="warning" message={'将退出 '+new Set(releaseIDs.split(/[\s,，]+/).filter(Boolean)).size+' 人，关联业务组将开始新一轮观察。'} />
    <Input.TextArea aria-label="退出全站管理的用户ID" value={releaseIDs} onChange={e => setReleaseIDs(e.target.value)} autoSize={{ minRows: 3, maxRows: 8 }} />
   </Modal>
   <Modal open={!!action} title={action?.kind === 'confirm' ? '确认入口' : '立即触发'} onCancel={() => { if (!actionBusy) setAction(undefined); }} onOk={runAction} confirmLoading={actionBusy} cancelButtonProps={{ disabled: actionBusy }} closable={!actionBusy} maskClosable={!actionBusy} keyboard={!actionBusy} okText={action?.kind === 'confirm' ? '确认并开始观察' : '立即触发'} destroyOnClose>

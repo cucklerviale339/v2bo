@@ -37,12 +37,17 @@ func newPanelOperations(cfg config.Config, state *routerState) *panelOperations 
 }
 
 func (p *panelOperations) Operations() []aiops.PanelOperation {
+	active, modeErr := p.panelRouteMode(context.Background())
 	result := make([]aiops.PanelOperation, 0, len(p.operations))
 	for _, op := range p.operations {
-		if panelOperationPathAllowed(op.Path) {
-			op.Parameters = append(json.RawMessage(nil), op.Parameters...)
-			result = append(result, op)
+		if !panelOperationPathAllowed(op.Path) || ((active || modeErr != nil) && panelLegacyRouteOnly(op.Path)) {
+			continue
 		}
+		if active || modeErr != nil {
+			op.Description = panelRoutedDescription(op, modeErr == nil)
+		}
+		op.Parameters = append(json.RawMessage(nil), op.Parameters...)
+		result = append(result, op)
 	}
 	sort.Slice(result, func(i, j int) bool { return result[i].Name < result[j].Name })
 	return result
@@ -92,6 +97,9 @@ func (p *panelOperations) Validate(ctx context.Context, actor aiops.PanelOperati
 	}
 	if op.Method != http.MethodGet && op.Method != http.MethodPost && op.Method != http.MethodPut && op.Method != http.MethodDelete && op.Method != http.MethodPatch {
 		return aiops.ErrForbidden
+	}
+	if err := p.validatePanelRoute(ctx, op.Path); err != nil {
+		return err
 	}
 	params, err := panelOperationParams(raw)
 	if err != nil {
@@ -253,6 +261,10 @@ func (p *panelOperations) Execute(ctx context.Context, actor aiops.PanelOperatio
 	// not evidence that a write was never sent.
 	preflight := &panelOperationPreflightCapture{}
 	req = req.WithContext(context.WithValue(req.Context(), panelOperationPreflightKey{}, preflight))
+	// A mode switch can happen during record lookup or action approval.
+	if err := p.validatePanelRoute(ctx, op.Path); err != nil {
+		return nil, err
+	}
 	router.ServeHTTP(recorder, req)
 	if recorder.overflow {
 		return nil, fmt.Errorf("后台响应超过 4 MiB，结果未返回；操作可能已完成，禁止自动重试写入，请缩小查询范围核对")

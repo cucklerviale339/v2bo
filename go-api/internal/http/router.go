@@ -231,6 +231,16 @@ func NewRouter(cfg config.Config, options ...Option) http.Handler {
 		}
 		w, r = guardWriter, guardRequest
 
+		if strings.HasPrefix(r.URL.Path, adminPrefix+"/") {
+			path := strings.TrimPrefix(r.URL.Path, adminPrefix)
+			if strings.HasPrefix(path, routePath) {
+				handleRoutePlan(w, r, state.session, state.admin, strings.TrimPrefix(path, routePath))
+				return
+			}
+			if rejectRetiredRoute(w, r, state.admin, state.session, path) {
+				return
+			}
+		}
 		switch {
 		case r.URL.Path == "/ai-ops-mini":
 			renderTelegramMiniShell(w, r, cfg)
@@ -783,6 +793,15 @@ func NewRouter(cfg config.Config, options ...Option) http.Handler {
 			if handleAdminClientEntryGroupDrop(w, r, state.session, state.admin) {
 				return
 			}
+		case r.URL.Path == adminPrefix+"/server/address/operations":
+			handleEntryOperations(w, r, state.session, state.admin)
+			return
+		case r.URL.Path == adminPrefix+"/server/address/manage":
+			handleAddressManagement(w, r, state.session, state.admin)
+			return
+		case r.URL.Path == adminPrefix+"/server/address/report":
+			handleAddressReport(w, r, state.session, state.admin)
+			return
 		case r.URL.Path == adminPrefix+"/server/address/fetch":
 			if handleAdminNodeAddressGroupFetch(w, r, state.session, state.admin) {
 				return
@@ -2193,6 +2212,7 @@ func handleUserRedeemGiftcard(w http.ResponseWriter, r *http.Request, sessionSer
 }
 
 func handleUserServerFetch(w http.ResponseWriter, r *http.Request, sessionService session.Service, userService usersvc.Service) bool {
+	disableResponseCache(w)
 	identity, ok := authenticateRequest(w, r, sessionService, false)
 	if !ok {
 		return true
@@ -2202,6 +2222,7 @@ func handleUserServerFetch(w http.ResponseWriter, r *http.Request, sessionServic
 		return true
 	}
 
+	r = r.WithContext(usersvc.WithAddressTrace(r.Context()))
 	data, err := userService.Servers(r.Context(), identity.ID, r.UserAgent())
 	if err != nil {
 		return handleUserError(w, err)

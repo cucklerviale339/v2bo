@@ -10,7 +10,7 @@ import (
 	usersvc "forest/go-api/internal/user"
 )
 
-func TestPostgresInvestigationDeleteExcludesWithoutDeletingData(t *testing.T) {
+func TestPostgresInvestigationDeleteProtectsLiveAllocations(t *testing.T) {
 	for _, enabled := range []bool{true, false} {
 		t.Run(fmt.Sprint("enabled=", enabled), func(t *testing.T) {
 			f := newInvestigationIntegration(t)
@@ -25,8 +25,8 @@ func TestPostgresInvestigationDeleteExcludesWithoutDeletingData(t *testing.T) {
 			original := f.snapshot("v2_node_address_rule", "v2_node_address_group", "v2_node_address_binding", "v2_server_vmess", "v2_user")
 			evidence := f.snapshot("v2_dispatch_investigation_member", "v2_dispatch_investigation_delivery", "v2_dispatch_investigation_delivery_recent", "v2_dispatch_investigation_event")
 			other := f.group("base.example")
-			if err := f.s.DeleteDispatchMonitors(f.ctx, []string{g.Host}); err != nil {
-				t.Fatal(err)
+			if err := f.s.DeleteDispatchMonitors(f.ctx, []string{g.Host}); err == nil || !strings.Contains(err.Error(), "生效分配") {
+				t.Fatal("expected a protected monitor", err)
 			}
 			if !reflect.DeepEqual(original, f.snapshot("v2_node_address_rule", "v2_node_address_group", "v2_node_address_binding", "v2_server_vmess", "v2_user")) {
 				t.Fatal("original configuration changed")
@@ -35,48 +35,40 @@ func TestPostgresInvestigationDeleteExcludesWithoutDeletingData(t *testing.T) {
 				t.Fatal("deletion erased membership or evidence")
 			}
 			var active bool
-			if err := f.db.QueryRow(`SELECT active FROM v2_dispatch_investigation_group WHERE id=$1`, g.ID).Scan(&active); err != nil || active {
-				t.Fatal("deleted entry still active", active, err)
+			if err := f.db.QueryRow(`SELECT active FROM v2_dispatch_investigation_group WHERE id=$1`, g.ID).Scan(&active); err != nil || !active {
+				t.Fatal("active group was changed", active, err)
 			}
 			view, err := f.s.GetInvestigation(f.ctx, 1)
 			if err != nil {
 				t.Fatal(err)
 			}
+			found, history := false, false
 			for _, shown := range view.Groups {
-				if shown.ID == g.ID {
-					t.Fatal("deleted entry still shown")
-				}
+				found = found || shown.ID == g.ID
 			}
 			for _, event := range view.Events {
-				if event.GroupID == g.ID {
-					t.Fatal("deleted entry history still shown")
-				}
+				history = history || event.GroupID == g.ID
+			}
+			if !found || !history {
+				t.Fatal("missing protected allocation or history")
 			}
 			if got := f.group(other.Host); !reflect.DeepEqual(got, other) {
 				t.Fatal("unrelated group changed", got)
 			}
 			u := usersvc.NewDBService(f.s.cfg, f.db)
 			servers, err := u.Servers(f.ctx, 11, "")
-			if err != nil || fmt.Sprint(servers[0]["host"]) != "range.example" {
-				t.Fatal("override survived deletion", servers, err)
+			if err != nil || fmt.Sprint(servers[0]["host"]) != g.Host {
+				t.Fatal("protected assignment was changed", servers, err)
 			}
-			if err = u.RecordInvestigationDelivery(f.ctx, 11, []usersvc.InvestigationDelivery{{GroupID: g.ID, Generation: g.Generation, Host: g.Host}}, time.Now().Unix()); err != nil {
-				t.Fatal(err)
-			}
-			var late int
-			if err = f.db.QueryRow(`SELECT count(*) FROM v2_dispatch_investigation_delivery_recent WHERE group_id=$1`, g.ID).Scan(&late); err != nil || late != 1 {
-				t.Fatal("late receipt changed excluded evidence", late, err)
-			}
-			if err = f.s.processInvestigation(f.ctx, g.ID); err != nil {
+			if err = f.s.SaveDispatchMonitor(f.ctx, DispatchMonitorSaveRequest{Host: g.Host, CheckPort: 18443, Enabled: false, CheckIntervalSec: 30, TCPTimeoutMS: 500}); err != nil {
 				t.Fatal(err)
 			}
 			if err = f.s.investigationCycle(f.ctx); err != nil {
 				t.Fatal(err)
 			}
-			for _, got := range f.groups() {
-				if got.MonitorID == g.MonitorID {
-					t.Fatal("deleted entry bootstrapped again")
-				}
+			servers, err = u.Servers(f.ctx, 11, "")
+			if err != nil || fmt.Sprint(servers[0]["host"]) != g.Host {
+				t.Fatal("pausing probes changed delivery")
 			}
 		})
 	}
@@ -102,10 +94,14 @@ func TestPostgresInvestigationDeleteExistingTombstoneWhileOff(t *testing.T) {
 	if view.Settings.Enabled {
 		t.Fatal("cleanup changed master switch")
 	}
+	found := false
 	for _, e := range view.Events {
 		if e.GroupID == g.ID {
-			t.Fatal("deleted history retained")
+			found = true
 		}
+	}
+	if !found {
+		t.Fatal("history of retired monitor not discoverable")
 	}
 	before := f.snapshot("v2_dispatch_investigation_group", "v2_dispatch_investigation_member", "v2_dispatch_investigation_event")
 	if err = f.s.InitializeDispatchMonitorSchema(f.ctx); err != nil {
@@ -119,10 +115,10 @@ func TestPostgresInvestigationDeleteExistingTombstoneWhileOff(t *testing.T) {
 func TestPostgresInvestigationDeleteRollbackIsAtomic(t *testing.T) {
 	f := newInvestigationIntegration(t)
 	g := f.group("range.example")
-	f.exec(`CREATE FUNCTION reject_investigation_exclusion() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN IF OLD.active AND NOT NEW.active THEN RAISE EXCEPTION 'test_reject_investigation_delete'; END IF; RETURN NEW; END $$; CREATE TRIGGER reject_investigation_exclusion BEFORE UPDATE ON v2_dispatch_investigation_group FOR EACH ROW EXECUTE FUNCTION reject_investigation_exclusion()`)
+	f.exec(`INSERT INTO v2_server_vmess(id,group_id,name,host,port,server_port,rate,network,"show",created_at,updated_at) VALUES(87,'[1]','free','aaa-available.example','443',443,'1','tcp',1,1,1)`)
 	tables := []string{"v2_dispatch_monitor", "v2_dispatch_monitor_probe", "v2_dispatch_investigation_group", "v2_dispatch_investigation_member", "v2_dispatch_investigation_event"}
 	before := f.snapshot(tables...)
-	if err := f.s.DeleteDispatchMonitors(f.ctx, []string{g.Host}); err == nil || !strings.Contains(err.Error(), "test_reject_investigation_delete") {
+	if err := f.s.DeleteDispatchMonitors(f.ctx, []string{"aaa-available.example", g.Host}); err == nil || !strings.Contains(err.Error(), "生效分配") {
 		t.Fatal("expected atomic failure", err)
 	}
 	if !reflect.DeepEqual(before, f.snapshot(tables...)) {

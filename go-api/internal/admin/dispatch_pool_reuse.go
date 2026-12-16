@@ -65,7 +65,7 @@ func cloneDispatchPoolMonitorAtPort(ctx context.Context, tx *sql.Tx, source int6
 	}
 	if err == nil {
 		var managed bool
-		if err = tx.QueryRowContext(ctx, `SELECT EXISTS(SELECT 1 FROM v2_dispatch_investigation_group WHERE active AND monitor_id=$1)`, oldID).Scan(&managed); err != nil {
+		if err = tx.QueryRowContext(ctx, `SELECT EXISTS(SELECT 1 FROM v2_dispatch_investigation_group WHERE active AND (monitor_id=$1 OR temporary_monitor_id=$1))`, oldID).Scan(&managed); err != nil {
 			return 0, err
 		}
 		if managed {

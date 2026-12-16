@@ -200,7 +200,7 @@ function statusTag(status: string, enabledText = '正常') {
   return <Tag color="warning">{status}</Tag>;
 }
 
-export default function DNSPodPage() {
+export default function DNSPodPage({ readOnly = false }: { readOnly?: boolean } = {}) {
   const [config, setConfig] = useState<DNSPodConfigStatus>({ configured: false });
   const [configLoading, setConfigLoading] = useState(true);
   const [settingsOpen, setSettingsOpen] = useState(false);
@@ -235,7 +235,7 @@ export default function DNSPodPage() {
     setConfigLoading(true);
     try {
       const response = await apiGet('/dns/config');
-      setConfig(response.data || { configured: false });
+      setConfig(readOnly ? { configured: false } : response.data || { configured: false });
     } catch (error: any) {
       message.error(error.message || '读取 DNSPod 配置失败');
     } finally {
@@ -520,7 +520,7 @@ export default function DNSPodPage() {
   return <div className="legacy-page dnspod-page">
     <div className="content-heading">域名解析</div>
     <Spin spinning={configLoading}>
-      {!config.configured ? <Alert
+      {!readOnly && !config.configured ? <Alert
         className="legacy-alert"
         type="warning"
         showIcon
@@ -536,11 +536,11 @@ export default function DNSPodPage() {
             <div>
               <div className="dnspod-account-title">{editionLabel(config.edition)} {authTypeLabel(config.auth_type)}</div>
               <div className="dnspod-account-subtitle">
-                {config.configured ? <>已连接 · {config.credential_masked || config.secret_id_masked || '凭证已配置'}{config.source === 'env' ? ' · 环境变量' : ''}</> : '等待配置账号凭证'}
+                {readOnly ? '未连接外部账号' : config.configured ? <>已连接 · {config.credential_masked || config.secret_id_masked || '凭证已配置'}{config.source === 'env' ? ' · 环境变量' : ''}</> : '等待配置账号凭证'}
               </div>
             </div>
           </div>
-          <Button icon={<SettingOutlined />} onClick={openSettings}>账号设置</Button>
+          {!readOnly && <Button icon={<SettingOutlined />} onClick={openSettings}>账号设置</Button>}
         </div>
 
         {selectedDomain ? <>
@@ -584,6 +584,7 @@ export default function DNSPodPage() {
             <div className="dnspod-view-title"><div><strong>全部域名</strong><span>账号下已托管的 DNSPod 域名</span></div></div>
             <Space wrap>
               <Input
+                disabled={readOnly}
                 allowClear
                 value={domainKeyword}
                 onChange={(event) => setDomainKeyword(event.target.value)}
@@ -592,7 +593,7 @@ export default function DNSPodPage() {
                 prefix={<SearchOutlined />}
                 className="dnspod-search"
               />
-              <Button onClick={() => { setDomainPage(1); setDomainQuery(domainKeyword.trim()); }}>搜索</Button>
+              <Button disabled={readOnly} onClick={() => { setDomainPage(1); setDomainQuery(domainKeyword.trim()); }}>搜索</Button>
               <Button icon={<ReloadOutlined />} disabled={!config.configured} onClick={loadDomains}>刷新</Button>
             </Space>
           </div>
@@ -603,7 +604,7 @@ export default function DNSPodPage() {
             dataSource={domains}
             columns={domainColumns}
             scroll={{ x: 1350 }}
-            locale={{ emptyText: config.configured ? '当前账号下没有域名' : '请先配置 DNSPod 账号' }}
+            locale={{ emptyText: readOnly ? '暂未连接 DNSPod' : config.configured ? '当前账号下没有域名' : '请先配置 DNSPod 账号' }}
             pagination={{
               current: domainPage, pageSize: domainPageSize, total: domainTotal, showSizeChanger: true,
               showTotal: (total) => `共 ${total} 个域名`,

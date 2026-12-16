@@ -10,7 +10,15 @@ import (
 )
 
 func (s *DBService) ClientEntryGroups(ctx context.Context, userID int64) ([]ClientEntryGroup, error) {
-	if s.db == nil {
+	if trace, _ := ctx.Value(addressTraceKey{}).(*addressTrace); trace != nil && trace.forest {
+		if trace.owner != s || trace.account != userID {
+			return nil, ErrUnavailable
+		}
+		if trace.routes != nil {
+			return trace.groups, nil
+		}
+	}
+	if s == nil || s.db == nil {
 		return nil, ErrUnavailable
 	}
 	if err := s.ensureClientEntrySchema(ctx); err != nil {
@@ -102,14 +110,52 @@ ORDER BY id ASC`)
 	return result, nil
 }
 
+// Once routing is active, Forest only organizes already resolved nodes.
+// Static IPs, remote hosts and their private settings have no role here.
+func routeClientGroups(ctx context.Context, q DispatchQueryer) ([]ClientEntryGroup, error) {
+	rows, err := q.QueryContext(ctx, `SELECT id,code,name,display_name,strategy,hide_member_nodes FROM v2_client_entry_group WHERE "show"=1 ORDER BY id`)
+	if err != nil {
+		return nil, fmt.Errorf("读取客户端展示组: %w", err)
+	}
+	defer rows.Close()
+	var groups []ClientEntryGroup
+	var ids []int64
+	for rows.Next() {
+		var group ClientEntryGroup
+		var hide int64
+		if err := rows.Scan(&group.ID, &group.Code, &group.Name, &group.DisplayName, &group.Strategy, &hide); err != nil {
+			return nil, err
+		}
+		group.HideMemberNodes = hide != 0
+		group.Show = 1
+		groups = append(groups, group)
+		ids = append(ids, group.ID)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	members, err := loadClientEntryGroupMembersFrom(ctx, q, ids)
+	if err != nil {
+		return nil, err
+	}
+	for i := range groups {
+		groups[i].Members = members[groups[i].ID]
+	}
+	return groups, nil
+}
+
 func (s *DBService) loadClientEntryGroupMembers(ctx context.Context, groupIDs []int64) (map[int64][]ClientEntryGroupMember, error) {
+	return loadClientEntryGroupMembersFrom(ctx, s.db, groupIDs)
+}
+
+func loadClientEntryGroupMembersFrom(ctx context.Context, q DispatchQueryer, groupIDs []int64) (map[int64][]ClientEntryGroupMember, error) {
 	result := make(map[int64][]ClientEntryGroupMember, len(groupIDs))
 	if len(groupIDs) == 0 {
 		return result, nil
 	}
 
 	inClause, args := buildInt64Placeholders(1, groupIDs)
-	rows, err := s.db.QueryContext(ctx, `SELECT entry_group_id, server_type, server_id, sort
+	rows, err := q.QueryContext(ctx, `SELECT entry_group_id, server_type, server_id, sort
 FROM v2_client_entry_group_member
 WHERE entry_group_id IN (`+inClause+`)
 ORDER BY entry_group_id ASC, sort ASC NULLS LAST, id ASC`, args...)

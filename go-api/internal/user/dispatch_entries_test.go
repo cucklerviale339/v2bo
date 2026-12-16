@@ -122,6 +122,7 @@ func TestDispatchCatalogDoesNotFilterAccountEligibilityOrNodePermissions(t *test
 	defer db.Close()
 	s := &DBService{db: db}
 	s.nodeAddressSchemaOK = true
+	mock.ExpectQuery(`SELECT enabled FROM v2_entry_routing`).WillReturnRows(sqlmock.NewRows([]string{"enabled"}).AddRow(false))
 	mock.ExpectQuery(`SELECT r.id, r.group_id`).WillReturnRows(sqlmock.NewRows([]string{"id", "group_id", "host", "ids", "ranges", "extra", "position"}))
 	mock.ExpectQuery(`SELECT b.server_type`).WillReturnRows(sqlmock.NewRows([]string{"type", "id", "group_id", "fixed_host"}))
 	mock.ExpectQuery(`SELECT id, match_user_ids`).WillReturnRows(sqlmock.NewRows([]string{"id", "ids", "ranges", "host", "extra", "position"}))

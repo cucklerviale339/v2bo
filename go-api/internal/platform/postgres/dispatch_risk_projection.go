@@ -76,6 +76,33 @@ type DispatchRiskNarrowing struct {
 }
 
 func ProjectDispatchRisk(events []DispatchRiskEvent) ([]*DispatchRiskCase, []*DispatchRiskMember, error) {
+	// Corrections are append-only. Never suppress a different event in the
+	// same family or an event newer than the correction itself.
+	corrected := map[int64]DispatchRiskEvent{}
+	for _, item := range events {
+		if item.Kind != "server_restored" {
+			continue
+		}
+		var v struct {
+			Event int64 `json:"event_id"`
+		}
+		if json.Unmarshal(item.Payload, &v) == nil && v.Event > 0 && v.Event < item.ID {
+			corrected[v.Event] = item
+		}
+	}
+	if len(corrected) > 0 {
+		kept := make([]DispatchRiskEvent, 0, len(events))
+		for _, item := range events {
+			if v, ok := corrected[item.ID]; ok && v.RootID == item.RootID && v.GroupID == item.GroupID {
+				switch item.Kind {
+				case "bisected", "filtered", "recovered", "no_pulls", "whitelist_failed_over", "whitelist_bisected", "observation_repaired":
+					continue
+				}
+			}
+			kept = append(kept, item)
+		}
+		events = kept
+	}
 	ordered := append([]DispatchRiskEvent{}, events...)
 	sort.Slice(ordered, func(i, j int) bool { return ordered[i].ID < ordered[j].ID })
 	cases, members := []*DispatchRiskCase{}, []*DispatchRiskMember{}
@@ -110,7 +137,7 @@ func ProjectDispatchRisk(events []DispatchRiskEvent) ([]*DispatchRiskCase, []*Di
 				sources = append(append([]int64{}, p.Sources...), p.Merged...)
 				target = e.GroupID
 			}
-			if target > 0 && (e.Kind == "stable_promoted" || e.Kind == "whitelist_promoted" || e.Kind == "members_moved" || e.Kind == "stage_corrected" || e.Kind == "members_admitted" || e.Kind == "started") {
+			if len(sources) > 0 && target > 0 && (e.Kind == "stable_promoted" || e.Kind == "whitelist_promoted" || e.Kind == "members_moved" || e.Kind == "stage_corrected" || e.Kind == "members_admitted" || e.Kind == "started") {
 				for _, c := range cases {
 					for _, uid := range p.Users {
 						for _, source := range sources {

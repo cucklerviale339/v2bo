@@ -12,18 +12,41 @@ import (
 	usersvc "forest/go-api/internal/user"
 )
 
-// The former upgrade tests created investigation tables while preparing their
-// baseline. Remove only those new tables in this unique disposable schema so
-// first admin/user/background readers really race on a b23bd18-era database.
+// Race first readers against a populated installer database with no previous
+// investigation or scoped-routing tables, constraints or guards.
 func TestPostgresDispatchUpgradeConcurrentFirstReaders(t *testing.T) {
-	f := newSplitIntegration(t)
-	f.exec(`DROP TABLE v2_dispatch_risk_member,v2_dispatch_risk_case,v2_dispatch_stability_receipt,v2_dispatch_global_member,v2_dispatch_host_exposure,v2_dispatch_whitelist_fault,
-v2_dispatch_investigation_incident,v2_dispatch_investigation_member,
-v2_dispatch_investigation_confirmation,
-v2_dispatch_investigation_delivery_recent,v2_dispatch_investigation_delivery,
-v2_dispatch_investigation_event,v2_dispatch_investigation_health,
-v2_dispatch_investigation_settings,v2_dispatch_investigation_group`)
-	before := f.snapshot("v2_node_address_group", "v2_node_address_rule", "v2_node_address_binding", "v2_insider_rule", "v2_user", "v2_server_vmess", "v2_dns_probe")
+	f := newDispatchInstallerFixture(t, false)
+	if err := postgres.EnsureDNSFailoverSchema(f.ctx, f.db); err != nil {
+		t.Fatal(err)
+	}
+	f.exec(`INSERT INTO v2_dns_probe(name,token_hash,created_at,updated_at) VALUES('legacy probe',repeat('a',64),1,1)`)
+	var clean bool
+	if err := f.db.QueryRow(`SELECT to_regclass('v2_dispatch_investigation_group') IS NULL AND to_regclass('v2_entry_routing') IS NULL`).Scan(&clean); err != nil || !clean {
+		t.Fatal("fixture is already migrated", err)
+	}
+	// Preserve every original column while permitting new columns to appear.
+	columns := map[string]string{}
+	for _, name := range []string{"v2_node_address_group", "v2_node_address_rule", "v2_node_address_binding", "v2_insider_rule", "v2_user", "v2_server_vmess", "v2_dns_probe"} {
+		var projection string
+		if err := f.db.QueryRow(`SELECT string_agg(quote_ident(attname),',' ORDER BY attnum) FROM pg_attribute
+		   WHERE attrelid=to_regclass($1) AND attnum>0 AND NOT attisdropped`, name).Scan(&projection); err != nil {
+			t.Fatal(err)
+		}
+		columns[name] = projection
+	}
+	snapshot := func() map[string]string {
+		t.Helper()
+		out := map[string]string{}
+		for name, cols := range columns {
+			var data string
+			if err := f.db.QueryRow(`SELECT jsonb_agg(t ORDER BY t.id)::text FROM (SELECT ` + cols + ` FROM ` + quoteIdentifier(name) + `) t`).Scan(&data); err != nil {
+				t.Fatal(name, err)
+			}
+			out[name] = data
+		}
+		return out
+	}
+	before := snapshot()
 	start := make(chan struct{})
 	errors := make(chan error, 24)
 	var wg sync.WaitGroup
@@ -52,7 +75,7 @@ v2_dispatch_investigation_settings,v2_dispatch_investigation_group`)
 	for err := range errors {
 		t.Error(err)
 	}
-	if !reflect.DeepEqual(before, f.snapshot("v2_node_address_group", "v2_node_address_rule", "v2_node_address_binding", "v2_insider_rule", "v2_user", "v2_server_vmess", "v2_dns_probe")) {
+	if !reflect.DeepEqual(before, snapshot()) {
 		t.Fatal("migration changed existing configuration or accounts")
 	}
 	var enabled bool
@@ -61,6 +84,21 @@ v2_dispatch_investigation_settings,v2_dispatch_investigation_group`)
 	}
 	if err := f.db.QueryRow(`SELECT lifecycle_enabled FROM v2_dispatch_investigation_settings WHERE id=1`).Scan(&enabled); err != nil || enabled {
 		t.Fatal("upgrade enabled lifecycle", enabled, err)
+	}
+	var scopes, bindings, guards int
+	err := f.db.QueryRow(`SELECT (SELECT count(*) FROM v2_entry_scope),(SELECT count(*) FROM v2_entry_scope_member),
+ (SELECT count(*) FROM pg_trigger WHERE tgrelid IN ('v2_entry_scope_member'::regclass,'v2_dispatch_investigation_group'::regclass,'v2_dispatch_investigation_member'::regclass)
+ AND tgname IN ('entry_scope_guard_group','entry_scope_guard_move','entry_scope_guard_binding'))`).Scan(&scopes, &bindings, &guards)
+	if err != nil || scopes != 0 || bindings != 0 || guards != 3 {
+		t.Fatal("schema initialization must install all guards and leave routing unchanged", scopes, bindings, guards, err)
+	}
+	var unchanged bool
+	err = f.db.QueryRow(`SELECT NOT enabled AND NOT auto_enabled AND NOT EXISTS(SELECT FROM v2_entry_assignment)
+	 AND NOT EXISTS(SELECT FROM v2_entry_auto_checkpoint) AND NOT EXISTS(SELECT FROM v2_entry_first_qualification)
+	 AND EXISTS(SELECT FROM pg_trigger WHERE tgrelid='v2_entry_assignment'::regclass AND tgname='entry_scope_fk_assignment')
+	 FROM v2_entry_routing WHERE id=1`).Scan(&unchanged)
+	if err != nil || !unchanged {
+		t.Fatal("scoped routing changed during first read or guards are missing", err)
 	}
 }
 

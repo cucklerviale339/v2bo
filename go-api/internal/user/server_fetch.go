@@ -62,7 +62,7 @@ var (
 	serverFetchUserRangePattern   = regexp.MustCompile(`^(.+?)\((\d+)-(\d+)\)$`)
 )
 
-func (s *DBService) Servers(ctx context.Context, userID int64, ua string) ([]map[string]any, error) {
+func (s *DBService) legacyServers(ctx context.Context, userID int64, ua string) ([]map[string]any, error) {
 	if s.db == nil {
 		return nil, ErrUnavailable
 	}
@@ -91,6 +91,7 @@ func (s *DBService) Servers(ctx context.Context, userID int64, ua string) ([]map
 
 	servers := make([]map[string]any, 0)
 	_, excludeIndependent := insiderRules.Resolve(userID)
+	inside := excludeIndependent
 	checkedIndependent := excludeIndependent
 	for _, table := range serverFetchTables {
 		rows, err := s.queryServerFetchRows(ctx, table)
@@ -123,6 +124,9 @@ func (s *DBService) Servers(ctx context.Context, userID int64, ua string) ([]map
 			if err != nil {
 				return nil, err
 			}
+			if NormalizeRoutePort(item) == 0 {
+				continue
+			}
 			servers = append(servers, item)
 		}
 	}
@@ -144,6 +148,7 @@ func (s *DBService) Servers(ctx context.Context, userID int64, ua string) ([]map
 	matchedExtraRuleIDs := make(map[string]struct{})
 	for _, item := range servers {
 		extraRule, keepManagedNode := resolveSubscriptionNode(item, addressSelector, insiderRules, assignments, userRow, ua, now)
+		traceSelection(ctx, addressSelector, userRow, item, inside, extraRule, keepManagedNode)
 		if extraRule != nil {
 			ruleKey := fmt.Sprintf("%s:%d", extraRule.ExtraNodeSource, extraRule.ID)
 			if _, exists := matchedExtraRuleIDs[ruleKey]; !exists {
@@ -155,12 +160,6 @@ func (s *DBService) Servers(ctx context.Context, userID int64, ua string) ([]map
 			continue
 		}
 		delete(item, "independent_entry")
-
-		if rawPort, isRange := serverPortRange(item["port"]); isRange {
-			item["mport"] = rawPort
-		} else if port, ok := serverPortInt(item["port"]); ok {
-			item["port"] = port
-		}
 
 		lastCheckAt := mapInt64(item["last_check_at"])
 		isOnline := int64(0)
@@ -181,23 +180,51 @@ func independentV2Node(serverType string, item map[string]any) bool {
 }
 
 func resolveSubscriptionNode(item map[string]any, addresses *nodeAddressSelector, insiders *insiderSelector, assignments []InvestigationAssignment, user serverFetchUser, ua string, now int64) (*nodeAddressRule, bool) {
+	extra, keep, _ := resolveSubscriptionNodeMatch(item, addresses, insiders, assignments, user, ua, now)
+	return extra, keep
+}
+
+// Keep the winning assignment with the decision. One group can hold several
+// distinct origins for the same user, even when their final host is identical.
+func resolveSubscriptionNodeMatch(item map[string]any, addresses *nodeAddressSelector, insiders *insiderSelector, assignments []InvestigationAssignment, user serverFetchUser, ua string, now int64) (*nodeAddressRule, bool, *InvestigationAssignment) {
 	serverType, serverID := fmt.Sprint(item["type"]), mapInt64(item["id"])
 	if independentV2Node(serverType, item) {
-		return applyNodeAddressSelection(item, nil, user, ua, now)
+		extra, keep := applyNodeAddressSelection(item, nil, user, ua, now)
+		return extra, keep, nil
 	}
 	extraRule, keep, matched := applyInsiderSelection(item, insiders, user.ID)
 	if !matched {
+		// Account permissions and independent nodes were resolved by the caller.
+		// A migrated member follows the same relation through moves and IP changes.
+		// Fixed entry and global overrides retain their original precedence.
+		if addresses != nil {
+			addr := addresses.bindings[nodeAddressServerKey(serverType, serverID)]
+			for i := range assignments {
+				a := &assignments[i]
+				if a.UserID != user.ID || !a.isBound(addr) {
+					continue
+				}
+				if fixed := addresses.fixedHosts[addr]; fixed != "" {
+					item["host"] = AddressGroupHost(fixed)
+					return nil, true, nil
+				}
+				if entry := a.hostForAddressGroup(addr); entry != "" {
+					applyAssignmentHost(item, *a, addr, entry)
+					return nil, true, a
+				}
+			}
+		}
 		extraRule, keep = applyNodeAddressSelection(item, addresses, user, ua, now)
 	}
 	if !keep {
-		return extraRule, false
+		return extraRule, false, nil
 	}
 	if fixedHost := addresses.fixedHostForNode(serverType, serverID); fixedHost != "" {
 		item["host"] = AddressGroupHost(fixedHost)
-	} else {
-		applyInvestigationAssignment(item, assignments, addresses.bindings[nodeAddressServerKey(serverType, serverID)])
+		return extraRule, true, nil
 	}
-	return extraRule, true
+	assignment := applyInvestigationAssignment(item, assignments, addresses.bindings[nodeAddressServerKey(serverType, serverID)])
+	return extraRule, true, assignment
 }
 
 func applyNodeAddressSelection(item map[string]any, selector *nodeAddressSelector, user serverFetchUser, ua string, now int64) (*nodeAddressRule, bool) {
@@ -310,15 +337,19 @@ func nodeAddressExtraNodeSortStart(servers []map[string]any, position string, co
 }
 
 func (s *DBService) loadServerFetchUser(ctx context.Context, userID int64) (serverFetchUser, error) {
+	return loadServerFetchUserFrom(ctx, s.db, userID, nil)
+}
+
+func loadServerFetchUserFrom(ctx context.Context, q interface {
+	QueryRowContext(context.Context, string, ...any) *sql.Row
+}, userID int64, restricted *bool) (serverFetchUser, error) {
 	var row serverFetchUser
 	var (
 		groupID sql.NullInt64
 		planID  sql.NullInt64
 	)
-	err := s.db.QueryRowContext(ctx, `SELECT id, group_id, plan_id, transfer_enable, banned, created_at, expired_at
-FROM v2_user
-WHERE id = $1
-LIMIT 1`, userID).Scan(
+	query := `SELECT id, group_id, plan_id, transfer_enable, banned, created_at, expired_at`
+	fields := []any{
 		&row.ID,
 		&groupID,
 		&planID,
@@ -326,7 +357,15 @@ LIMIT 1`, userID).Scan(
 		&row.Banned,
 		&row.CreatedAt,
 		&row.ExpiredAt,
-	)
+	}
+	if restricted != nil {
+		query += `, EXISTS(SELECT 1 FROM v2_entry_restriction x WHERE x.user_id=$1 AND x.released_at=0)`
+		fields = append(fields, restricted)
+	}
+	err := q.QueryRowContext(ctx, query+`
+FROM v2_user
+WHERE id = $1
+LIMIT 1`, userID).Scan(fields...)
 	if err != nil {
 		if errors.Is(err, sql.ErrNoRows) {
 			return serverFetchUser{}, ErrNotFound
@@ -355,6 +394,10 @@ ORDER BY sort ASC NULLS LAST, id ASC`)
 }
 
 func (s *DBService) normalizeServerFetchRow(ctx context.Context, table serverFetchTable, row map[string]any, byID map[int64]map[string]any) (map[string]any, error) {
+	return s.normalizeServerWithChecks(ctx, table, row, byID, nil)
+}
+
+func (s *DBService) normalizeServerWithChecks(ctx context.Context, table serverFetchTable, row map[string]any, byID map[int64]map[string]any, checks map[string]int64) (map[string]any, error) {
 	item := copyStringAnyMap(row)
 	delete(item, "ddns_settings")
 	item["type"] = table.serverType
@@ -394,9 +437,13 @@ func (s *DBService) normalizeServerFetchRow(ctx context.Context, table serverFet
 		}
 	}
 
-	lastCheckAt, err := s.serverFetchLastCheckAt(ctx, table.lastCheckKeyPrefix, lastCheckID)
-	if err != nil {
-		return nil, err
+	lastCheckAt := checks[table.lastCheckKeyPrefix+strconv.FormatInt(lastCheckID, 10)]
+	if checks == nil {
+		var err error
+		lastCheckAt, err = s.serverFetchLastCheckAt(ctx, table.lastCheckKeyPrefix, lastCheckID)
+		if err != nil {
+			return nil, err
+		}
 	}
 	item["last_check_at"] = lastCheckAt
 
@@ -663,7 +710,7 @@ func serverPortInt(value any) (int64, bool) {
 	case int:
 		return int64(typed), true
 	case float64:
-		return int64(typed), true
+		return int64(typed), typed == float64(int64(typed))
 	case string:
 		next, err := strconv.ParseInt(strings.TrimSpace(typed), 10, 64)
 		return next, err == nil
@@ -682,7 +729,7 @@ func randomPortInRange(raw string) (int64, bool) {
 		return 0, false
 	}
 	end, err := strconv.ParseInt(strings.TrimSpace(parts[1]), 10, 64)
-	if err != nil {
+	if err != nil || start < 1 || start > 65535 || end < 1 || end > 65535 {
 		return 0, false
 	}
 	if end < start {

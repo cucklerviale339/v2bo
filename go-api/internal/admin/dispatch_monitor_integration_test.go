@@ -50,7 +50,7 @@ func TestPostgresDispatchMonitorLifecycle(t *testing.T) {
 		}
 	}
 	for _, kind := range []string{"shadowsocks", "vmess", "trojan", "tuic", "hysteria", "vless", "anytls", "v2node"} {
-		exec("CREATE TABLE v2_server_" + kind + ` (id BIGINT PRIMARY KEY,host TEXT,"show" SMALLINT NOT NULL DEFAULT 1)`)
+		exec("CREATE TABLE v2_server_" + kind + ` (id BIGINT PRIMARY KEY,host TEXT,group_id TEXT NOT NULL DEFAULT '[1]',"show" SMALLINT NOT NULL DEFAULT 1)`)
 	}
 	// Monitoring requires current recipients, without eligibility/permission
 	// columns. Configured ownership still preserves unallocated numeric IDs.

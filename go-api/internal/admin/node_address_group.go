@@ -8,7 +8,6 @@ import (
 	"fmt"
 	"strconv"
 	"strings"
-	"time"
 
 	"forest/go-api/internal/platform/addrutil"
 	"forest/go-api/internal/subscribelink"
@@ -25,6 +24,7 @@ type nodeAddressGroupRow struct {
 }
 
 type nodeAddressRuleRow struct {
+	ArchivedAt         int64
 	ID                 int64
 	GroupID            int64
 	Name               string
@@ -47,6 +47,14 @@ func (s *DBService) ListNodeAddressGroups(ctx context.Context, id *int64) ([]Nod
 		return nil, err
 	}
 
+	tx, err := s.db.BeginTx(ctx, &sql.TxOptions{ReadOnly: true, Isolation: sql.LevelRepeatableRead})
+	if err != nil {
+		return nil, err
+	}
+	defer tx.Rollback()
+	return listAddressConfig(ctx, tx, id)
+}
+func listAddressConfig(ctx context.Context, q dispatchQueryer, id *int64) ([]NodeAddressGroupRecord, error) {
 	query := `SELECT id, name, description, enabled, created_at, updated_at, fixed_host
 FROM v2_node_address_group`
 	args := []any{}
@@ -56,7 +64,7 @@ FROM v2_node_address_group`
 	}
 	query += ` ORDER BY id ASC`
 
-	rows, err := s.db.QueryContext(ctx, query, args...)
+	rows, err := q.QueryContext(ctx, query, args...)
 	if err != nil {
 		return nil, fmt.Errorf("query node address groups: %w", err)
 	}
@@ -79,154 +87,38 @@ FROM v2_node_address_group`
 		return result, nil
 	}
 
-	rules, err := s.loadNodeAddressRules(ctx, ids)
+	rules, err := loadNodeAddressRules(ctx, q, ids)
 	if err != nil {
 		return nil, err
 	}
-	bindings, err := s.loadNodeAddressBindings(ctx, ids)
+	bindings, err := loadNodeAddressBindings(ctx, q, ids)
 	if err != nil {
 		return nil, err
 	}
 	for index := range result {
 		result[index].Rules = rules[result[index].ID]
 		result[index].Bindings = bindings[result[index].ID]
+		result[index].Revision = addressRevision(result[index])
 	}
 	return result, nil
 }
 
 func (s *DBService) SaveNodeAddressGroup(ctx context.Context, req NodeAddressGroupSaveRequest) (bool, error) {
-	if s.db == nil {
-		return false, ErrUnavailable
+	cmd := AddressCommand{Operation: "group", Revision: req.Revision, GroupRequest: &req}
+	if req.ID != nil {
+		cmd.Group = *req.ID
 	}
-	if err := s.ensureNodeAddressSchema(ctx); err != nil {
-		return false, err
-	}
-
-	normalized, err := normalizeNodeAddressGroupSaveRequest(req)
-	if err != nil {
-		return false, err
-	}
-
-	tx, err := s.db.BeginTx(ctx, nil)
-	if err != nil {
-		return false, errors.New("保存失败")
-	}
-	defer tx.Rollback()
-
-	now := time.Now().Unix()
-	groupID := int64(0)
-	enabled := int64(1)
-	if normalized.Enabled != nil {
-		enabled = *normalized.Enabled
-	}
-	if normalized.ID == nil {
-		if err := tx.QueryRowContext(ctx, `INSERT INTO v2_node_address_group (name, description, enabled, created_at, updated_at)
-VALUES ($1, $2, $3, $4, $5)
-RETURNING id`, normalized.Name, normalized.Description, enabled, now, now).Scan(&groupID); err != nil {
-			return false, errors.New("创建失败")
-		}
-	} else {
-		groupID = *normalized.ID
-		result, err := tx.ExecContext(ctx, `UPDATE v2_node_address_group
-SET name = $2, description = $3, enabled = $4, updated_at = $5
-WHERE id = $1`, groupID, normalized.Name, normalized.Description, enabled, now)
-		if err != nil {
-			return false, errors.New("保存失败")
-		}
-		affected, err := result.RowsAffected()
-		if err != nil || affected == 0 {
-			return false, errors.New("地址组不存在")
-		}
-		if _, err := tx.ExecContext(ctx, `DELETE FROM v2_node_address_rule WHERE group_id = $1`, groupID); err != nil {
-			return false, errors.New("保存失败")
-		}
-	}
-
-	if normalized.FixedHost != nil {
-		if _, err := tx.ExecContext(ctx, `UPDATE v2_node_address_group SET fixed_host=$2 WHERE id=$1`, groupID, *normalized.FixedHost); err != nil {
-			return false, errors.New("保存统一入口失败")
-		}
-	}
-
-	for index, rule := range normalized.Rules {
-		sortValue := rule.Sort
-		if sortValue == nil {
-			next := int64(index)
-			sortValue = &next
-		}
-		ruleEnabled := int64(1)
-		if rule.Enabled != nil {
-			ruleEnabled = *rule.Enabled
-		}
-		extraNodes, err := subscribelink.EncodeList(rule.ExtraNodes)
-		if err != nil {
-			return false, err
-		}
-		if _, err := tx.ExecContext(ctx, `INSERT INTO v2_node_address_rule (
-group_id, name, host, match_user_ids, match_user_id_ranges, extra_nodes, extra_nodes_position, enabled, sort, created_at, updated_at
-) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11)`,
-			groupID,
-			rule.Name,
-			rule.Host,
-			encodeNodeAddressStringList(rule.MatchUserIDs),
-			encodeNodeAddressStringList(rule.MatchUserIDRanges),
-			extraNodes,
-			rule.ExtraNodesPosition,
-			ruleEnabled,
-			nullableInt64(sortValue),
-			now,
-			now,
-		); err != nil {
-			return false, errors.New("保存失败")
-		}
-	}
-
-	if err := tx.Commit(); err != nil {
-		return false, errors.New("保存失败")
-	}
-	return true, nil
+	_, err := s.changeAddress(ctx, cmd)
+	return err == nil, err
 }
 
 func (s *DBService) DeleteNodeAddressGroup(ctx context.Context, id int64) (bool, error) {
-	if s.db == nil {
-		return false, ErrUnavailable
-	}
-	if err := s.ensureNodeAddressSchema(ctx); err != nil {
-		return false, err
-	}
-	if id <= 0 {
-		return false, errors.New("地址组不存在")
-	}
-
-	var used int64
-	err := s.db.QueryRowContext(ctx, `SELECT 1 FROM v2_node_address_binding WHERE address_group_id = $1 LIMIT 1`, id).Scan(&used)
-	if err == nil {
-		return false, errors.New("地址组已被节点使用，无法删除")
-	}
-	if err != nil && !errors.Is(err, sql.ErrNoRows) {
-		return false, fmt.Errorf("query node address group usage: %w", err)
-	}
-
-	tx, err := s.db.BeginTx(ctx, nil)
-	if err != nil {
-		return false, errors.New("删除失败")
-	}
-	defer tx.Rollback()
-	if _, err := tx.ExecContext(ctx, `DELETE FROM v2_node_address_rule WHERE group_id = $1`, id); err != nil {
-		return false, errors.New("删除失败")
-	}
-	result, err := tx.ExecContext(ctx, `DELETE FROM v2_node_address_group WHERE id = $1`, id)
-	if err != nil {
-		return false, errors.New("删除失败")
-	}
-	affected, err := result.RowsAffected()
-	if err != nil || affected == 0 {
-		return false, errors.New("地址组不存在")
-	}
-	if err := tx.Commit(); err != nil {
-		return false, errors.New("删除失败")
-	}
-	return true, nil
+	_, err := s.changeAddress(ctx, AddressCommand{Operation: "deleteGroup", Group: id, Revision: addressExpected(ctx)})
+	return err == nil, err
+}
+func (s *DBService) ToggleAddress(ctx context.Context, id, enabled int64) error {
+	_, err := s.changeAddress(ctx, AddressCommand{Operation: "toggleGroup", Group: id, Enabled: enabled, Revision: addressExpected(ctx)})
+	return err
 }
 
 func (s *DBService) replaceManagedServerAddressGroup(ctx context.Context, serverType string, serverID int64, addressGroupID any, now int64) error {
@@ -244,6 +136,10 @@ func (s *DBService) replaceManagedServerAddressGroup(ctx context.Context, server
 	}
 	defer tx.Rollback()
 
+	// Serialize binding changes with version checks, restores, and group deletion.
+	if _, err := tx.ExecContext(ctx, "SELECT pg_advisory_xact_lock(7642309023)"); err != nil {
+		return err
+	}
 	if _, err := tx.ExecContext(ctx, `DELETE FROM v2_node_address_binding WHERE server_type = $1 AND server_id = $2`, serverType, serverID); err != nil {
 		return err
 	}
@@ -263,7 +159,11 @@ VALUES ($1, $2, $3, $4, $5)`, groupID, serverType, serverID, now, now); err != n
 		}
 	}
 
-	return tx.Commit()
+	if err := tx.Commit(); err != nil {
+		return err
+	}
+	s.addressCache.clear()
+	return nil
 }
 
 type managedServerAddressBinding struct {
@@ -282,8 +182,8 @@ func (s *DBService) managedServerAddressBindings(ctx context.Context) (map[strin
 	}
 
 	rows, err := s.db.QueryContext(ctx, `SELECT b.server_type, b.server_id, g.id, g.name
-FROM v2_node_address_binding b
-JOIN v2_node_address_group g ON g.id = b.address_group_id
+FROM v2_node_address_group g
+JOIN v2_node_address_binding b ON g.id = b.address_group_id
 ORDER BY b.server_type ASC, b.server_id ASC`)
 	if err != nil {
 		return nil, fmt.Errorf("query managed server address bindings: %w", err)
@@ -305,16 +205,16 @@ ORDER BY b.server_type ASC, b.server_id ASC`)
 	return result, nil
 }
 
-func (s *DBService) loadNodeAddressRules(ctx context.Context, ids []int64) (map[int64][]NodeAddressRuleRecord, error) {
+func loadNodeAddressRules(ctx context.Context, q dispatchQueryer, ids []int64) (map[int64][]NodeAddressRuleRecord, error) {
 	result := make(map[int64][]NodeAddressRuleRecord, len(ids))
 	if len(ids) == 0 {
 		return result, nil
 	}
-	query, args := buildInt64InQuery(`SELECT id, group_id, name, host, match_user_ids, match_user_id_ranges, extra_nodes, extra_nodes_position, enabled, sort, created_at, updated_at
+	query, args := buildInt64InQuery(`SELECT id, group_id, name, host, match_user_ids, match_user_id_ranges, extra_nodes, extra_nodes_position, enabled, sort, created_at, updated_at,archived_at
 FROM v2_node_address_rule
 WHERE group_id IN (%s)
 ORDER BY group_id ASC, sort ASC NULLS LAST, id ASC`, ids)
-	rows, err := s.db.QueryContext(ctx, query, args...)
+	rows, err := q.QueryContext(ctx, query, args...)
 	if err != nil {
 		return nil, fmt.Errorf("query node address rules: %w", err)
 	}
@@ -336,7 +236,7 @@ ORDER BY group_id ASC, sort ASC NULLS LAST, id ASC`, ids)
 	return result, nil
 }
 
-func (s *DBService) loadNodeAddressBindings(ctx context.Context, ids []int64) (map[int64][]NodeAddressBindingRecord, error) {
+func loadNodeAddressBindings(ctx context.Context, q dispatchQueryer, ids []int64) (map[int64][]NodeAddressBindingRecord, error) {
 	result := make(map[int64][]NodeAddressBindingRecord, len(ids))
 	if len(ids) == 0 {
 		return result, nil
@@ -345,7 +245,7 @@ func (s *DBService) loadNodeAddressBindings(ctx context.Context, ids []int64) (m
 FROM v2_node_address_binding
 WHERE address_group_id IN (%s)
 ORDER BY address_group_id ASC, server_type ASC, server_id ASC`, ids)
-	rows, err := s.db.QueryContext(ctx, query, args...)
+	rows, err := q.QueryContext(ctx, query, args...)
 	if err != nil {
 		return nil, fmt.Errorf("query node address bindings: %w", err)
 	}
@@ -436,7 +336,7 @@ func scanNodeAddressRuleRow(scanner interface{ Scan(...any) error }) (nodeAddres
 		&row.Enabled,
 		&row.Sort,
 		&row.CreatedAt,
-		&row.UpdatedAt,
+		&row.UpdatedAt, &row.ArchivedAt,
 	); err != nil {
 		return nodeAddressRuleRow{}, fmt.Errorf("scan node address rule: %w", err)
 	}
@@ -467,6 +367,7 @@ func nodeAddressRuleRecord(row nodeAddressRuleRow) (NodeAddressRuleRecord, error
 		return NodeAddressRuleRecord{}, fmt.Errorf("decode node address rule %d extra node position: %w", row.ID, err)
 	}
 	return NodeAddressRuleRecord{
+		ArchivedAt:         row.ArchivedAt,
 		ID:                 row.ID,
 		GroupID:            row.GroupID,
 		Name:               row.Name,
@@ -559,4 +460,10 @@ func encodeNodeAddressStringList(values []string) string {
 		return "[]"
 	}
 	return string(raw)
+}
+
+type addressActor struct{}
+
+func WithAddressActor(ctx context.Context, id int64) context.Context {
+	return context.WithValue(ctx, addressActor{}, id)
 }

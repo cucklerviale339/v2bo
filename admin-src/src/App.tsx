@@ -1,5 +1,5 @@
 import React, { useEffect, useMemo, useState } from 'react';
-import { Layout, Button, ConfigProvider, Dropdown, Space, theme, Typography } from 'antd';
+import { Layout, Button, ConfigProvider, Dropdown, Result, Space, theme, Typography } from 'antd';
 import {
   AppstoreOutlined, DashboardOutlined, UserOutlined, ShoppingCartOutlined, ClusterOutlined,
   SettingOutlined, FileTextOutlined, GiftOutlined, CreditCardOutlined, QuestionCircleOutlined,
@@ -28,6 +28,8 @@ import KnowledgePage from './pages/KnowledgePage';
 import ServerRoutePage from './pages/ServerRoutePage';
 import ClientEntryPage from './pages/ClientEntryPage';
 import NodeAddressPage from './pages/NodeAddressPage';
+import { canonicalRoute } from './pages/route-plan/model';
+import { RoutePlanContext, useRouteQuery, Wait } from './pages/route-plan/data';
 import InsiderPage from './pages/InsiderPage';
 import SubscribeCenterPage from './pages/SubscribeCenterPage';
 import DNSPodPage from './pages/DNSPodPage';
@@ -55,7 +57,7 @@ const menu = [
   { type: 'item', key: '/server/group', icon: <DatabaseOutlined />, label: '权限组管理' },
   { type: 'item', key: '/server/route', icon: <ShareAltOutlined />, label: '路由管理' },
   { type: 'item', key: '/server/client-entry', icon: <ClusterOutlined />, label: '客户端入口' },
-  { type: 'item', key: '/server/address', icon: <DatabaseOutlined />, label: '节点地址' },
+  { type: 'item', key: '/server/address', icon: <DatabaseOutlined />, label: '入口管理' },
   { type: 'item', key: '/server/insider', icon: <UserOutlined />, label: '内鬼管理' },
   { type: 'item', key: '/subscribe-center', icon: <SafetyCertificateOutlined />, label: '订阅中心' },
   { type: 'item', key: '/dns', icon: <GlobalOutlined />, label: '域名解析' },
@@ -76,7 +78,9 @@ const menu = [
 ];
 
 function normalizePath() {
-  const normalizeWithSearch = (value: string) => value || '/dashboard';
+  const normalizeWithSearch = (value: string) => {
+    return value || '/dashboard';
+  };
   if (location.hash.startsWith('#/')) return normalizeWithSearch(location.hash.slice(1));
   const settings = getSettings();
   const adminPath = String(settings.secure_path || pathAdminSegment()).replace(/^\/+|\/+$/g, '');
@@ -89,20 +93,22 @@ function normalizePath() {
 
 function Page({ path }: { path: string }) {
   const route = path.split('?')[0];
+  const restricted = getSettings().restricted_access === true;
+  if (route === '/config/ai-ops' && restricted) return <Result status="info" title="AI 运维" subTitle="暂未连接 AI 服务" />;
   if (route === '/config/ai-ops') return <AIOpsPage />;
   if (route === '/dashboard/online') return <OnlineAnalyticsPage />;
   if (route === '/dashboard') return <Dashboard />;
   if (route === '/user') return <UserPage />;
   if (route === '/plan') return <PlanPage />;
   if (route === '/order') return <OrderPage />;
-  if (route === '/server/manage') return <ServerManage />;
+  if (route === '/server/manage') return <ServerManage path={path} />;
   if (route === '/server/group') return <GenericResourcePage name="serverGroups" />;
   if (route === '/server/route') return <ServerRoutePage />;
   if (route === '/server/client-entry') return <ClientEntryPage />;
-  if (route === '/server/address') return <NodeAddressPage />;
-  if (route === '/server/insider') return <InsiderPage />;
-  if (route === '/config/system') return <ConfigPage />;
-  if (route === '/config/payment') return <PaymentPage />;
+  if (route === '/server/address') return <NodeAddressPage key={path} path={path} />;
+  if (route === '/server/insider') return <InsiderPage path={path} />;
+  if (route === '/config/system') return <ConfigPage readOnly={restricted} />;
+  if (route === '/config/payment') return <PaymentPage readOnly={restricted} />;
   if (route === '/config/subscribe-guard') return <SubscribeCenterPage initialTab="settings" />;
   if (route === '/subscribe-center') return <SubscribeCenterPage />;
   const ticketMatch = route.match(/^\/ticket\/(\d+)/);
@@ -114,8 +120,8 @@ function Page({ path }: { path: string }) {
   if (route === '/knowledge') return <KnowledgePage />;
   if (route === '/queue') return <QueuePage />;
   if (route === '/subscribe-access') return <SubscribeCenterPage />;
-  if (route === '/dns') return <DNSPodPage />;
-  if (route === '/dns-failover') return <DNSFailoverPage />;
+  if (route === '/dns') return <DNSPodPage readOnly={restricted} />;
+  if (route === '/dns-failover') return <DNSFailoverPage path={path} />;
   if (route === '/invite-campaign') return <InviteCampaignPage />;
   return <Dashboard />;
 }
@@ -126,6 +132,8 @@ export default function App() {
   const [collapsed, setCollapsed] = useState(() => getIsMobileViewport());
   const [adminUser, setAdminUser] = useState(() => getAdminUserInfo());
   const [path, setPath] = useState(normalizePath());
+  const routing = useRouteQuery('state', {}, authed);
+  const activePath = canonicalRoute(path, routing.data?.enabled === true);
   const settings = getSettings();
   const title = settings.title || 'Forest';
   const logo = settings.logo;
@@ -177,17 +185,20 @@ export default function App() {
   useEffect(() => { const f=()=>setPath(normalizePath()); window.addEventListener('popstate',f); window.addEventListener('hashchange',f); return()=>{ window.removeEventListener('popstate',f); window.removeEventListener('hashchange',f); }; }, []);
 
   const selected = useMemo(() => {
-    const route = path.split('?')[0];
+    const route = activePath.split('?')[0];
     if (route === '/subscribe-access' || route === '/config/subscribe-guard') return ['/subscribe-center'];
     return [route.startsWith('/ticket/') ? '/ticket' : route];
-  }, [path]);
+  }, [activePath]);
   const navigate = (key: string) => { if (!key.startsWith('/')) return; history.pushState(null, '', `/${adminPath}${key}`); setPath(key); if (isMobile) setCollapsed(true); };
-  const navItems = menu.map((item) => item.type === 'heading'
+  const navItems = menu.filter(item=>item.key!=='/server/address'||routing.data?.enabled===false).map((item) => item.type === 'heading'
     ? <li key={item.key} className="nav-main-heading">{item.label}</li>
-    : <li key={item.key} className="nav-main-item"><button className={`nav-main-link ${selected.includes(item.key) ? 'active' : ''}`} onClick={() => navigate(item.key)}><span className="nav-main-link-icon">{item.icon}</span>{!collapsed && <span className="nav-main-link-name">{item.label}</span>}</button></li>);
+    : <li key={item.key} className="nav-main-item"><button className={`nav-main-link ${selected.includes(item.key) ? 'active' : ''}`} onClick={() => navigate(item.key)}><span className="nav-main-link-icon">{item.icon}</span>{!collapsed && <span className="nav-main-link-name">{item.key==='/server/client-entry' && routing.data?.enabled ? '客户端分组' : item.label}</span>}</button></li>);
   if (!authed) return <ConfigProvider locale={zhCN}><Login onDone={() => { setAdminUser(getAdminUserInfo()); setAuthed(true); }} /></ConfigProvider>;
 
   const isTicketDetailPath = /^\/ticket\/\d+/.test(path);
+  const requiresRouting = ['/server/manage','/server/address','/server/client-entry','/server/insider','/dns-failover'].includes(activePath.split('?')[0]);
+  const currentPage = requiresRouting && !routing.data ? <Wait {...routing}/> :
+    <RoutePlanContext.Provider value={routing.data || null}><Page key={activePath} path={activePath} /></RoutePlanContext.Provider>;
   const adminDisplayName = String(adminUser.email || adminUser.account || adminUser.name || 'Admin');
   const logout = () => {
     clearAuth();
@@ -205,7 +216,9 @@ export default function App() {
       {isMobile && !collapsed && <div className="admin-sider-mask" onClick={() => setCollapsed(true)} />}
       <Layout>
         <Header className="admin-header"><Button type="text" aria-label={collapsed ? '展开菜单' : '收起菜单'} icon={collapsed ? <MenuUnfoldOutlined/> : <MenuFoldOutlined/>} onClick={()=>setCollapsed((value)=>!value)} /><div className="header-spacer"/><Dropdown trigger={['click']} menu={{ items: [{ key: 'logout', icon: <LogoutOutlined />, label: '退出登录', onClick: logout }] }}><Button type="text" className="admin-account-button"><Space size={6}><UserOutlined /><span className="admin-account-name" title={adminDisplayName}>{adminDisplayName}</span><DownOutlined /></Space></Button></Dropdown></Header>
-        <Content className="admin-content"><Page key={path} path={path} /></Content>
+        <Content className="admin-content">
+          {currentPage}
+        </Content>
       </Layout>
     </Layout>}
   </ConfigProvider>;

@@ -103,6 +103,9 @@ func (s *DBService) ConfirmInvestigation(ctx context.Context, v InvestigationAct
 	if _, err = tx.ExecContext(ctx, `SET LOCAL lock_timeout='1s'; SET LOCAL statement_timeout='5s'; SELECT pg_advisory_xact_lock(7642309023)`); err != nil {
 		return err
 	}
+	if err = requireLegacyDispatch(ctx, tx); err != nil {
+		return err
+	}
 	settings, err := readInvestigationSettings(ctx, tx, true)
 	if err != nil {
 		return err
@@ -127,6 +130,9 @@ func (s *DBService) ConfirmInvestigation(ctx context.Context, v InvestigationAct
 		if x.ID == v.ID {
 			g = x
 		}
+	}
+	if err = requireEntryEditable(ctx, tx, v.ID); err != nil {
+		return err
 	}
 	if g.ID == 0 || g.Revision != v.Revision {
 		return splitEditInvalid("分组已变化，请刷新后重试")

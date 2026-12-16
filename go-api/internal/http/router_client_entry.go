@@ -13,6 +13,7 @@ import (
 	"forest/go-api/internal/config"
 	"forest/go-api/internal/platform/addrutil"
 	"forest/go-api/internal/session"
+	"forest/go-api/internal/subscribelink"
 	usersvc "forest/go-api/internal/user"
 
 	"gopkg.in/yaml.v3"
@@ -27,6 +28,7 @@ const (
 )
 
 func handleUserForestRuntimeProfile(w http.ResponseWriter, r *http.Request, cfg config.Config, sessionService session.Service, userService usersvc.Service, resolver clientEntryRemoteResolver) bool {
+	disableResponseCache(w)
 	identity, ok := authenticateRequest(w, r, sessionService, false)
 	if !ok {
 		return true
@@ -40,6 +42,7 @@ func handleUserForestRuntimeProfile(w http.ResponseWriter, r *http.Request, cfg 
 	if err != nil {
 		return handleUserError(w, err)
 	}
+	r = r.WithContext(usersvc.WithForestTrace(r.Context()))
 	servers, err := userService.Servers(r.Context(), identity.ID, strings.TrimSpace(r.UserAgent()))
 	if err != nil {
 		return handleUserError(w, err)
@@ -48,12 +51,18 @@ func handleUserForestRuntimeProfile(w http.ResponseWriter, r *http.Request, cfg 
 	if err != nil {
 		return handleUserError(w, err)
 	}
+	if active, replace := usersvc.ScopedRouteTrace(r.Context()); active {
+		groups = forestRoutedGroups(servers, groups, replace)
+		if !forestExtrasSupported(w, subscribe.UUID, servers) {
+			return true
+		}
+		servers = forestRuntimeServers(subscribe.UUID, servers)
+	}
 
 	payload := map[string]any{
 		"entry_groups": buildForestRuntimeEntryGroups(r.Context(), r, cfg, subscribe.Token, servers, groups, resolver),
 	}
-	w, finishDelivery := trackDispatchDelivery(w, r, userService, identity.ID, servers)
-	defer finishDelivery()
+	// This endpoint only contains provider metadata, never delivered nodes.
 	if capability := strings.TrimSpace(r.URL.Query().Get("cap")); capability != "" {
 		payload["capability"] = capability
 	}
@@ -62,6 +71,7 @@ func handleUserForestRuntimeProfile(w http.ResponseWriter, r *http.Request, cfg 
 }
 
 func handleClientForestEntryProvider(w http.ResponseWriter, r *http.Request, cfg config.Config, userService usersvc.Service, resolver clientEntryRemoteResolver) bool {
+	disableResponseCache(w)
 	userID, ok := authenticateClientUser(w, r, userService)
 	if !ok {
 		return true
@@ -86,6 +96,7 @@ func handleClientForestEntryProvider(w http.ResponseWriter, r *http.Request, cfg
 	if err != nil {
 		return handleUserError(w, err)
 	}
+	r = r.WithContext(usersvc.WithForestTrace(r.Context()))
 	servers, err := userService.Servers(r.Context(), userID, strings.TrimSpace(r.UserAgent()))
 	if err != nil {
 		return handleUserError(w, err)
@@ -93,6 +104,10 @@ func handleClientForestEntryProvider(w http.ResponseWriter, r *http.Request, cfg
 	groups, err := userService.ClientEntryGroups(r.Context(), userID)
 	if err != nil {
 		return handleUserError(w, err)
+	}
+	active, replace := usersvc.ScopedRouteTrace(r.Context())
+	if active {
+		groups = forestRoutedGroups(servers, groups, replace)
 	}
 
 	group, ok := findForestEntryGroup(groups, code)
@@ -102,7 +117,20 @@ func handleClientForestEntryProvider(w http.ResponseWriter, r *http.Request, cfg
 	}
 
 	memberServers, _ := matchForestEntryGroupServers(servers, group)
+	if active {
+		if len(memberServers) == 0 {
+			writeJSON(w, http.StatusNotFound, map[string]any{"message": "entry group not found"})
+			return true
+		}
+		if !forestExtrasSupported(w, subscribe.UUID, memberServers) {
+			return true
+		}
+	}
 	proxies := buildForestEntryProviderProxies(r.Context(), subscribe.UUID, memberServers, group, resolver)
+	if active && len(proxies) == 0 {
+		writeJSON(w, http.StatusUnprocessableEntity, map[string]any{"message": "此组暂无该客户端支持的节点"})
+		return true
+	}
 
 	raw, err := yaml.Marshal(map[string]any{"proxies": proxies})
 	if err != nil {
@@ -141,12 +169,20 @@ func handleAdminClientEntryGroupFetch(w http.ResponseWriter, r *http.Request, se
 		id = &value
 	}
 
+	scoped, ok := clientEntryAdminMode(w, r, adminService)
+	if !ok {
+		return true
+	}
 	data, err := adminService.ListClientEntryGroups(r.Context(), id)
 	if err != nil {
 		return handleAdminError(w, err)
 	}
 	payload := make([]map[string]any, 0, len(data))
 	for _, group := range data {
+		if scoped {
+			payload = append(payload, displayClientEntryGroup(group))
+			continue
+		}
 		payload = append(payload, buildAdminClientEntryGroupPayload(r.Context(), group, resolver, false))
 	}
 	writeJSON(w, http.StatusOK, map[string]any{"data": payload})
@@ -162,6 +198,13 @@ func handleAdminClientEntryGroupResolve(w http.ResponseWriter, r *http.Request, 
 		return true
 	}
 
+	scoped, ok := clientEntryAdminMode(w, r, adminService)
+	if !ok {
+		return true
+	}
+	if scoped {
+		return rejectClientEntrySource(w)
+	}
 	inputs, err := readInputs(r)
 	if err != nil {
 		writeJSON(w, http.StatusBadRequest, map[string]any{"message": err.Error()})
@@ -198,6 +241,13 @@ func handleAdminClientEntryGroupSave(w http.ResponseWriter, r *http.Request, ses
 		return true
 	}
 
+	scoped, ok := clientEntryAdminMode(w, r, adminService)
+	if !ok {
+		return true
+	}
+	if scoped {
+		return saveDisplayClientEntry(w, r, adminService)
+	}
 	var payload struct {
 		ID                 *json.Number `json:"id"`
 		Code               string       `json:"code"`
@@ -517,8 +567,35 @@ func handleAdminClientEntryGroupDrop(w http.ResponseWriter, r *http.Request, ses
 		return true
 	}
 
+	scoped, ok := clientEntryAdminMode(w, r, adminService)
+	if !ok {
+		return true
+	}
+	if scoped {
+		if r.Method != http.MethodPost {
+			w.WriteHeader(http.StatusMethodNotAllowed)
+			return true
+		}
+		// The DB service repeats this guard under a transaction lock.
+		groups, err := adminService.ListClientEntryGroups(r.Context(), &id)
+		if err != nil {
+			return handleAdminError(w, err)
+		}
+		if len(groups) != 1 || groups[0].ID != id {
+			writeJSON(w, http.StatusNotFound, map[string]string{"message": "客户端分组不存在"})
+			return true
+		}
+		if admin.ClientEntrySourceCount(groups[0]) > 0 {
+			writeJSON(w, http.StatusConflict, map[string]string{"message": admin.ErrClientEntryHistory.Error()})
+			return true
+		}
+	}
 	deleted, err := adminService.DeleteClientEntryGroup(r.Context(), id)
 	if err != nil {
+		if err == admin.ErrClientEntryHistory || err == admin.ErrClientEntryChanged {
+			writeJSON(w, http.StatusConflict, map[string]string{"message": err.Error()})
+			return true
+		}
 		return handleAdminError(w, err)
 	}
 	writeJSON(w, http.StatusOK, map[string]any{"data": deleted})
@@ -527,10 +604,10 @@ func handleAdminClientEntryGroupDrop(w http.ResponseWriter, r *http.Request, ses
 
 func buildForestRuntimeEntryGroups(ctx context.Context, r *http.Request, cfg config.Config, clientToken string, servers []map[string]any, groups []usersvc.ClientEntryGroup, resolver clientEntryRemoteResolver) []map[string]any {
 	result := make([]map[string]any, 0, len(groups))
+	active, _ := usersvc.ScopedRouteTrace(ctx)
 	for _, group := range groups {
 		memberServers, memberNames := matchForestEntryGroupServers(servers, group)
-		effectiveIPs := effectiveClientEntryGroupIPs(ctx, group, resolver)
-		if len(memberServers) == 0 || len(effectiveIPs) == 0 || strings.TrimSpace(clientToken) == "" {
+		if len(memberServers) == 0 || strings.TrimSpace(clientToken) == "" || (!active && len(effectiveClientEntryGroupIPs(ctx, group, resolver)) == 0) {
 			continue
 		}
 
@@ -560,12 +637,63 @@ func buildForestRuntimeEntryGroups(ctx context.Context, r *http.Request, cfg con
 	return result
 }
 
+const forestExtraCode = "__subscription_extra__"
+
+// Extra nodes have stable negative IDs outside the set of managed nodes.
+// A single presentation group prevents duplicating them in every provider.
+func forestRoutedGroups(servers []map[string]any, groups []usersvc.ClientEntryGroup, replace bool) []usersvc.ClientEntryGroup {
+	if replace {
+		groups = nil
+	}
+	extra := usersvc.ClientEntryGroup{ID: -1, Code: forestExtraCode, Name: "订阅节点", DisplayName: "订阅节点", HideMemberNodes: true, Show: 1}
+	for _, server := range servers {
+		if !subscribelink.IsExtra(server) {
+			continue
+		}
+		extra.Members = append(extra.Members, usersvc.ClientEntryGroupMember{ServerID: int64FromAny(server["id"]), ServerType: serverString(server, "type")})
+	}
+	if len(extra.Members) == 0 {
+		return groups
+	}
+	// Reserve the virtual code even for old hand-edited configurations.
+	out := make([]usersvc.ClientEntryGroup, 0, len(groups)+1)
+	for _, group := range groups {
+		if strings.TrimSpace(group.Code) != forestExtraCode {
+			out = append(out, group)
+		}
+	}
+	return append(out, extra)
+}
+
+func forestExtrasSupported(w http.ResponseWriter, uuid string, servers []map[string]any) bool {
+	for _, server := range servers {
+		if subscribelink.IsExtra(server) && !routeFormatSupports("clash", uuid, server) {
+			writeJSON(w, http.StatusUnprocessableEntity, map[string]any{"message": "此客户端暂不支持当前订阅中的部分节点，请更换订阅格式"})
+			return false
+		}
+	}
+	return true
+}
+
+// The runtime must not hide an ordinary member on behalf of a provider
+// which would omit it or yield an empty proxy list.
+func forestRuntimeServers(uuid string, servers []map[string]any) []map[string]any {
+	eligible := make([]map[string]any, 0, len(servers))
+	for _, server := range servers {
+		if routeFormatSupports("clash", uuid, server) {
+			eligible = append(eligible, server)
+		}
+	}
+	return eligible
+}
+
 func matchForestEntryGroupServers(servers []map[string]any, group usersvc.ClientEntryGroup) ([]map[string]any, []string) {
 	serverIndex := make(map[string]map[string]any, len(servers))
+	virtual := group.ID == -1 && group.Code == forestExtraCode
 	for _, server := range servers {
 		serverType := strings.TrimSpace(fmt.Sprint(server["type"]))
 		serverID := int64FromAny(server["id"])
-		if serverType == "" || serverID <= 0 {
+		if serverType == "" || (virtual && (!subscribelink.IsExtra(server) || serverID >= 0)) || (!virtual && serverID <= 0) {
 			continue
 		}
 		serverIndex[forestEntryServerKey(serverType, serverID)] = server
@@ -575,10 +703,12 @@ func matchForestEntryGroupServers(servers []map[string]any, group usersvc.Client
 	memberNames := make([]string, 0, len(group.Members))
 	seenNames := make(map[string]struct{})
 	for _, member := range group.Members {
-		server, ok := serverIndex[forestEntryServerKey(member.ServerType, member.ServerID)]
+		key := forestEntryServerKey(member.ServerType, member.ServerID)
+		server, ok := serverIndex[key]
 		if !ok {
 			continue
 		}
+		delete(serverIndex, key)
 		result = append(result, server)
 		name := strings.TrimSpace(fmt.Sprint(server["name"]))
 		if name == "" {
@@ -848,6 +978,9 @@ func parseClientEntryMatchItem(raw string) (string, int64, bool) {
 }
 
 func buildForestEntryProviderProxies(ctx context.Context, userUUID string, servers []map[string]any, group usersvc.ClientEntryGroup, resolver clientEntryRemoteResolver) []any {
+	if active, _ := usersvc.ScopedRouteTrace(ctx); active {
+		return forestRoutedProxies(userUUID, servers)
+	}
 	effectiveIPs := effectiveClientEntryGroupIPs(ctx, group, resolver)
 	proxies := make([]any, 0, len(servers)*len(effectiveIPs))
 	for _, server := range servers {
@@ -871,6 +1004,16 @@ func buildForestEntryProviderProxies(ctx context.Context, userUUID string, serve
 			if !ok {
 				continue
 			}
+			proxies = append(proxies, proxy)
+		}
+	}
+	return proxies
+}
+
+func forestRoutedProxies(userUUID string, servers []map[string]any) []any {
+	proxies := make([]any, 0, len(servers))
+	for _, server := range servers {
+		if proxy, ok := buildClashStandardProxy(userUUID, server); ok {
 			proxies = append(proxies, proxy)
 		}
 	}

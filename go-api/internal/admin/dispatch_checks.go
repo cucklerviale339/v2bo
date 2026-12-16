@@ -111,19 +111,18 @@ func normalizeDispatchPool(req *DispatchPoolSave) error {
 	return nil
 }
 
-// Config references deliberately include disabled rules, but extras are excluded.
-// Actual ownership comes from the existing three-layer configured-ID catalog.
-func (s *DBService) dispatchPoolUsage(ctx context.Context) (map[string][]string, map[string]usersvc.DispatchEntry, error) {
+// Keep active configuration reservations separate from effective ownership.
+// Legacy records are historical evidence after cutover, never reservations.
+func (s *DBService) dispatchPoolOwners(ctx context.Context) (map[string]usersvc.DispatchEntry, error) {
 	entries, err := s.dispatchEntries(ctx)
 	if err != nil {
-		return nil, nil, err
+		return nil, err
 	}
 	owners := map[string]usersvc.DispatchEntry{}
 	for _, e := range entries {
 		owners[e.Host] = e
 	}
-	refs, err := dispatchPoolReferences(ctx, s.db)
-	return refs, owners, err
+	return owners, nil
 }
 
 type dispatchQueryer interface {
@@ -131,8 +130,28 @@ type dispatchQueryer interface {
 }
 
 func dispatchPoolReferences(ctx context.Context, q dispatchQueryer) (map[string][]string, error) {
+	active, err := routeLifecycleActive(ctx, q)
+	if err != nil {
+		return nil, err
+	}
+	if active {
+		at, _ := addressClock()
+		refs, err := scopedRouteResources(ctx, q, at)
+		if err != nil {
+			return nil, err
+		}
+		return refs.descriptions(), nil
+	}
+	return legacyPoolReferences(ctx, q)
+}
+
+func legacyPoolReferences(ctx context.Context, q dispatchQueryer) (map[string][]string, error) {
 	refs := map[string][]string{}
 	queries := []string{
+		`SELECT temporary_host,'临时入口 #'||id FROM v2_dispatch_investigation_group WHERE active AND temporary_host<>''`,
+		`SELECT host,'维护保留 #'||group_id FROM v2_entry_maintenance`,
+		`SELECT host,'故障恢复保留 #'||event_id FROM v2_entry_incident WHERE closed_at=0 AND marked_at>0`,
+		`SELECT host,'释放冷却中' FROM v2_entry_cooldown WHERE until_at>EXTRACT(EPOCH FROM clock_timestamp())`,
 		`SELECT host,'谁是卧底 #'||id FROM v2_dispatch_investigation_group WHERE active AND host<>''`,
 		`SELECT ordinary_host,'谁是卧底 #'||id||' 普通节点入口' FROM v2_dispatch_investigation_group WHERE active AND ordinary_address_group_id>0 AND ordinary_host<>''`,
 		`SELECT fixed_host,'节点地址组 #'||id FROM v2_node_address_group WHERE enabled=1 AND fixed_host<>''`,
@@ -189,17 +208,44 @@ func (s *DBService) syncDispatchPoolBindings(ctx context.Context, probeIDs ...in
 }
 
 func (s *DBService) ListDispatchPool(ctx context.Context) ([]DispatchPoolItem, error) {
+	if err := s.ensureNodeAddressSchema(ctx); err != nil {
+		return nil, err
+	}
 	if err := s.ensureDispatchMonitorSchema(ctx); err != nil {
 		return nil, err
 	}
 	if err := s.syncDispatchPoolBindings(ctx); err != nil {
 		return nil, err
 	}
-	refs, owners, err := s.dispatchPoolUsage(ctx)
+	owners, err := s.dispatchPoolOwners(ctx)
 	if err != nil {
 		return nil, err
 	}
-	rows, err := s.db.QueryContext(ctx, `SELECT id,name,host,port,enabled,check_interval_sec,tcp_timeout_ms,sort,global_compatible FROM v2_dispatch_check_target WHERE kind='pool' ORDER BY sort,id`)
+	tx, err := s.db.BeginTx(ctx, &sql.TxOptions{ReadOnly: true, Isolation: sql.LevelRepeatableRead})
+	if err != nil {
+		return nil, err
+	}
+	defer tx.Rollback()
+	active, err := routeLifecycleActive(ctx, tx)
+	if err != nil {
+		return nil, err
+	}
+	now := time.Now().Unix()
+	var refs map[string][]string
+	if active {
+		now, _ = addressClock()
+		assets, e := scopedRouteResources(ctx, tx, now)
+		if e != nil {
+			return nil, e
+		}
+		refs = assets.descriptions()
+	} else {
+		refs, err = legacyPoolReferences(ctx, tx)
+		if err != nil {
+			return nil, err
+		}
+	}
+	rows, err := tx.QueryContext(ctx, `SELECT id,name,host,port,enabled,check_interval_sec,tcp_timeout_ms,sort,global_compatible FROM v2_dispatch_check_target WHERE kind='pool' ORDER BY sort,id`)
 	if err != nil {
 		return nil, err
 	}
@@ -224,14 +270,13 @@ func (s *DBService) ListDispatchPool(ctx context.Context) ([]DispatchPoolItem, e
 	if err != nil {
 		return nil, err
 	}
-	rows, err = s.db.QueryContext(ctx, `SELECT b.target_id,b.probe_id,p.name,p.last_heartbeat_at,b.success,b.latency_ms,b.error,b.resolved_ip,b.streak,b.reported_at
+	rows, err = tx.QueryContext(ctx, `SELECT b.target_id,b.probe_id,p.name,p.last_heartbeat_at,b.success,b.latency_ms,b.error,b.resolved_ip,b.streak,b.reported_at
  FROM v2_dispatch_check_binding b JOIN v2_dispatch_check_target t ON t.id=b.target_id
  JOIN v2_dns_probe p ON p.id=b.probe_id AND p.enabled=1 WHERE t.kind='pool' ORDER BY b.target_id,b.probe_id`)
 	if err != nil {
 		return nil, err
 	}
 	defer rows.Close()
-	now := time.Now().Unix()
 	for rows.Next() {
 		var id int64
 		var x DispatchCheckState
@@ -267,7 +312,33 @@ func (s *DBService) ListDispatchPool(ctx context.Context) ([]DispatchPoolItem, e
 	for i := range items {
 		items[i].Status, items[i].Available = classifyDispatchPool(items[i])
 	}
-	return items, nil
+	if active && len(items) > 0 {
+		// A live entry monitor can veto an otherwise healthy standby. Preserve
+		// the old online-only semantics strictly before cutover.
+		pool, e := s.routeEndpointIndex(ctx, tx, now, true)
+		if e != nil {
+			return nil, e
+		}
+		current, e := s.routeEndpointIndex(ctx, tx, now, false)
+		if e != nil {
+			return nil, e
+		}
+		for i := range items {
+			item := &items[i]
+			if !item.Available {
+				continue
+			}
+			status := standbyHealth(pool[item.IP], current[item.IP], []int64{item.Port})
+			if status != "healthy" {
+				item.Available = false
+				item.Status = "checking"
+				if status == "unhealthy" {
+					item.Status = "unhealthy"
+				}
+			}
+		}
+	}
+	return items, tx.Commit()
 }
 
 func classifyDispatchPool(x DispatchPoolItem) (string, bool) {
@@ -378,6 +449,9 @@ func (s *DBService) RefreshDispatchPool(ctx context.Context, ids []int64) error 
 		return err
 	}
 	defer tx.Rollback()
+	if _, err = tx.ExecContext(ctx, `SELECT pg_advisory_xact_lock(7642309023)`); err != nil {
+		return err
+	}
 	for _, id := range ids {
 		var found int64
 		err = tx.QueryRowContext(ctx, `UPDATE v2_dispatch_check_target SET version=version+1 WHERE id=$1 AND kind='pool' AND enabled RETURNING id`, id).Scan(&found)
@@ -414,6 +488,9 @@ func (s *DBService) deleteDispatchPool(ctx context.Context, ids []int64, onlyFau
 	if err := s.ensureDispatchMonitorSchema(ctx); err != nil {
 		return out, err
 	}
+	if err := s.ensureNodeAddressSchema(ctx); err != nil {
+		return out, err
+	}
 	tx, err := s.db.BeginTx(ctx, nil)
 	if err != nil {
 		return out, err
@@ -424,7 +501,19 @@ func (s *DBService) deleteDispatchPool(ctx context.Context, ids []int64, onlyFau
 	if _, err = tx.ExecContext(ctx, `SET LOCAL lock_timeout='2s'`); err != nil {
 		return out, err
 	}
-	tables := []string{"v2_insider_rule", "v2_node_address_rule"}
+	if _, err = tx.ExecContext(ctx, `SELECT pg_advisory_xact_lock(7642309023)`); err != nil {
+		return out, err
+	}
+	active, err := routeLifecycleActive(ctx, tx)
+	if err != nil {
+		return out, err
+	}
+	tables := []string{"v2_insider_rule"}
+	if active {
+		tables = append(tables, "v2_dispatch_investigation_group", "v2_entry_maintenance", "v2_entry_cooldown")
+	} else {
+		tables = append(tables, "v2_node_address_rule")
+	}
 	for _, kind := range []string{"shadowsocks", "vmess", "trojan", "tuic", "hysteria", "vless", "anytls", "v2node"} {
 		tables = append(tables, "v2_server_"+kind)
 	}
@@ -457,10 +546,13 @@ func (s *DBService) deleteDispatchPool(ctx context.Context, ids []int64, onlyFau
 		if err != nil {
 			return out, err
 		}
-		if len(refs[x.IP]) > 0 && (onlyFaulty || x.Enabled) {
+		if len(refs[x.IP]) > 0 && (active || onlyFaulty || x.Enabled) {
 			if onlyFaulty {
 				out.Skipped++
 				continue
+			}
+			if active {
+				return DispatchPoolDeleteResult{}, fmt.Errorf("%w: %s 仍有配置引用或处于冷却期，请先处理占用", ErrDNSProbeInvalidRequest, x.IP)
 			}
 			return DispatchPoolDeleteResult{}, fmt.Errorf("%w: %s 有地址配置引用，请先停用备用池记录", ErrDNSProbeInvalidRequest, x.IP)
 		}
@@ -517,7 +609,11 @@ func (s *DBService) deleteDispatchPool(ctx context.Context, ids []int64, onlyFau
 // overbook an individual probe's auxiliary task budget.
 func checkDispatchCapacity(ctx context.Context, tx *sql.Tx) error {
 	var total int64
-	err := tx.QueryRowContext(ctx, `SELECT (SELECT count(*) FROM v2_dispatch_check_target WHERE kind='pool' AND enabled)+COALESCE((SELECT max(n) FROM (SELECT count(*) n FROM v2_dispatch_monitor m JOIN v2_dispatch_monitor_probe b ON b.monitor_id=m.id WHERE m.enabled GROUP BY b.probe_id) counts),0)`).Scan(&total)
+	err := tx.QueryRowContext(ctx, `SELECT (SELECT count(*) FROM v2_dispatch_check_target WHERE kind='pool' AND enabled)+
+ COALESCE((SELECT max(n) FROM (SELECT count(*)+sum(coalesce(t.extra,0))::bigint n FROM v2_dispatch_monitor m
+ JOIN v2_dispatch_monitor_probe b ON b.monitor_id=m.id
+ LEFT JOIN (SELECT monitor_id,count(*) extra FROM v2_dispatch_monitor_port GROUP BY monitor_id) t ON t.monitor_id=m.id
+ WHERE m.enabled AND NOT m.deleted GROUP BY b.probe_id) counts),0)`).Scan(&total)
 	if err != nil {
 		return err
 	}
@@ -560,10 +656,16 @@ func (s *DBService) StartDispatchRun(ctx context.Context, req DispatchRunRequest
 		found := false
 		for _, m := range monitors {
 			if m.Host == host && m.Enabled && len(m.ProbeIDs) > 0 {
-				key := fmt.Sprintf("%s:%d", m.Host, m.CheckPort)
-				if !seen[key] {
-					selected = append(selected, selection{m.Host, m.Host, m.CheckPort, m.TCPTimeoutMS, m.DispatchEntry, m.ProbeIDs})
-					seen[key] = true
+				ports := []int64{m.CheckPort}
+				for _, p := range m.Ports {
+					ports = append(ports, p.Port)
+				}
+				for _, port := range ports {
+					key := fmt.Sprintf("%s:%d", m.Host, port)
+					if !seen[key] {
+						selected = append(selected, selection{m.Host, m.Host, port, m.TCPTimeoutMS, m.DispatchEntry, m.ProbeIDs})
+						seen[key] = true
+					}
 				}
 				found = true
 				break

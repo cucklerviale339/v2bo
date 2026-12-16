@@ -3,7 +3,10 @@ package postgres
 import (
 	"context"
 	"database/sql"
+	_ "embed"
 	"fmt"
+
+	"golang.org/x/sync/singleflight"
 )
 
 func EnsureClientEntrySchema(ctx context.Context, db *sql.DB) error {
@@ -130,11 +133,41 @@ VALUES (1, 7, EXTRACT(EPOCH FROM NOW())::bigint) ON CONFLICT (id) DO NOTHING`,
 	return nil
 }
 
+//go:embed address_management.sql
+var legacyAddressSchema string
+
+var addressManagementSchema = legacyAddressSchema + "\n" + routePlanSchema + "\n" + routeSampleSchema + "\n" + routeHealthSchema
+
+var addressingMigrations singleflight.Group
+
+// Requests from separate service objects can initialize the same DB at
+// once. Share only the in-flight DDL, never cache a failed or stale result.
+// A caller with a longer lifetime can retry if the first caller was canceled.
 func EnsureNodeAddressSchema(ctx context.Context, db *sql.DB) error {
 	if db == nil {
 		return fmt.Errorf("db is nil")
 	}
+	for {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+		result := addressingMigrations.DoChan(fmt.Sprintf("%p", db), func() (any, error) {
+			err := ensureNodeAddressSchemaOnce(ctx, db)
+			return ctx.Err() != nil, err
+		})
+		select {
+		case <-ctx.Done():
+			return ctx.Err()
+		case res := <-result:
+			if res.Err != nil && res.Val == true && res.Shared && ctx.Err() == nil {
+				continue
+			}
+			return res.Err
+		}
+	}
+}
 
+func ensureNodeAddressSchemaOnce(ctx context.Context, db *sql.DB) error {
 	tx, err := db.BeginTx(ctx, nil)
 	if err != nil {
 		return fmt.Errorf("begin node address migration: %w", err)
@@ -221,6 +254,9 @@ PRIMARY KEY (id)
 	if err := ensureNodeAddressRuleIDRangesColumn(ctx, tx); err != nil {
 		return err
 	}
+	if _, err := tx.ExecContext(ctx, addressManagementSchema); err != nil {
+		return fmt.Errorf("ensure address management schema: %w", err)
+	}
 	if err := ensureNodeAddressRuleExtraNodeColumns(ctx, tx); err != nil {
 		return err
 	}
@@ -266,7 +302,14 @@ func ensureNodeAddressRuleExtraNodeColumns(ctx context.Context, db schemaExecuto
 	if _, err := db.ExecContext(ctx, `UPDATE v2_node_address_rule SET extra_nodes_position = 'replace' WHERE extra_nodes_position = 'after'`); err != nil {
 		return fmt.Errorf("migrate node address extra node position: %w", err)
 	}
-	if _, err := db.ExecContext(ctx, `ALTER TABLE v2_node_address_rule ALTER COLUMN extra_nodes_position SET DEFAULT 'replace'`); err != nil {
+	if _, err := db.ExecContext(ctx, `DO $migration$
+ BEGIN
+  IF NOT EXISTS (SELECT 1 FROM pg_attribute a JOIN pg_attrdef d ON d.adrelid=a.attrelid AND d.adnum=a.attnum
+   WHERE a.attrelid='v2_node_address_rule'::regclass AND a.attname='extra_nodes_position' AND NOT a.attisdropped
+   AND pg_get_expr(d.adbin,d.adrelid) IN ('''replace''::character varying','''replace''::text')) THEN
+   ALTER TABLE v2_node_address_rule ALTER COLUMN extra_nodes_position SET DEFAULT 'replace';
+  END IF;
+ END $migration$`); err != nil {
 		return fmt.Errorf("set node address extra node position default: %w", err)
 	}
 	return nil

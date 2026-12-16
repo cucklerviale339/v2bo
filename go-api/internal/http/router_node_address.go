@@ -1,7 +1,9 @@
 package httpapi
 
 import (
+	"context"
 	"encoding/json"
+	"errors"
 	"net/http"
 	"strconv"
 	"strings"
@@ -11,6 +13,7 @@ import (
 )
 
 type nodeAddressGroupPayload struct {
+	Revision    string                   `json:"revision"`
 	FixedHost   *string                  `json:"fixed_host"`
 	ID          *json.Number             `json:"id"`
 	Name        string                   `json:"name"`
@@ -31,7 +34,56 @@ type nodeAddressRulePayload struct {
 	Sort               *json.Number `json:"sort"`
 }
 
+func handleAddressReport(w http.ResponseWriter, r *http.Request, sessions session.Service, service admin.Service) {
+	w.Header().Set("Cache-Control", "private, no-store")
+	if _, ok := authenticateRequest(w, r, sessions, true); !ok {
+		return
+	}
+	if r.Method != http.MethodGet {
+		w.WriteHeader(http.StatusMethodNotAllowed)
+		return
+	}
+	reader, ok := service.(interface {
+		AddressPage(context.Context, int64, admin.AddressQuery) (any, error)
+	})
+	if !ok {
+		w.WriteHeader(http.StatusServiceUnavailable)
+		return
+	}
+	query := r.URL.Query()
+	id, _ := strconv.ParseInt(query.Get("id"), 10, 64)
+	detail, _ := strconv.ParseInt(query.Get("rule"), 10, 64)
+	if (id <= 0 && query.Get("mode") != "versions" && query.Get("mode") != "overview" && query.Get("mode") != "carriers") || detail < 0 || id < 0 {
+		writeJSON(w, 400, map[string]string{"message": "地址组或规则编号无效"})
+		return
+	}
+	var ruleIDs map[int64]bool
+	if query.Has("rules") {
+		ruleIDs = make(map[int64]bool)
+		for _, s := range strings.Split(query.Get("rules"), ",") {
+			rid, e := strconv.ParseInt(s, 10, 64)
+			if query.Get("mode") != "members" || detail != 0 || e != nil || rid <= 0 {
+				writeJSON(w, 400, map[string]string{"message": "请提供有效的规则编号列表"})
+				return
+			}
+			ruleIDs[rid] = true
+		}
+	}
+	page, _ := strconv.Atoi(query.Get("page"))
+	uid, _ := strconv.ParseInt(query.Get("uid"), 10, 64)
+	probe, _ := strconv.ParseInt(query.Get("probe"), 10, 64)
+	from, _ := strconv.ParseInt(query.Get("from"), 10, 64)
+	to, _ := strconv.ParseInt(query.Get("to"), 10, 64)
+	report, err := reader.AddressPage(r.Context(), id, admin.AddressQuery{From: from, To: to, Page: page, Rule: detail, RuleIDs: ruleIDs, User: uid, Probe: probe, Mode: query.Get("mode"), Filter: query.Get("filter"), Host: query.Get("host"), Search: query.Get("q"), Preview: query.Get("preview") == "1", Fresh: query.Get("fresh") == "1"})
+	if err != nil {
+		handleAdminError(w, err)
+		return
+	}
+	writeJSON(w, 200, map[string]any{"data": report})
+}
+
 func handleAdminNodeAddressGroupFetch(w http.ResponseWriter, r *http.Request, sessionService session.Service, adminService admin.Service) bool {
+	w.Header().Set("Cache-Control", "private, no-store")
 	if _, ok := authenticateRequest(w, r, sessionService, true); !ok {
 		return true
 	}
@@ -64,7 +116,8 @@ func handleAdminNodeAddressGroupFetch(w http.ResponseWriter, r *http.Request, se
 }
 
 func handleAdminNodeAddressGroupSave(w http.ResponseWriter, r *http.Request, sessionService session.Service, adminService admin.Service) bool {
-	if _, ok := authenticateRequest(w, r, sessionService, true); !ok {
+	identity, ok := authenticateRequest(w, r, sessionService, true)
+	if !ok {
 		return true
 	}
 	if adminService == nil {
@@ -77,6 +130,7 @@ func handleAdminNodeAddressGroupSave(w http.ResponseWriter, r *http.Request, ses
 		writeJSON(w, http.StatusBadRequest, map[string]any{"message": err.Error()})
 		return true
 	}
+	r = r.WithContext(admin.WithAddressActor(r.Context(), identity.ID))
 	inputs, err := readInputs(r)
 	if err != nil {
 		writeJSON(w, http.StatusBadRequest, map[string]any{"message": err.Error()})
@@ -95,6 +149,23 @@ func handleAdminNodeAddressGroupSave(w http.ResponseWriter, r *http.Request, ses
 		payload.Enabled = jsonNumberFromInput(inputs, "enabled")
 	}
 
+	r = r.WithContext(admin.WithAddressRevision(r.Context(), payload.Revision))
+	if inputs["toggle_only"] == "1" && payload.ID != nil && payload.Enabled != nil {
+		id, e := payload.ID.Int64()
+		enabled, e2 := payload.Enabled.Int64()
+		svc, has := adminService.(interface {
+			ToggleAddress(context.Context, int64, int64) error
+		})
+		if !has || e != nil || e2 != nil || id < 1 || (enabled != 0 && enabled != 1) {
+			writeJSON(w, 400, map[string]string{"message": "状态无效"})
+			return true
+		}
+		if err := svc.ToggleAddress(r.Context(), id, enabled); err != nil {
+			return handleAdminError(w, err)
+		}
+		writeJSON(w, 200, map[string]bool{"data": true})
+		return true
+	}
 	req, ok := buildNodeAddressGroupSaveRequest(w, payload)
 	if !ok {
 		return true
@@ -108,7 +179,8 @@ func handleAdminNodeAddressGroupSave(w http.ResponseWriter, r *http.Request, ses
 }
 
 func handleAdminNodeAddressGroupDrop(w http.ResponseWriter, r *http.Request, sessionService session.Service, adminService admin.Service) bool {
-	if _, ok := authenticateRequest(w, r, sessionService, true); !ok {
+	identity, ok := authenticateRequest(w, r, sessionService, true)
+	if !ok {
 		return true
 	}
 	if adminService == nil {
@@ -116,6 +188,7 @@ func handleAdminNodeAddressGroupDrop(w http.ResponseWriter, r *http.Request, ses
 		return true
 	}
 
+	r = r.WithContext(admin.WithAddressActor(r.Context(), identity.ID))
 	inputs, err := readInputs(r)
 	if err != nil {
 		writeJSON(w, http.StatusBadRequest, map[string]any{"message": err.Error()})
@@ -127,7 +200,7 @@ func handleAdminNodeAddressGroupDrop(w http.ResponseWriter, r *http.Request, ses
 		return true
 	}
 
-	deleted, err := adminService.DeleteNodeAddressGroup(r.Context(), id)
+	deleted, err := adminService.DeleteNodeAddressGroup(admin.WithAddressRevision(r.Context(), inputs["revision"]), id)
 	if err != nil {
 		return handleAdminError(w, err)
 	}
@@ -148,6 +221,7 @@ func buildNodeAddressGroupSaveRequest(w http.ResponseWriter, payload nodeAddress
 	}
 
 	req := admin.NodeAddressGroupSaveRequest{
+		Revision:    payload.Revision,
 		ID:          id,
 		Name:        payload.Name,
 		Description: payload.Description,
@@ -193,4 +267,90 @@ func buildNodeAddressRuleSaveRequest(w http.ResponseWriter, item nodeAddressRule
 		Enabled:            enabled,
 		Sort:               sortValue,
 	}, true
+}
+func handleEntryOperations(w http.ResponseWriter, r *http.Request, sessions session.Service, service admin.Service) {
+	w.Header().Set("Cache-Control", "private, no-store")
+	actor, ok := authenticateRequest(w, r, sessions, true)
+	if !ok {
+		return
+	}
+	svc, ok := service.(interface {
+		EntryBoard(context.Context, int64, int64, int64) (admin.EntryBoard, error)
+		ManageEntry(context.Context, admin.EntryCommand) (admin.EntryResult, error)
+	})
+	if !ok {
+		w.WriteHeader(http.StatusServiceUnavailable)
+		return
+	}
+	ctx := admin.WithAddressActor(r.Context(), actor.ID)
+	var response any
+	var err error
+	switch r.Method {
+	case http.MethodGet:
+		var ids [3]int64
+		for i, k := range []string{"address", "group", "before"} {
+			v := r.URL.Query().Get(k)
+			if v == "" {
+				continue
+			}
+			ids[i], err = strconv.ParseInt(v, 10, 64)
+			if err != nil || ids[i] < 0 {
+				writeJSON(w, 400, map[string]string{"message": "查询参数无效"})
+				return
+			}
+		}
+		ctx = admin.WithEntrySearch(ctx, r.URL.Query().Get("search"))
+		if r.URL.Query().Get("events_only") == "1" {
+			ctx = admin.WithEventsOnly(ctx)
+		}
+		response, err = svc.EntryBoard(ctx, ids[0], ids[1], ids[2])
+	case http.MethodPost:
+		var cmd admin.EntryCommand
+		if !decodeStrictDNSFailoverJSON(w, r, &cmd) {
+			return
+		}
+		response, err = svc.ManageEntry(ctx, cmd)
+	default:
+		w.WriteHeader(http.StatusMethodNotAllowed)
+		return
+	}
+	if err != nil {
+		if errors.Is(err, admin.ErrDNSProbeInvalidRequest) || errors.Is(err, admin.ErrInvestigationBusy) {
+			writeJSON(w, 400, map[string]string{"message": err.Error()})
+		} else {
+			writeJSON(w, 500, map[string]string{"message": "入口核对失败，未确认提交结果，请刷新变更记录"})
+		}
+		return
+	}
+	writeJSON(w, 200, map[string]any{"data": response})
+}
+
+func handleAddressManagement(w http.ResponseWriter, r *http.Request, sessions session.Service, service admin.Service) {
+	w.Header().Set("Cache-Control", "private, no-store")
+	actor, ok := authenticateRequest(w, r, sessions, true)
+	if !ok {
+		return
+	}
+	if r.Method != http.MethodPost {
+		w.WriteHeader(http.StatusMethodNotAllowed)
+		return
+	}
+	svc, ok := service.(interface {
+		ManageAddress(context.Context, admin.AddressCommand) (admin.AddressPlan, error)
+	})
+	if !ok {
+		w.WriteHeader(http.StatusServiceUnavailable)
+		return
+	}
+	var cmd admin.AddressCommand
+	if err := readJSONBody(r, &cmd); err != nil {
+		writeJSON(w, 400, map[string]string{"message": "地址操作参数无效"})
+		return
+	}
+	response, err := svc.ManageAddress(admin.WithAddressActor(r.Context(), actor.ID), cmd)
+	if err != nil {
+		writeJSON(w, 400, map[string]string{"message": err.Error()})
+		return
+	}
+	writeJSON(w, 200, map[string]any{"data": response})
 }

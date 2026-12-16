@@ -385,6 +385,20 @@ func (s *DBService) processInvestigationAction(ctx context.Context, id, revision
 	if err = acquireInvestigationLock(ctx, tx, immediate); err != nil {
 		return err
 	}
+	if routed, readErr := routeLifecycleActive(ctx, tx); readErr != nil || routed {
+		if readErr == nil && immediate {
+			return splitEditInvalid("已切换为按节点范围分组，请刷新谁是卧底页面")
+		}
+		return readErr
+	}
+	if held, e := entryHeld(ctx, tx, id); e != nil {
+		return e
+	} else if held {
+		if immediate {
+			return splitEditInvalid("维护期间已暂停自动和人工细分")
+		}
+		return nil
+	}
 	stage = "读取设置与当前分组"
 	settings, err := readInvestigationSettings(ctx, tx, true)
 	if err != nil || !settings.Enabled {
@@ -398,7 +412,14 @@ func (s *DBService) processInvestigationAction(ctx context.Context, id, revision
 		return err
 	}
 	stage = "核对实际下发关系"
-	entries, members, err := usersvc.DispatchEntriesWithInvestigationMembersFrom(ctx, tx)
+	var entries []usersvc.DispatchEntry
+	var members map[int64]usersvc.InvestigationMembers
+	limited := !immediate && !settings.LifecycleEnabled
+	if limited {
+		members, err = usersvc.InvestigationMembersForGroup(ctx, tx, id)
+	} else {
+		entries, members, err = usersvc.DispatchEntriesWithInvestigationMembersFrom(ctx, tx)
+	}
 	if err != nil {
 		return err
 	}
@@ -589,6 +610,21 @@ func (s *DBService) processInvestigationAction(ctx context.Context, id, revision
 	}
 	var evidence investigationEvidence
 	var reason string
+	if !immediate && !repair && fresh {
+		shared, e := s.relatedEntryFailure(ctx, tx, g.MonitorID, probes)
+		if e != nil {
+			return e
+		}
+		if shared {
+			return finish("疑似共同故障，多个入口、探针或同运营商线路同时异常，保留分配，暂停细分待复核")
+		}
+	}
+	if limited {
+		entries, members, err = usersvc.DispatchEntriesWithInvestigationMembersFrom(ctx, tx)
+		if err != nil {
+			return err
+		}
+	}
 	stage = "读取故障与拉取证据"
 	if repair && !immediate {
 		// Complete a proven historical non-recipient partition, not a new

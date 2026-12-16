@@ -149,6 +149,7 @@ func TestEnsureNodeAddressSchemaAddsRuleColumns(t *testing.T) {
 	mock.ExpectExec(`ALTER TABLE v2_node_address_rule ADD COLUMN match_user_id_ranges text NOT NULL DEFAULT '\[\]'`).
 		WillReturnResult(sqlmock.NewResult(0, 0))
 
+	mock.ExpectExec(regexp.QuoteMeta(addressManagementSchema)).WillReturnResult(sqlmock.NewResult(0, 0))
 	mock.ExpectQuery(`SELECT EXISTS \(\s*SELECT 1 FROM information_schema.columns`).
 		WithArgs("v2_node_address_rule", "extra_nodes").
 		WillReturnRows(sqlmock.NewRows([]string{"exists"}).AddRow(false))

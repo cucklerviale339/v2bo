@@ -18,6 +18,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"forest/go-api/internal/config"
@@ -255,6 +256,7 @@ type DBService struct {
 	subscribeAccessErr    error
 	subscribeCleanupMu    sync.Mutex
 	subscribeCleanupAt    int64
+	pendingRouteIssue     atomic.Int64
 }
 
 func NewDBService(cfg config.Config, db *sql.DB) *DBService {
@@ -1012,7 +1014,11 @@ func (s *DBService) calculateResetDay(plan map[string]any, expiredAt, resetAncho
 }
 
 func (s *DBService) queryRowsAsMaps(ctx context.Context, query string, args ...any) ([]map[string]any, error) {
-	rows, err := s.db.QueryContext(ctx, query, args...)
+	return queryRowsAsMapsFrom(ctx, s.db, query, args...)
+}
+
+func queryRowsAsMapsFrom(ctx context.Context, q DispatchQueryer, query string, args ...any) ([]map[string]any, error) {
+	rows, err := q.QueryContext(ctx, query, args...)
 	if err != nil {
 		return nil, err
 	}

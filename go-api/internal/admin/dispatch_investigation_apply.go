@@ -217,7 +217,7 @@ SELECT group_id,generation,user_id,delivered_at FROM v2_dispatch_investigation_d
 		}
 		if g.LifecycleRole == "whitelist" && g.Policy == "smart" {
 			var count int64
-			if err = tx.QueryRowContext(ctx, `SELECT count(*) FROM v2_dispatch_whitelist_fault WHERE root_id=$1 AND confirmed_at>$2`, g.RootID, time.Now().Unix()-86400).Scan(&count); err != nil {
+			if err = tx.QueryRowContext(ctx, `SELECT count(*) FROM v2_dispatch_whitelist_fault w WHERE root_id=$1 AND confirmed_at>$2 AND NOT EXISTS(SELECT 1 FROM v2_dispatch_investigation_event e WHERE e.kind='server_restored' AND e.group_id=w.group_id AND (e.payload->>'generation')::bigint=w.generation AND e.first_failure_at=w.first_failure_at)`, g.RootID, time.Now().Unix()-86400).Scan(&count); err != nil {
 				return err
 			}
 			if evidence.Mode != "manual" && count >= 1 && len(all) > 1 {
@@ -238,6 +238,14 @@ SELECT group_id,generation,user_id,delivered_at FROM v2_dispatch_investigation_d
 		whole = true
 		kind = "observation_repaired"
 	}
+	// Incomplete receipts cannot identify individual members, including
+	// repeated incidents on a whitelist. Never partition on that basis.
+	if evidence.Mode == "automatic" && evidence.ReceiptsIncomplete {
+		whole = true
+		kind = "recovered"
+		failoverReason = "本轮拉取证据不完整，已整组切换备用入口"
+		proof = nil
+	}
 	if whole {
 		parts = []investigationPartition{{IDs: all, Kind: g.Kind}}
 	}
@@ -252,6 +260,11 @@ SELECT group_id,generation,user_id,delivered_at FROM v2_dispatch_investigation_d
 			parts = append(parts, investigationPartition{IDs: no, Kind: "observation"})
 		}
 	}
+	temporary := entryOperationsAllowed() && evidence.Mode == "automatic" && kind == "recovered" && whole
+	if temporary {
+		failoverReason = strings.TrimSuffix(failoverReason, "已整组切换备用入口") + "整组临时切换，保留常用入口"
+		role = g.LifecycleRole
+	}
 	for i := range parts {
 		p := &parts[i]
 		p.Name = investigationGroupName(p.Kind)
@@ -263,7 +276,7 @@ SELECT group_id,generation,user_id,delivered_at FROM v2_dispatch_investigation_d
 			p.Host = g.Host
 			continue
 		}
-		if p.Kind == "observation" && (kind == "filtered" || kind == "recovered" || kind == "observation_repaired" || (kind == "no_pulls" && len(all) == 1)) && g.RouteScope == "business" && role == "ordinary" && g.Policy == "smart" {
+		if !temporary && p.Kind == "observation" && (kind == "filtered" || kind == "recovered" || kind == "observation_repaired" || (kind == "no_pulls" && len(all) == 1)) && g.RouteScope == "business" && role == "ordinary" && g.Policy == "smart" {
 			target, e := s.healthyObservation(ctx, tx, g, groups)
 			if e != nil {
 				return e
@@ -323,6 +336,10 @@ SELECT group_id,generation,user_id,delivered_at FROM v2_dispatch_investigation_d
 	now := time.Now().Unix()
 	moves := map[int64]string{}
 	attempt := func() error {
+		trace, traceErr := captureEntryIncident(ctx, tx, g, all, evidence.First)
+		if traceErr != nil {
+			return traceErr
+		}
 		index := 0
 		for i := range parts {
 			p := &parts[i]
@@ -338,6 +355,11 @@ SELECT group_id,generation,user_id,delivered_at FROM v2_dispatch_investigation_d
 			}
 			if p.MergeID > 0 {
 				if _, e := tx.ExecContext(ctx, `UPDATE v2_dispatch_investigation_group SET generation=generation+1,epoch_at=$2,ready_at=0,revision=revision+1,reason='新成员加入，按个人记录观察' WHERE id=$1`, p.MergeID, now); e != nil {
+					return e
+				}
+			} else if temporary {
+				p.GroupID, p.Name = g.ID, g.Name
+				if e := startTemporaryFailover(ctx, tx, trace, monitor, p.Host, now, failoverReason); e != nil {
 					return e
 				}
 			} else if kind == "no_pulls" || whole {
@@ -430,6 +452,13 @@ SELECT group_id,generation,user_id,delivered_at FROM v2_dispatch_investigation_d
 			}
 		}
 		if evidence.Mode != "manual" && evidence.Mode != "observation_repair" {
+			shared, e := s.relatedEntryFailure(ctx, tx, g.MonitorID, states)
+			if e != nil {
+				return e
+			}
+			if shared {
+				return fmt.Errorf("疑似共同故障，监控证据已变化，暂停细分")
+			}
 			latestEvidence, reason, e := s.investigationEvidenceWithDuration(ctx, tx, g, states, before, duration)
 			if e != nil {
 				return e
@@ -484,7 +513,16 @@ SELECT group_id,generation,user_id,delivered_at FROM v2_dispatch_investigation_d
 			"whitelist_failed_over": "按老实人组故障转移策略保留成员并切换备用入口",
 			"whitelist_bisected":    "老实人组24小时内再次确认故障，按成员二分",
 		}[kind]
-		return investigationAudit(ctx, tx, g.RootID, g.ID, kind, evidence.First, map[string]any{"before": g, "pulled_ids": yes, "recent_ids": recentIDs, "older_ids": olderIDs, "recent_window_minutes": 120, "unpulled_ids": no, "partitions": parts, "evidence": evidence, "risk_narrowing": narrowing, "confirmation": proof, "reason": reason})
+		if e = investigationAudit(ctx, tx, g.RootID, g.ID, kind, evidence.First, map[string]any{"before": g, "pulled_ids": yes, "recent_ids": recentIDs, "older_ids": olderIDs, "recent_window_minutes": 120, "unpulled_ids": no, "partitions": parts, "evidence": evidence, "risk_narrowing": narrowing, "confirmation": proof, "reason": reason}); e != nil {
+			return e
+		}
+		if e = recordEntryIncident(ctx, tx, trace, parts, now); e != nil {
+			return e
+		}
+		if temporary {
+			return auditTemporaryFailover(ctx, tx, trace, parts[0].Host, now)
+		}
+		return nil
 	}
 	if err = attempt(); err != nil {
 		if _, e := tx.ExecContext(ctx, `ROLLBACK TO SAVEPOINT investigation_apply`); e != nil {

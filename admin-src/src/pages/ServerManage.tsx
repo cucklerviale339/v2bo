@@ -30,6 +30,10 @@ import {
 import { apiGet, apiPost, safeJsonParse } from '../lib/api';
 import { moveItem } from '../lib/drag';
 import JsonModal from '../components/JsonModal';
+import { useRouteQuery, useRouting } from './route-plan/data';
+import { useReview } from './route-plan/Review';
+import { groupRoute, managedPayload, numericSearch, routeParams, scopeName, searchManagedNode } from './route-plan/model';
+import NodeTools from './route-plan/NodeTools';
 
 const serverTypes = ['v2node', 'shadowsocks', 'vmess', 'trojan', 'hysteria', 'tuic', 'vless', 'anytls'];
 const v2nodeProtocols = ['anytls', 'hysteria2', 'juicity', 'mieru', 'shadowsocks', 'trojan', 'tuic', 'vless', 'vmess'];
@@ -492,14 +496,26 @@ function ChildEditor({ type, form, tls, network }: { type: ChildEditorType; form
 }
 
 
-export default function ServerManage() {
+const serverKey = (row: { type: string; id: number }) => row.type + '-' + row.id;
+export default function ServerManage({ path = '' }: { path?: string }) {
+  const active = useRouting();
+  const board = useRouteQuery('board', {}, active);
+  const [selected, setSelected] = useState<string[]>([]);
+  const [scope, setScope] = useState(active ? numericSearch(routeParams(path).get('address') || '') : 0);
+  const managed = useMemo(() => new Map((board.data?.nodes || []).map(node => [node.key, node])), [board.data]);
+  const selectScope = (id: number, host?: string) => { setSelected([]); setScope(id); setSearchKey(host||''); };
+  const refresh = () => { setSelected([]); board.refresh(); void load(); };
+  const review = useReview(() => {
+    setEdit(null); setChildEditor(null); refresh();
+  });
   const [rows, setRows] = useState<any[]>([]);
   const [groups, setGroups] = useState<any[]>([]);
   const [routes, setRoutes] = useState<any[]>([]);
   const [addressGroups, setAddressGroups] = useState<any[]>([]);
   const [loading, setLoading] = useState(false);
   const [sortMode, setSortMode] = useState(false);
-  const [searchKey, setSearchKey] = useState('');
+  const selectedNode = active ? routeParams(path).get('node') : '';
+  const [searchKey, setSearchKey] = useState(selectedNode ? '#'+selectedNode : '');
   const [bulkOpen, setBulkOpen] = useState(false);
   const [addOpen, setAddOpen] = useState(false);
   const [bulkOldHost, setBulkOldHost] = useState('');
@@ -516,6 +532,11 @@ export default function ServerManage() {
   const watchNetwork = Form.useWatch('network', form);
   const watchHost = Form.useWatch('host', form);
   const currentType = watchType || edit?.type || 'v2node';
+  const managedEdit = edit?.id && managed.get(serverKey(edit));
+  const independent = !!(managedEdit?.independent || edit?.independent_entry === true);
+  const canBind = !!board.data && (!edit?.id || !!managedEdit) && !independent;
+  const scopeOptions = active ? board.data?.scopes || [] : addressGroups;
+  const nameOf = (row: any) => row.name + ' (' + serverKey(row) + ')';
 
   const load = async () => {
     setLoading(true);
@@ -524,7 +545,7 @@ export default function ServerManage() {
         apiGet('/server/manage/getNodes'),
         apiGet('/server/group/fetch').catch(() => ({ data: [] })),
         apiGet('/server/route/fetch').catch(() => ({ data: [] })),
-        apiGet('/server/address/fetch').catch(() => ({ data: [] })),
+        active ? Promise.resolve({data: []}) : apiGet('/server/address/fetch').catch(() => ({ data: [] })),
       ]);
       setRows(nodeRes.data || []);
       setGroups(groupRes.data || []);
@@ -541,18 +562,30 @@ export default function ServerManage() {
 
   const filteredRows = useMemo(() => {
     const key = searchKey.trim();
-    if (!key) return rows;
-    return rows.filter((row) => JSON.stringify(row).includes(key));
-  }, [rows, searchKey]);
+    const visible = scope ? rows.filter(row => {
+      const node = managed.get(serverKey(row));
+      if (!node) return false;
+      if (scope === -2) return node.independent;
+      if (scope === -1) return !node.address && !node.independent;
+      return node.address === scope && !node.independent;
+    }) : rows;
+    if (!key) return visible;
+    return visible.filter((row) => active ? searchManagedNode(row,key) : JSON.stringify(row).includes(key));
+  }, [rows, searchKey, scope, managed, active]);
 
   useEffect(() => {
     setTablePage((page) => ({ ...page, current: 1 }));
-  }, [searchKey, rows.length]);
+    setSelected([]);
+  }, [searchKey, rows.length, scope, sortMode]);
 
   const sortRows = useMemo(() => rows.slice(), [rows]);
 
   const openEditor = (row?: any, type = 'v2node') => {
     const initial = normalizeInitial(row || baseDefaults(type));
+    if (active && row) {
+      const node = managed.get(serverKey(row));
+      if (node) initial.address_group_id = node.address ? String(node.address) : undefined;
+    }
     setEdit(initial);
     form.resetFields();
     form.setFieldsValue(initial);
@@ -561,6 +594,15 @@ export default function ServerManage() {
   const save = async () => {
     const values = await form.validateFields();
     const type = values.type || edit?.type;
+    if (active) {
+      const payload = managedPayload(normalizePayload(values, edit), edit?.address_group_id, canBind);
+      const address = Object.prototype.hasOwnProperty.call(payload, 'address_group_id')
+        ? payload.address_group_id ? '绑定到 ' + scopeName(Number(payload.address_group_id), board.data.scopes) : '解除地址组绑定'
+        : '';
+      review.launch({action:'serverSave',server:{type,id:Number(edit?.id || 0),values:payload}},
+        [edit?.id ? nameOf(edit) : '新增 ' + values.name, values.host, address].filter(Boolean).join(' · '));
+      return;
+    }
     await apiPost(`/server/${type}/save`, normalizePayload(values, edit));
     message.success('保存成功');
     setEdit(null);
@@ -569,6 +611,11 @@ export default function ServerManage() {
   };
 
   const update = async (row: any, key: string, value: any) => {
+    if (active) {
+      review.launch({action:'serverUpdate',server:{type:row.type,id:Number(row.id),values:{[key]:value}}},
+        (value ? '显示节点 ' : '隐藏节点 ') + nameOf(row));
+      return;
+    }
     await apiPost(`/server/${row.type}/update`, { id: row.id, [key]: value });
     message.success('已更新');
     load();
@@ -619,18 +666,27 @@ export default function ServerManage() {
   };
 
   const copy = async (row: any) => {
+    if (active) {
+      review.launch({action:'serverCopy',server:{type:row.type,id:Number(row.id),values:{}}}, '复制 ' + nameOf(row));
+      return;
+    }
     await apiPost(`/server/${row.type}/copy`, { id: row.id }, { form: true });
     message.success('已复制');
     load();
   };
 
   const drop = async (row: any) => {
+    if (active) {
+      review.launch({action:'serverDelete',server:{type:row.type,id:Number(row.id),values:{}}}, '删除 ' + nameOf(row));
+      return;
+    }
     await apiPost(`/server/${row.type}/drop`, { id: row.id }, { form: true });
     message.success('已删除');
     load();
   };
 
   const bulkUpdateHost = async () => {
+    if (active) return;
     const oldHost = bulkOldHost.trim();
     const newHost = bulkNewHost.trim();
     if (!oldHost) return message.error('原地址不能为空');
@@ -655,10 +711,17 @@ export default function ServerManage() {
     { title: '节点ID', dataIndex: 'id', width: 150, filters: serverTypes.map((value) => ({ text: value, value })), onFilter: (value: any, row: any) => row.type === value, render: (id: any, row: any) => typeTag(row.type, row.parent_id ? `${id} => ${row.parent_id}` : id) },
     { title: '显隐', dataIndex: 'show', width: 90, render: (show: any, row: any) => <Switch size="small" checked={!!Number(show)} onClick={() => update(row, 'show', Number(show) ? 0 : 1)} /> },
     { title: <Tooltip title={<div><Badge status="error" /> 未运行<br /><Badge status="warning" /> 无人使用或服务端上报异常<br /><Badge status="success" /> 运行正常</div>}>节点 <QuestionCircleOutlined /></Tooltip>, dataIndex: 'name', render: (name: any, row: any) => <Space><Badge status={statusMap[Number(row.available_status)] || 'default'} /><span>{name}</span></Space> },
-    { title: '地址', dataIndex: 'host', render: (_: any, row: any) => <a onClick={() => { navigator.clipboard?.writeText(`${row.host}:${row.port}`); message.success('复制成功'); }}>{row.host}:{row.port}</a> },
+    { title: active ? '默认地址' : '地址', dataIndex: 'host', render: (_: any, row: any) => <a onClick={() => { navigator.clipboard?.writeText(`${row.host}:${row.port}`); message.success('复制成功'); }}>{row.host}:{row.port}</a> },
     { title: <Tooltip title="根据服务端上报频率而定">人数 <QuestionCircleOutlined /></Tooltip>, dataIndex: 'online', sorter: (a: any, b: any) => Number(a.online || 0) - Number(b.online || 0), width: 130, render: (online: any) => <span><UserOutlined /> {online || 0}</span> },
     { title: <Tooltip title="使用的流量将乘以倍率进行扣除">倍率 <QuestionCircleOutlined /></Tooltip>, dataIndex: 'rate', align: 'center', width: 100, render: (rate: any) => <Tag style={{ minWidth: 60 }}>{rate} x</Tag> },
     { title: '权限组', dataIndex: 'group_id', filters: groups.map((group) => ({ text: group.name, value: group.id })), onFilter: (value: any, row: any) => listValue(row.group_id).includes(String(value)), render: (_: any, row: any) => listValue(row.group_id).map((id) => <Tag key={id}>{groups.find((g) => String(g.id) === String(id))?.name || id}</Tag>) },
+    active ? {title:'节点地址组',width:156,render:(_:unknown,row:any)=>{
+      const node=managed.get(serverKey(row));
+      if(!node) return <span className="rp-sub">{board.loading?'加载中':'未核实'}</span>;
+      if(node.independent) return <span className="rp-sub">独立节点</span>;
+      return node.address ? <a href={'#'+groupRoute(node.address)}>{scopeName(node.address,board.data.scopes)}</a> :
+        <span className="rp-sub">未绑定</span>;
+    }} :
     { title: '地址组', dataIndex: 'address_group_name', width: 160, render: (_: any, row: any) => row.address_group_id ? <Tag color="blue">{row.address_group_name || `#${row.address_group_id}`}</Tag> : '-' },
     { title: '监听地址', width: 150, render: (_: any, row: any) => row.type === 'v2node' ? <span className="muted-lines">{row.listen_ip || '-'}</span> : '-' },
     { title: '操作', dataIndex: 'action', fixed: 'right', align: 'right', width: 120, render: (_: any, row: any) => <Dropdown trigger={['click']} menu={{ items: [
@@ -666,14 +729,14 @@ export default function ServerManage() {
       { key: 'copy', label: <span><CopyOutlined /> 复制</span>, onClick: () => copy(row) },
       { key: 'detail', label: '详情', onClick: () => setDetail(row) },
       { type: 'divider' as const },
-      { key: 'delete', danger: true, label: <Popconfirm title="确认删除？" onConfirm={() => drop(row)}><span><DeleteOutlined /> 删除</span></Popconfirm> },
+      { key: 'delete', danger: true, label: active ? <span onClick={() => drop(row)}><DeleteOutlined /> 删除</span> : <Popconfirm title="确认删除？" onConfirm={() => drop(row)}><span><DeleteOutlined /> 删除</span></Popconfirm> },
     ] }}><a>操作 <DownOutlined /></a></Dropdown> },
   ];
 
   return <div className="legacy-page server-manage-page">
     <div className="content-heading">节点管理</div>
     <Card className="block-card" styles={{ body: { padding: 0 } }}>
-      <div className="forest-table-action">
+      <div className={active ? 'forest-table-action rp-inline rp-node-tools' : 'forest-table-action'}>
         <span className="add-node-wrap">
           <Button icon={<PlusOutlined />} onClick={() => setAddOpen((open) => !open)} />
           {addOpen && <div className="add-node-menu">
@@ -682,11 +745,21 @@ export default function ServerManage() {
             </button>)}
           </div>}
         </span>
-        <Input placeholder="输入任意关键字搜索" className="ml-2" style={{ width: 200 }} value={searchKey} onChange={(e) => setSearchKey(e.target.value)} />
-        <Button className="ml-2" onClick={() => setBulkOpen(!bulkOpen)}>{bulkOpen ? '收起批量修改地址' : '展开批量修改地址'}</Button>
+        <Input allowClear placeholder={active ? "搜索节点、地址或端口" : "输入任意关键字搜索"} className="ml-2" style={{ width: 200 }} value={searchKey} onChange={(e) => setSearchKey(e.target.value)} />
+        {!active && <Button className="ml-2" onClick={() => setBulkOpen(!bulkOpen)}>{bulkOpen ? '收起批量修改地址' : '展开批量修改地址'}</Button>}
+        {active && !sortMode && <>
+          <Select aria-label="筛选节点地址组" className="rp-scope-select" showSearch optionFilterProp="label"
+            value={scope} onChange={id=>selectScope(id)} loading={board.loading} options={[
+              {label:'全部节点',value:0},{label:'未绑定地址组',value:-1},{label:'独立节点',value:-2},
+              ...scopeOptions.map(g=>({label:g.name,value:g.id})),
+            ]}/>
+          {board.data && <NodeTools board={board.data} path={path} selected={selected} clear={()=>setSelected([])}
+            filter={selectScope} review={review.launch} refresh={refresh}/>}
+          {board.error && <Button danger title={board.error} onClick={board.refresh}>分组加载失败，重试</Button>}
+        </>}
         <Button className="float-right" type="primary" onClick={() => setSortMode(!sortMode)}>{sortMode ? '保存排序' : '编辑排序'}</Button>
       </div>
-      {bulkOpen && <div className="bulk-host-editor">
+      {!active && bulkOpen && <div className="bulk-host-editor">
         <Input placeholder="原地址筛选" style={{ width: 220 }} value={bulkOldHost} onChange={(e) => setBulkOldHost(e.target.value)} />
         <Input placeholder="新地址" style={{ width: 220 }} value={bulkNewHost} onChange={(e) => setBulkNewHost(e.target.value)} onPressEnter={bulkUpdateHost} />
         <Button type="primary" loading={loading} onClick={bulkUpdateHost}>批量修改地址</Button>
@@ -695,6 +768,11 @@ export default function ServerManage() {
       <Table
         className="forest-table"
         rowKey={(row) => `${row.type}-${row.id}`}
+        rowSelection={active && !sortMode && board.data ? {
+          selectedRowKeys:selected, preserveSelectedRowKeys:true,
+          getCheckboxProps:row=>({disabled:!managed.has(serverKey(row))}),
+          onChange:keys=>setSelected(keys.map(String)),
+        } : undefined}
         loading={loading}
         tableLayout="auto"
         columns={columns}
@@ -707,7 +785,8 @@ export default function ServerManage() {
           showSizeChanger: true,
         }}
         scroll={{ x: 1300 }}
-        onChange={(pagination: any) => {
+        onChange={(pagination: any, _filters, _sorter, extra) => {
+          if (extra.action === 'filter') setSelected([]);
           setTablePage({
             current: pagination.current || 1,
             pageSize: pagination.pageSize || tablePage.pageSize,
@@ -731,7 +810,7 @@ export default function ServerManage() {
           <div className="form-col-4"><Form.Item name="rate" label="倍率" rules={[{ required: true }]}><InputNumber addonAfter="x" style={{ width: '100%' }} placeholder="请输入节点倍率" /></Form.Item></div>
           <div className="form-col-24"><Form.Item name="tags" label="节点标签"><Select mode="tags" placeholder="输入后回车添加标签" /></Form.Item></div>
           <div className="form-col-24"><Form.Item name="group_id" label="权限组" rules={[{ required: true }]}><Select mode="multiple" placeholder="请选择权限组" options={groups.map((group) => ({ label: group.name, value: String(group.id) }))} /></Form.Item></div>
-          <div className="form-col-12"><Form.Item name="host" label={currentType === 'v2node' ? '连接地址' : '节点地址'} rules={[{ required: true }]}><Input placeholder={currentType === 'v2node' || currentType === 'anytls' ? '地址或IP' : '请输入连接地址'} /></Form.Item></div>
+          <div className="form-col-12"><Form.Item name="host" label={active ? '节点默认地址' : currentType === 'v2node' ? '连接地址' : '节点地址'} rules={[{ required: true }]}><Input placeholder={currentType === 'v2node' || currentType === 'anytls' ? '地址或IP' : '请输入连接地址'} /></Form.Item></div>
           {currentType === 'v2node' && <div className="form-col-12"><Form.Item name="listen_ip" label="监听地址"><Input placeholder="地址或IP默认为0.0.0.0" /></Form.Item></div>}
           <div className="form-col-12"><Form.Item name="port" label="连接端口" rules={[{ required: true }]}><Input placeholder="用户连接端口" /></Form.Item></div>
           <div className="form-col-12"><Form.Item name="server_port" label="服务端端口" rules={[{ required: true }]}><InputNumber style={{ width: '100%' }} placeholder="服务端开放端口" /></Form.Item></div>
@@ -739,17 +818,22 @@ export default function ServerManage() {
           <ProtocolFields type={currentType} protocol={watchProtocol} tls={watchTLS} network={watchNetwork} form={form} onEditChild={(title, type) => setChildEditor({ title, type })} />
           <div className="form-col-12"><Form.Item name="parent_id" label="父节点"><Select allowClear placeholder="无" options={rows.filter((row) => row.type === currentType && row.id !== edit?.id).map((row) => ({ label: row.name, value: row.id }))} /></Form.Item></div>
           <div className="form-col-12"><Form.Item name="show" label="显示"><Select options={[{ label: '显示', value: 1 }, { label: '隐藏', value: 0 }]} /></Form.Item></div>
-          <div className="form-col-12"><Form.Item name="address_group_id" label="地址组"><Select allowClear placeholder="不绑定地址组" options={addressGroups.map((group) => ({ label: group.name, value: String(group.id) }))} /></Form.Item></div>
+          <div className="form-col-12"><Form.Item name="address_group_id" label={active ? '节点地址组' : '地址组'}
+            extra={active ? independent ? '独立节点由节点管理设置默认地址。' : !canBind ? '暂时不能确认地址组，保存时将保留现有绑定。' : '绑定后按该范围的成员分组下发。其余用户走节点默认。' : undefined}>
+            <Select allowClear showSearch optionFilterProp="label" disabled={active && !canBind} placeholder="不绑定地址组"
+              options={scopeOptions.map((group) => ({ label: group.name, value: String(group.id) }))}/>
+          </Form.Item></div>
           <div className="form-col-24"><Form.Item name="route_id" label="路由组"><Select mode="multiple" placeholder="请选择路由组" options={routes.map((route) => ({ label: route.remarks || route.name || route.id, value: String(route.id) }))} /></Form.Item></div>
           {currentType === 'v2node' && <DDNSFields form={form} host={watchHost} />}
           {currentType === 'v2node' && <div className="form-col-24"><Form.Item name="install_command" label="一键安装指令"><Input.TextArea rows={4} readOnly style={{ backgroundColor: '#f5f5f5', cursor: 'text' }} /></Form.Item></div>}
         </div>
       </Form></div>
-      <div className="forest-drawer-action"><Space><Button onClick={() => { setEdit(null); setChildEditor(null); }}>取消</Button><Button loading={loading} type="primary" onClick={save}>提交</Button></Space></div>
+      <div className="forest-drawer-action"><Space><Button onClick={() => { setEdit(null); setChildEditor(null); }}>取消</Button><Button loading={loading} type="primary" onClick={save}>{active?'预览影响':'提交'}</Button></Space></div>
     </Drawer>
     <Drawer className="legacy-drawer legacy-child-drawer" closable={false} title={childEditor?.title} width="80%" open={!!childEditor} onClose={() => setChildEditor(null)} maskClosable>
       {childEditor && <Form form={form} layout="vertical"><ChildEditor type={childEditor.type} form={form} tls={watchTLS} network={watchNetwork} /></Form>}
     </Drawer>
     <JsonModal open={!!detail} title="节点详情" data={detail} onClose={() => setDetail(null)} />
+    {review.dialog}
   </div>;
 }

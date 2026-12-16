@@ -9,7 +9,10 @@ import (
 // rewriting dispatch rules, historical evidence, membership and family limits.
 // Catalog overrides and automation already require an active group.
 func excludeDeletedInvestigations(ctx context.Context, tx *sql.Tx) (bool, error) {
-	result, err := tx.ExecContext(ctx, `UPDATE v2_dispatch_investigation_group g SET active=FALSE,revision=g.revision+1,generation=g.generation+1 FROM v2_dispatch_monitor m WHERE m.id=g.monitor_id AND m.deleted AND g.active`)
+	if routed, err := routeLifecycleActive(ctx, tx); err != nil || routed {
+		return false, err
+	}
+	result, err := tx.ExecContext(ctx, `UPDATE v2_dispatch_investigation_group g SET active=FALSE,revision=g.revision+1,generation=g.generation+1 FROM v2_dispatch_monitor m WHERE m.id=g.monitor_id AND m.deleted AND g.active AND NOT EXISTS(SELECT 1 FROM v2_entry_maintenance h WHERE h.group_id=g.id)`)
 	if err != nil {
 		return false, err
 	}
@@ -19,8 +22,11 @@ func excludeDeletedInvestigations(ctx context.Context, tx *sql.Tx) (bool, error)
 
 // Old deletions are excluded on startup, including when automation is off.
 func (s *DBService) excludeDeletedInvestigations(ctx context.Context) error {
+	if routed, err := routeLifecycleActive(ctx, s.db); err != nil || routed {
+		return err
+	}
 	var pending bool
-	if err := s.db.QueryRowContext(ctx, `SELECT EXISTS(SELECT 1 FROM v2_dispatch_investigation_group g JOIN v2_dispatch_monitor m ON m.id=g.monitor_id WHERE m.deleted AND g.active)`).Scan(&pending); err != nil || !pending {
+	if err := s.db.QueryRowContext(ctx, `SELECT EXISTS(SELECT 1 FROM v2_dispatch_investigation_group g JOIN v2_dispatch_monitor m ON m.id=g.monitor_id WHERE m.deleted AND g.active AND NOT EXISTS(SELECT 1 FROM v2_entry_maintenance h WHERE h.group_id=g.id))`).Scan(&pending); err != nil || !pending {
 		return err
 	}
 	tx, err := s.db.BeginTx(ctx, nil)

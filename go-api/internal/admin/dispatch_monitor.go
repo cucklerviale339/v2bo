@@ -18,6 +18,7 @@ import (
 )
 
 type DispatchMonitorSaveRequest struct {
+	AdditionalPorts  []int64 `json:"additional_ports"`
 	Host             string  `json:"host"`
 	CheckPort        int64   `json:"check_port"`
 	Enabled          bool    `json:"enabled"`
@@ -28,6 +29,7 @@ type DispatchMonitorSaveRequest struct {
 
 type DispatchMonitor struct {
 	usersvc.DispatchEntry
+	Ports            []DispatchMonitorPort  `json:"ports,omitempty"`
 	ID               int64                  `json:"id"`
 	CheckPort        int64                  `json:"check_port"`
 	Enabled          bool                   `json:"enabled"`
@@ -81,6 +83,7 @@ sequence BIGINT NOT NULL, success BOOLEAN NOT NULL, latency_ms INTEGER, error TE
 resolved_ip TEXT NOT NULL DEFAULT '', reported_at BIGINT NOT NULL,
 PRIMARY KEY(monitor_id,probe_id),
 FOREIGN KEY(monitor_id,probe_id) REFERENCES v2_dispatch_monitor_probe(monitor_id,probe_id) ON DELETE CASCADE)`,
+		dispatchPortSchema,
 	}, dispatchCheckSchema...) {
 		if _, err := s.db.ExecContext(ctx, statement); err != nil {
 			return fmt.Errorf("initialize dispatch monitoring: %w", err)
@@ -102,6 +105,9 @@ FOREIGN KEY(monitor_id,probe_id) REFERENCES v2_dispatch_monitor_probe(monitor_id
 		return err
 	}
 	if _, err = tx.ExecContext(ctx, `DELETE FROM v2_dispatch_monitor_state`); err != nil {
+		return err
+	}
+	if _, err = tx.ExecContext(ctx, `DELETE FROM v2_dispatch_monitor_port_state`); err != nil {
 		return err
 	}
 	if _, err = tx.ExecContext(ctx, `UPDATE v2_dispatch_check_binding b SET session=session+1,sequence=0,success=NULL,latency_ms=NULL,error='',resolved_ip='',streak=0,reported_at=NULL FROM v2_dispatch_check_target t WHERE b.target_id=t.id AND (t.kind='pool' OR b.reported_at IS NULL)`); err != nil {
@@ -137,6 +143,48 @@ func (s *DBService) listDispatchMonitors(ctx context.Context, includeDeleted boo
 	if err != nil {
 		return nil, err
 	}
+	// A switched-away address may have no current recipient. Retain access
+	// to its probes in the monitor editor until the review is complete.
+	if err = s.ensureNodeAddressSchema(ctx); err != nil {
+		return nil, err
+	}
+	rows, err := s.db.QueryContext(ctx, `SELECT DISTINCT host FROM v2_entry_maintenance WHERE host<>'' ORDER BY host`)
+	if err != nil {
+		return nil, err
+	}
+	seen := map[string]bool{}
+	for _, x := range entries {
+		seen[x.Host] = true
+	}
+	for rows.Next() {
+		var h string
+		if err = rows.Scan(&h); err != nil {
+			rows.Close()
+			return nil, err
+		}
+		if !seen[h] {
+			entries = append(entries, usersvc.DispatchEntry{Host: h, Sources: []string{"维护保留，等待复测"}, UserIDs: []string{}, UserIDRanges: []string{}})
+		}
+	}
+	err = rows.Err()
+	rows.Close()
+	if err != nil {
+		return nil, err
+	}
+	monitors, err := s.readDispatchMonitors(ctx, s.db, entries, includeDeleted)
+	if err != nil {
+		return nil, err
+	}
+	if err = s.appendDispatchPorts(ctx, s.db, monitors, time.Now().Unix()); err != nil {
+		return nil, err
+	}
+	return monitors, nil
+}
+
+func (s *DBService) readDispatchMonitors(ctx context.Context, q dispatchQueryer, entries []usersvc.DispatchEntry, includeDeleted bool) ([]DispatchMonitor, error) {
+	return s.readDispatchMonitorsAt(ctx, q, entries, includeDeleted, time.Now().Unix())
+}
+func (s *DBService) readDispatchMonitorsAt(ctx context.Context, q dispatchQueryer, entries []usersvc.DispatchEntry, includeDeleted bool, now int64) ([]DispatchMonitor, error) {
 	result := make([]DispatchMonitor, 0, len(entries))
 	byHost := make(map[string]int, len(entries))
 	byID := make(map[int64]int)
@@ -144,7 +192,7 @@ func (s *DBService) listDispatchMonitors(ctx context.Context, includeDeleted boo
 		byHost[entry.Host] = len(result)
 		result = append(result, DispatchMonitor{DispatchEntry: entry, CheckPort: 443, CheckIntervalSec: 30, TCPTimeoutMS: 3000, ProbeIDs: []int64{}, States: []DispatchMonitorState{}})
 	}
-	rows, err := s.db.QueryContext(ctx, `SELECT id,host,check_port,enabled,check_interval_sec,tcp_timeout_ms,deleted FROM v2_dispatch_monitor ORDER BY id`)
+	rows, err := q.QueryContext(ctx, `SELECT id,host,check_port,enabled,check_interval_sec,tcp_timeout_ms,deleted FROM v2_dispatch_monitor ORDER BY id`)
 	if err != nil {
 		return nil, err
 	}
@@ -168,7 +216,7 @@ func (s *DBService) listDispatchMonitors(ctx context.Context, includeDeleted boo
 		return nil, err
 	}
 	rows.Close()
-	rows, err = s.db.QueryContext(ctx, `SELECT b.monitor_id,p.id,p.name,p.enabled,p.last_heartbeat_at,
+	rows, err = q.QueryContext(ctx, `SELECT b.monitor_id,p.id,p.name,p.enabled,p.last_heartbeat_at,
 st.success,st.latency_ms,COALESCE(st.error,''),COALESCE(st.resolved_ip,''),st.reported_at
 FROM v2_dispatch_monitor_probe b JOIN v2_dns_probe p ON p.id=b.probe_id
 JOIN v2_dispatch_monitor m ON m.id=b.monitor_id
@@ -178,7 +226,6 @@ ORDER BY b.monitor_id,p.id`)
 		return nil, err
 	}
 	defer rows.Close()
-	now := time.Now().Unix()
 	for rows.Next() {
 		var id, enabled int64
 		var state DispatchMonitorState
@@ -242,8 +289,8 @@ func (s *DBService) SaveDispatchMonitor(ctx context.Context, req DispatchMonitor
 			break
 		}
 	}
-	if !found {
-		return fmt.Errorf("%w: 该入口已不在当前节点地址配置中，请刷新", ErrDNSProbeInvalidRequest)
+	if err = s.ensureNodeAddressSchema(ctx); err != nil {
+		return err
 	}
 	tx, err := s.db.BeginTx(ctx, nil)
 	if err != nil {
@@ -253,6 +300,17 @@ func (s *DBService) SaveDispatchMonitor(ctx context.Context, req DispatchMonitor
 	if _, err = tx.ExecContext(ctx, `SELECT pg_advisory_xact_lock(7642309023)`); err != nil {
 		return err
 	}
+	if !found {
+		var retained bool
+		if err = tx.QueryRowContext(ctx, `SELECT EXISTS(SELECT 1 FROM v2_entry_maintenance h
+		 LEFT JOIN v2_dispatch_monitor m ON m.id=h.monitor_id WHERE h.host=$1 AND
+		 COALESCE(NULLIF(h.original->'Group'->>'Port','')::bigint,m.check_port)=$2)`, req.Host, req.CheckPort).Scan(&retained); err != nil {
+			return err
+		}
+		if !retained || !req.Enabled {
+			return fmt.Errorf("%w: 仅允许为维护保留的原址恢复同端口监控", ErrDNSProbeInvalidRequest)
+		}
+	}
 	for _, id := range req.ProbeIDs {
 		var enabled int64
 		err := tx.QueryRowContext(ctx, `SELECT enabled FROM v2_dns_probe WHERE id=$1 FOR SHARE`, id).Scan(&enabled)
@@ -261,6 +319,30 @@ func (s *DBService) SaveDispatchMonitor(ctx context.Context, req DispatchMonitor
 		}
 		if err != nil {
 			return err
+		}
+	}
+	routed, err := routeLifecycleActive(ctx, tx)
+	if err != nil {
+		return err
+	}
+	if !routed && len(req.AdditionalPorts) > 0 {
+		return fmt.Errorf("%w: 请先完成节点范围迁移", ErrDNSProbeInvalidRequest)
+	}
+	if routed {
+		id, unchanged, err := existingMonitorConfig(ctx, tx, req)
+		if err != nil {
+			return err
+		}
+		if unchanged {
+			if err = saveDispatchPorts(ctx, tx, id, req); err != nil {
+				return err
+			}
+			if req.Enabled {
+				if err = checkDispatchCapacity(ctx, tx); err != nil {
+					return err
+				}
+			}
+			return tx.Commit()
 		}
 	}
 	var id int64
@@ -275,6 +357,11 @@ check_interval_sec=EXCLUDED.check_interval_sec,tcp_timeout_ms=EXCLUDED.tcp_timeo
 	}
 	for _, probeID := range req.ProbeIDs {
 		if _, err := tx.ExecContext(ctx, `INSERT INTO v2_dispatch_monitor_probe(monitor_id,probe_id) VALUES($1,$2)`, id, probeID); err != nil {
+			return err
+		}
+	}
+	if routed {
+		if err = saveDispatchPorts(ctx, tx, id, req); err != nil {
 			return err
 		}
 	}
@@ -307,7 +394,7 @@ func normalizeDispatchMonitorSave(req *DispatchMonitorSaveRequest) error {
 	}
 	sort.Slice(ids, func(i, j int) bool { return ids[i] < ids[j] })
 	req.ProbeIDs = ids
-	return nil
+	return normalizeAdditionalPorts(req)
 }
 
 func normalizeDispatchMonitorHost(host string) string {
@@ -380,6 +467,24 @@ func (s *DBService) DeleteDispatchMonitors(ctx context.Context, hosts []string) 
 		return err
 	}
 	locked.Close()
+	// Deleting a monitor must not switch off a live assignment. Check the
+	// whole batch under the same lock as lifecycle moves and edits.
+	var linked int64
+	if err = tx.QueryRowContext(ctx, `SELECT COALESCE(min(g.id),0)
+FROM v2_dispatch_investigation_group g
+LEFT JOIN v2_dispatch_monitor m ON m.id=g.monitor_id
+WHERE g.active AND (g.address_id>0 OR NOT EXISTS(SELECT FROM v2_entry_routing WHERE id=1 AND enabled))
+ AND (m.host=ANY($1) OR g.host=ANY($1) OR g.temporary_host=ANY($1) OR g.ordinary_host=ANY($1))`, ordered).Scan(&linked); err != nil {
+		return err
+	}
+	if linked == 0 {
+		if err = tx.QueryRowContext(ctx, `SELECT COALESCE(min(group_id),0) FROM (SELECT group_id FROM v2_entry_maintenance WHERE host=ANY($1) UNION ALL SELECT group_id FROM v2_entry_incident WHERE closed_at=0 AND marked_at>0 AND host=ANY($1)) AS reserved`, ordered).Scan(&linked); err != nil {
+			return err
+		}
+	}
+	if linked != 0 {
+		return fmt.Errorf("%w: 监控仍关联生效分配 #%d，未删除任何监控。请暂停探测或先在谁是卧底中调整分配", ErrDNSProbeInvalidRequest, linked)
+	}
 	for _, host := range ordered {
 		var id int64
 		if err = tx.QueryRowContext(ctx, `INSERT INTO v2_dispatch_monitor(host,check_port,enabled,check_interval_sec,tcp_timeout_ms,deleted)
@@ -389,9 +494,6 @@ VALUES($1,443,FALSE,30,3000,TRUE) ON CONFLICT(host) DO UPDATE SET enabled=FALSE,
 		if _, err = tx.ExecContext(ctx, `DELETE FROM v2_dispatch_monitor_probe WHERE monitor_id=$1`, id); err != nil {
 			return err
 		}
-	}
-	if _, err = excludeDeletedInvestigations(ctx, tx); err != nil {
-		return err
 	}
 	if err = tx.Commit(); err == nil {
 		s.invalidateDispatchCatalog()
@@ -414,7 +516,11 @@ func (s *DBService) ListDispatchProbeTasks(ctx context.Context, probeID int64) (
 	}
 	rows, err := s.db.QueryContext(ctx, `SELECT m.id,m.host,m.check_port,m.check_interval_sec,m.tcp_timeout_ms,m.version,b.run_id
 FROM v2_dispatch_monitor m JOIN v2_dispatch_monitor_probe b ON b.monitor_id=m.id
-JOIN v2_dns_probe p ON p.id=b.probe_id WHERE b.probe_id=$1 AND p.enabled=1 AND m.enabled=TRUE AND m.deleted=FALSE ORDER BY m.id`, probeID)
+JOIN v2_dns_probe p ON p.id=b.probe_id WHERE b.probe_id=$1 AND p.enabled=1 AND m.enabled=TRUE AND m.deleted=FALSE
+UNION ALL SELECT t.id,m.host,t.port,m.check_interval_sec,m.tcp_timeout_ms,m.version,b.run_id
+FROM v2_dispatch_monitor_port t JOIN v2_dispatch_monitor m ON m.id=t.monitor_id
+JOIN v2_dispatch_monitor_probe b ON b.monitor_id=m.id JOIN v2_dns_probe p ON p.id=b.probe_id
+WHERE b.probe_id=$1 AND p.enabled=1 AND m.enabled AND NOT m.deleted ORDER BY 1`, probeID)
 	if err != nil {
 		return nil, err
 	}
@@ -489,6 +595,12 @@ func (s *DBService) ReportDispatchProbeResults(ctx context.Context, probeID int6
 		if err != nil {
 			return summary, err
 		}
+		if r.TargetID >= dispatchPortOffset {
+			if err = reportAdditionalPort(ctx, tx, probeID, r, sequence, now, &summary, history); err != nil {
+				return summary, err
+			}
+			continue
+		}
 		var version, runID int64
 		err = tx.QueryRowContext(ctx, `SELECT m.version,b.run_id FROM v2_dispatch_monitor m JOIN v2_dispatch_monitor_probe b ON b.monitor_id=m.id WHERE m.id=$1 AND b.probe_id=$2 AND m.enabled=TRUE AND m.deleted=FALSE FOR SHARE OF m,b`, r.TargetID, probeID).Scan(&version, &runID)
 		if errors.Is(err, sql.ErrNoRows) || (err == nil && (version != r.TargetVersion || runID != r.RunID)) {
@@ -546,6 +658,7 @@ UPDATE v2_dispatch_monitor_probe SET run_id=run_id+1 WHERE probe_id=$1 RETURNING
  error='',resolved_ip='',streak=0,reported_at=NULL
  FROM v2_dispatch_check_target t WHERE b.target_id=t.id AND b.probe_id=$1
  AND (t.kind='pool' OR b.reported_at IS NULL) RETURNING b.target_id)
+, reset_ports AS (DELETE FROM v2_dispatch_monitor_port_state WHERE probe_id=$1)
 DELETE FROM v2_dispatch_monitor_state WHERE probe_id=$1`, probeID)
 	return err
 }
@@ -680,6 +793,9 @@ func (s *DBService) dispatchTaskHosts(ctx context.Context) (map[string]bool, err
 	// Only the continuous entry task set uses current account existence.
 	for _, entry := range entries {
 		scopes[entry.Host] = entry
+	}
+	if err = addReservedEntryHosts(ctx, s.db, hosts); err != nil {
+		return nil, err
 	}
 	s.dispatchCachedHosts = hosts
 	s.dispatchCachedScopes = scopes

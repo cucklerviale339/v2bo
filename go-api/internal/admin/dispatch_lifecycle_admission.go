@@ -35,7 +35,7 @@ SELECT g.id,g.root_id,g.legacy_root_id,g.host,g.monitor_id,g.active,g.roster_fro
 FROM v2_dispatch_investigation_group g
 JOIN v2_dispatch_monitor m ON m.id=g.monitor_id AND m.enabled AND NOT m.deleted
 JOIN LATERAL (SELECT origin_host FROM v2_dispatch_investigation_member WHERE root_id=g.id ORDER BY user_id LIMIT 1) o ON true
-WHERE g.id=g.root_id AND g.route_scope='business' AND NOT g.manual_only AND g.policy='smart'
+WHERE g.id=g.root_id AND g.route_scope='business' AND NOT g.manual_only AND g.policy='smart' AND NOT EXISTS(SELECT 1 FROM v2_entry_maintenance h WHERE h.group_id=g.id)
 ORDER BY (g.id <= $1),g.id LIMIT $2`, cursor, investigationAdmissionBatchSize)
 	if err != nil {
 		return err
@@ -98,7 +98,7 @@ ORDER BY (g.id <= $1),g.id LIMIT $2`, cursor, investigationAdmissionBatchSize)
 			return e
 		}
 		known := map[int64]bool{}
-		rows, e := tx.QueryContext(ctx, `SELECT user_id FROM v2_dispatch_investigation_member WHERE origin_host=$1 UNION SELECT w.user_id FROM v2_dispatch_global_member w JOIN v2_dispatch_investigation_group g ON g.id=w.group_id AND g.active`, origin)
+		rows, e := tx.QueryContext(ctx, `SELECT user_id FROM v2_dispatch_investigation_member WHERE origin_host=$1 UNION SELECT user_id FROM v2_entry_exit WHERE origin_host=$1 AND root_id=$2 UNION SELECT w.user_id FROM v2_dispatch_global_member w JOIN v2_dispatch_investigation_group g ON g.id=w.group_id AND g.active`, origin, root.ID)
 		if e != nil {
 			return e
 		}
@@ -195,6 +195,9 @@ ORDER BY (g.id <= $1),g.id LIMIT $2`, cursor, investigationAdmissionBatchSize)
 			}
 			raw, _ := json.Marshal(incoming)
 			if _, e := tx.ExecContext(ctx, `INSERT INTO v2_dispatch_investigation_member(root_id,origin_host,user_id,group_id) SELECT $1,$2,value::bigint,$3 FROM jsonb_array_elements_text($4::jsonb)`, root.ID, origin, target.ID, string(raw)); e != nil {
+				return e
+			}
+			if e := bindAdmittedMembers(ctx, tx, root.ID, origin, incoming); e != nil {
 				return e
 			}
 			if e := checkDispatchCapacity(ctx, tx); e != nil {

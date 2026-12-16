@@ -10,7 +10,8 @@ import (
 // Monitoring uses current recipients, while the configured-ID catalog must keep
 // absent IDs for subscription rules, ownership validation and future accounts.
 // Resolve the final address precedence first, then check account existence in
-// one query. Do not use plan, permission, traffic or account-status eligibility.
+// one query. Active scoped groups also reserve their monitors when everybody is
+// covered or expired, and while the first new recipient is still pending.
 func (s *DBService) dispatchMonitorEntries(ctx context.Context) ([]usersvc.DispatchEntry, error) {
 	entries, err := s.dispatchEntries(ctx)
 	if err != nil {
@@ -39,7 +40,11 @@ func (s *DBService) dispatchEntriesWithRecipients(ctx context.Context, entries [
 		return nil, err
 	}
 	rows, err := s.db.QueryContext(ctx, `SELECT DISTINCT scope.host FROM jsonb_to_recordset($1::jsonb) scope(host text,a bigint,b bigint)
-WHERE EXISTS(SELECT 1 FROM v2_user u WHERE u.id BETWEEN scope.a AND scope.b)`, string(raw))
+WHERE EXISTS(SELECT 1 FROM v2_user u WHERE u.id BETWEEN scope.a AND scope.b)
+UNION SELECT h.host FROM v2_dispatch_investigation_group g
+CROSS JOIN LATERAL unnest(ARRAY[g.host,g.temporary_host]) h(host)
+WHERE g.active AND g.address_id>0 AND g.route_scope='business' AND h.host<>''
+ AND EXISTS(SELECT FROM v2_entry_routing WHERE id=1 AND enabled)`, string(raw))
 	if err != nil {
 		return nil, err
 	}
