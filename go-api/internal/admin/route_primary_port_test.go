@@ -254,11 +254,10 @@ func TestPostgresScopedPrimaryPortRecyclesOnlyIdleChecks(t *testing.T) {
 		name    string
 		enabled bool
 		port    int64
-		reuse   bool
 	}{
-		{"disabled", false, 18443, true},
-		{"retired port", true, 443, true},
-		{"failed on matching port", true, 18443, false},
+		{"disabled", false, 18443},
+		{"retired port", true, 443},
+		{"previous entry failed on matching port", true, 18443},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			f := startRouteAdmin(t)
@@ -268,16 +267,10 @@ func TestPostgresScopedPrimaryPortRecyclesOnlyIdleChecks(t *testing.T) {
 			f.exec(`UPDATE v2_dispatch_monitor SET check_port=$1 WHERE id=$2`, tc.port, old)
 			f.confirmedTimeout("range.example")
 			list, err := f.s.ListDispatchPool(f.ctx)
-			if err != nil || len(list) != 1 || list[0].Available != tc.reuse {
+			if err != nil || len(list) != 1 || !list[0].Available {
 				t.Fatal("standby status", list, err)
 			}
 			cmd := scopedAutoPlan(t, f.splitIntegration, true)
-			if !tc.reuse {
-				if cmd != nil {
-					t.Fatal("reused an entry failing on the selected check port", cmd)
-				}
-				return
-			}
 			if cmd == nil || cmd.Action != "temporary" || cmd.Host != host || cmd.autoPoolPort != 18443 {
 				t.Fatal("old monitor blocked a compatible idle target", cmd)
 			}
@@ -286,11 +279,10 @@ func TestPostgresScopedPrimaryPortRecyclesOnlyIdleChecks(t *testing.T) {
 				t.Fatal("preview affected an old monitor", err)
 			}
 			scopedAutoApply(t, f.splitIntegration, cmd)
-			var kept bool
-			if err = f.db.QueryRow(`SELECT deleted AND NOT enabled AND host<>$2
- AND EXISTS(SELECT FROM v2_dispatch_history WHERE source='entry' AND target_id=$1 AND host=$2)
- FROM v2_dispatch_monitor WHERE id=$1`, old, host).Scan(&kept); err != nil || !kept {
-				t.Fatal("old monitoring identity or history lost", err)
+			var cleared bool
+			if err = f.db.QueryRow(`SELECT NOT EXISTS(SELECT FROM v2_dispatch_monitor WHERE id=$1)
+ AND NOT EXISTS(SELECT FROM v2_dispatch_history WHERE source='entry' AND target_id=$1 AND host=$2)`, old, host).Scan(&cleared); err != nil || !cleared {
+				t.Fatal("old monitoring identity or history survived", err)
 			}
 			if g := f.board(1).Groups[0]; g.Health != "healthy" || g.CheckPort != 18443 {
 				t.Fatal("recycled a historical port", g)

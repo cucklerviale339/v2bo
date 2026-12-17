@@ -100,6 +100,7 @@ func (e *routeEdit) validateDefaultReservations(ctx context.Context, next *route
 	}
 	_, err = e.tx.ExecContext(ctx, `INSERT INTO v2_entry_cooldown(host,released_at,until_at)
  SELECT h,$2::bigint,$2::bigint+1800 FROM unnest($1::text[]) AS x(h)
+ WHERE NOT EXISTS(SELECT FROM v2_dispatch_check_target WHERE kind='pool' AND host=h)
  ON CONFLICT(host) DO UPDATE SET released_at=EXCLUDED.released_at,
  until_at=greatest(v2_entry_cooldown.until_at,EXCLUDED.until_at)`, sortedRouteKeys(removed), e.pre.state.At)
 	return err

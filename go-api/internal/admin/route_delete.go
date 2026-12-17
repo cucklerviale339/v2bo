@@ -117,6 +117,7 @@ func (e *routeEdit) deleteEmpty(ctx context.Context) error {
 		_, err = e.tx.ExecContext(ctx, `INSERT INTO v2_entry_cooldown(host,released_at,until_at)
  SELECT h,$2::bigint,$2::bigint+1800 FROM unnest($1::text[]) AS candidates(h)
  WHERE NOT EXISTS(SELECT FROM v2_dispatch_investigation_group WHERE active AND h IN(host,ordinary_host,temporary_host))
+ AND NOT EXISTS(SELECT FROM v2_dispatch_check_target WHERE kind='pool' AND host=h)
  ON CONFLICT(host) DO UPDATE SET released_at=EXCLUDED.released_at,until_at=EXCLUDED.until_at`, sortedRouteKeys(hosts), e.pre.state.At)
 		if err != nil {
 			return err

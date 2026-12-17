@@ -399,6 +399,9 @@ func MigrateRoutes(ctx context.Context, db *sql.DB, c RouteMigration) (RouteMigr
 		return r, errors.New("存在可见范围变化，先独立复核权限后再切换")
 	}
 	r.publishDirectGroups()
+	if err = reconcileMigratedPool(ctx, tx, st.At); err != nil {
+		return r, err
+	}
 	r.Applied = true
 	if _, err = tx.ExecContext(ctx, `UPDATE v2_entry_routing SET report=$1::jsonb WHERE id=1`, entryJSON(r)); err != nil {
 		return r, err

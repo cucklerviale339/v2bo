@@ -146,7 +146,7 @@ func TestPostgresRouteReplaceTemporaryDuringSecondOutage(t *testing.T) {
 	}
 	f.check(15, "vmess-7", "group", "192.0.2.213")
 	var valid bool
-	if err := f.db.QueryRow(`SELECT EXISTS(SELECT FROM v2_entry_cooldown WHERE host='192.0.2.212')
+	if err := f.db.QueryRow(`SELECT NOT EXISTS(SELECT FROM v2_entry_cooldown WHERE host='192.0.2.212')
    AND EXISTS(SELECT FROM v2_entry_change WHERE id=$1 AND marked_at>0 AND closed_at=0)
    AND EXISTS(SELECT FROM v2_entry_change WHERE id=$2 AND summary->>'from'='192.0.2.212' AND summary->>'to'='192.0.2.213')
    AND EXISTS(SELECT FROM v2_entry_maintenance WHERE group_id=405 AND note='备用再次故障' AND review_at>started_at+7200)`, start.ID, change.ID).Scan(&valid); err != nil || !valid {

@@ -158,6 +158,13 @@ func (s *DBService) runRouteCommand(ctx context.Context, raw RouteCommand, actor
 		if err = s.checkAutomaticRoute(ctx, tx, c, st.At); err != nil {
 			return out, err
 		}
+	}
+	// Validate the original evidence before clearing old entry history.
+	// Reconcile before checking manual destinations or pinning a new port.
+	if err = reconcileReleasedPool(ctx, tx, st.At, false); err != nil {
+		return out, err
+	}
+	if actor == 0 {
 		if err = pinAutomaticPoolPort(ctx, tx, c); err != nil {
 			return out, err
 		}
@@ -245,6 +252,10 @@ func (s *DBService) runRouteCommand(ctx context.Context, raw RouteCommand, actor
 		return out, errors.New("请先处理冲突后重新预览")
 	}
 	if err = edit.record(ctx, raw.Request, fingerprint, next); err != nil {
+		return out, err
+	}
+	// Check final ownership after all group, maintenance and node edits.
+	if err = reconcileReleasedPool(ctx, tx, st.At, false); err != nil {
 		return out, err
 	}
 	if err = tx.Commit(); err != nil {

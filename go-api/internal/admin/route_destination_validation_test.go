@@ -28,17 +28,24 @@ func TestPostgresRouteDefaultAndGroupReservationChanges(t *testing.T) {
 	expectRouteDestinationBlock(t, f, node, "共用")
 	node.Host = "192.0.2.42"
 	expectRouteDestinationBlock(t, f, node, "共用")
-	node.Shared = true
 	for _, host := range []string{"192.0.2.201", "192.0.2.202"} {
 		node.Host = host
-		expectRouteDestinationBlock(t, f, node, "冷却")
+		if p := f.preview(node); len(p.Blocked) != 0 {
+			t.Fatal("idle pool IP blocked by previous timer or receipt", p)
+		}
 	}
 	save := RouteCommand{Action: "serverSave", Server: &RouteServer{Type: "vmess", ID: 7, Values: map[string]any{
 		"name": "original node", "host": "base.example(Uios),range.example", "port": "18443", "server_port": float64(443),
 		"rate": "1", "group_id": []any{float64(1)}, "tls": float64(0), "network": "tcp",
 	}}}
 	expectRouteDestinationBlock(t, f, save, "共用")
+	save.AcceptUnknown, save.Note = true, "已核对条件分支"
 	save.Server.Values["host"] = "base.example(Uios),192.0.2.201"
+	if p := f.preview(save); len(p.Blocked) != 0 {
+		t.Fatal("released IP not available as conditional default", p)
+	}
+	f.exec(`INSERT INTO v2_entry_cooldown(host,released_at,until_at) VALUES('192.0.2.203',$1::bigint,$1::bigint+1200)`, now)
+	save.Server.Values["host"] = "base.example(Uios),192.0.2.203"
 	expectRouteDestinationBlock(t, f, save, "冷却")
 	// Preserving a branch, including one shared with another resource, should
 	// not trigger a second confirmation for a label-only edit.

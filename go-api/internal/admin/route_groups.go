@@ -47,7 +47,7 @@ func (e *routeEdit) coolReleasedGroupHost(ctx context.Context, host string) erro
 			return nil
 		}
 	}
-	return coolEntry(ctx, e.tx, host)
+	return coolNonPoolEntry(ctx, e.tx, routeHealthHost(host))
 }
 func (e *routeEdit) checkHost(ctx context.Context, host string, existing int64) error {
 	if !addrutil.IsIPOrHostname(host) || len(host) > 253 {

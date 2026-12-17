@@ -64,7 +64,7 @@ func TestPostgresScopedPoolExcludesRetiredAndOccupiedResources(t *testing.T) {
 		shared, cooling bool
 	}{
 		{"base.example", 0, true, false}, {"range.example", 405, true, false}, {"range.example", 0, true, false},
-		{"192.0.2.42", 0, true, false}, {"192.0.2.81", 0, false, true}, {"192.0.2.82", 0, false, true}, {"192.0.2.83", 0, true, false},
+		{"192.0.2.42", 0, true, false}, {"192.0.2.81", 0, false, false}, {"192.0.2.82", 0, false, false}, {"192.0.2.83", 0, true, false},
 	} {
 		shared, cooling := refs.occupied(test.host, test.owner)
 		if shared != test.shared || cooling != test.cooling {
@@ -72,7 +72,7 @@ func TestPostgresScopedPoolExcludesRetiredAndOccupiedResources(t *testing.T) {
 		}
 	}
 	pool, err := f.s.autoAvailable(f.ctx, tx, 18443, at, 5)
-	if err != nil || len(pool) != 1 || pool[0].Host != "192.0.2.84" {
+	if err != nil || len(pool) != 3 || pool[0].Host != "192.0.2.81" || pool[1].Host != "192.0.2.82" || pool[2].Host != "192.0.2.84" {
 		t.Fatal("unexpected automatic reserve", pool, err)
 	}
 	if err = tx.Rollback(); err != nil {
@@ -84,7 +84,7 @@ func TestPostgresScopedPoolExcludesRetiredAndOccupiedResources(t *testing.T) {
 	}
 	var occupied int64
 	for _, item := range entries {
-		if (item.IP == "192.0.2.84") != item.Available {
+		if (item.IP != "192.0.2.42" && item.IP != "192.0.2.83") != item.Available {
 			t.Fatal("automatic and manual inventory disagree", item)
 		}
 		if strings.Contains(strings.Join(item.References, ","), "trojan://") {

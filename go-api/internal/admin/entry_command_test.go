@@ -123,7 +123,7 @@ func TestPostgresEntryCrossNodeGuard(t *testing.T) {
 		t.Fatal("no actor")
 	}
 }
-func TestPostgresEntryMaintenanceReviewAndCooldown(t *testing.T) {
+func TestPostgresEntryMaintenanceReviewAndPoolRelease(t *testing.T) {
 	f, ctx, g, pool := entryFixture(t)
 	p := f.entryApply(ctx, EntryCommand{Action: "maintain", Group: g.ID, Pool: pool, Note: "planned", Hours: 2})
 	f.exec(`UPDATE v2_entry_maintenance SET review_at=1 WHERE group_id=$1`, g.ID)
@@ -155,10 +155,13 @@ func TestPostgresEntryMaintenanceReviewAndCooldown(t *testing.T) {
 	}
 	f.assertUserHosts(11, g.Host)
 	refs, e := dispatchPoolReferences(ctx, f.db)
-	if e != nil || len(refs[p.To]) == 0 {
-		t.Fatal("missing cooldown", e)
+	if e != nil || len(refs[p.To]) != 0 {
+		t.Fatal("released standby is still reserved", refs[p.To], e)
 	}
 	var n int
+	if e = f.db.QueryRow(`SELECT count(*) FROM v2_dispatch_monitor WHERE host=$1`, p.To).Scan(&n); e != nil || n != 0 {
+		t.Fatal("released standby retained its previous monitor", n, e)
+	}
 	if e = f.db.QueryRow(`SELECT count(*) FROM v2_entry_maintenance`).Scan(&n); e != nil || n != 0 {
 		t.Fatal("hold leaked", n, e)
 	}

@@ -4,6 +4,7 @@ import (
 	"context"
 	"database/sql"
 	"fmt"
+	"slices"
 	"sort"
 	"strconv"
 	"strings"
@@ -141,7 +142,7 @@ func scopedRouteResources(ctx context.Context, q dispatchQueryer, at int64) (rou
 
 // Validation runs after the edited node rows were written to the transaction.
 // Supply the pre-edit defaults in that case, so a newly saved node cannot
-// claim its own destination or hide a recent delivery reservation.
+// claim its own destination.
 func routeResourceInventory(ctx context.Context, q dispatchQueryer, at int64, previousNodes map[string]*RouteNode) (routeResources, error) {
 	refs := routeResources{}
 	statements := []string{
@@ -150,6 +151,10 @@ func routeResourceInventory(ctx context.Context, q dispatchQueryer, at int64, pr
 		`SELECT temporary_host,id,'临时入口 #'||id,false FROM v2_dispatch_investigation_group
     WHERE active AND address_id>0 AND temporary_host<>''`,
 		`SELECT host,group_id,'维护保留 #'||group_id,false FROM v2_entry_maintenance WHERE host<>''`,
+		`SELECT host,group_id,'故障恢复保留 #'||event_id,false FROM v2_entry_incident WHERE closed_at=0 AND marked_at>0`,
+		`SELECT m.host,g.id,'分组监控 #'||g.id,false FROM v2_dispatch_investigation_group g
+    JOIN v2_dispatch_monitor m ON m.id IN(g.monitor_id,g.temporary_monitor_id)
+    WHERE g.active AND m.host NOT IN(g.host,g.temporary_host)`,
 		`SELECT host,0,'释放冷却中',true FROM v2_entry_cooldown WHERE until_at>$1`,
 	}
 	if previousNodes == nil {
@@ -189,40 +194,30 @@ func routeResourceInventory(ctx context.Context, q dispatchQueryer, at int64, pr
 	if err != nil {
 		return nil, err
 	}
-	// A recent receipt is a short-lived reservation even after its reference is
-	// removed, including delayed responses that raced an earlier switch.
-	err = scanRouteRows(ctx, q, `SELECT t.host FROM (SELECT DISTINCT host FROM v2_dispatch_check_target WHERE kind='pool') t
-   WHERE EXISTS(SELECT FROM v2_entry_receipt r WHERE r.host=t.host AND r.delivered_at BETWEEN $1 AND $2)`, func(row *sql.Rows) error {
-		var host string
-		if e := row.Scan(&host); e != nil {
-			return e
-		}
-		if len(refs[routeHealthHost(host)]) == 0 {
-			refs.add(host, routeResource{Name: "最近 30 分钟仍有下发", Cooling: true})
-		}
-		return nil
-	}, at-1800, at)
-	if err != nil {
-		return nil, err
-	}
-	// Losing a DNS answer during an outage must not free that address for the
-	// very same outage. Only consult history for a missing current answer on
-	// this exact target, probe, configuration and session.
+	// During startup the live readings are cleared before the first probe
+	// round. Keep the last known alias across an explicit service restart,
+	// never across an edit or reconnect. It is only an ownership reservation.
 	var aliases []routeAlias
 	err = scanRouteRows(ctx, q, `WITH readings AS (
-   SELECT m.id AS monitor_id,m.id AS target_id,m.version,m.host,s.probe_id,s.resolved_ip FROM v2_dispatch_monitor m
-   JOIN v2_dispatch_monitor_state s ON s.monitor_id=m.id AND s.version=m.version
+   SELECT m.id AS monitor_id,m.id AS target_id,m.version,m.host,b.probe_id,b.run_id,s.resolved_ip FROM v2_dispatch_monitor m
+   JOIN v2_dispatch_monitor_probe b ON b.monitor_id=m.id
+   LEFT JOIN v2_dispatch_monitor_state s ON s.monitor_id=m.id AND s.probe_id=b.probe_id AND s.version=m.version
    WHERE m.enabled AND NOT m.deleted
-   UNION ALL SELECT m.id,s.target_id,m.version,m.host,s.probe_id,s.resolved_ip FROM v2_dispatch_monitor m
-   JOIN v2_dispatch_monitor_port_state s ON s.monitor_id=m.id AND s.version=m.version
+   UNION ALL SELECT m.id,p.id,m.version,m.host,b.probe_id,b.run_id,s.resolved_ip FROM v2_dispatch_monitor m
+   JOIN v2_dispatch_monitor_probe b ON b.monitor_id=m.id
+   JOIN v2_dispatch_monitor_port p ON p.monitor_id=m.id
+   LEFT JOIN v2_dispatch_monitor_port_state s ON s.target_id=p.id AND s.probe_id=b.probe_id AND s.version=m.version
    WHERE m.enabled AND NOT m.deleted
   ) SELECT DISTINCT s.host,COALESCE(NULLIF(s.resolved_ip,''),(
     SELECT h.payload->>'resolved_ip' FROM v2_dispatch_history h
      WHERE h.source='entry' AND h.target_id=s.target_id AND h.probe_id=s.probe_id AND h.kind='sample'
-       AND h.version=s.version AND h.run_id=b.run_id AND h.created_at BETWEEN $1 AND $2
+       AND h.version=s.version AND h.created_at BETWEEN $1 AND $2
+       AND (h.run_id=s.run_id OR EXISTS(SELECT FROM v2_dispatch_monitor_restart r
+         WHERE r.monitor_id=s.monitor_id AND r.probe_id=s.probe_id AND r.version=s.version
+           AND r.from_run=h.run_id AND r.to_run=s.run_id))
        AND h.success AND h.payload->>'resolved_ip'<>''
      ORDER BY h.created_at DESC,h.id DESC LIMIT 1),'')
-  FROM readings s JOIN v2_dispatch_monitor_probe b ON b.monitor_id=s.monitor_id AND b.probe_id=s.probe_id`, func(row *sql.Rows) error {
+  FROM readings s WHERE s.host !~ '^[0-9.]+$' AND position(':' in s.host)=0`, func(row *sql.Rows) error {
 		var name, ip string
 		if e := row.Scan(&name, &ip); e != nil {
 			return e
@@ -235,8 +230,27 @@ func routeResourceInventory(ctx context.Context, q dispatchQueryer, at int64, pr
 		aliases = append(aliases, routeAlias{name, ip})
 		return nil
 	}, at-86400, at)
-	if err == nil {
-		refs.reserveAliases(aliases)
+	if err != nil {
+		return nil, err
 	}
+	refs.reserveAliases(aliases)
+	// Delivery receipts remain evidence for their original assignment. Neither
+	// a late receipt nor an old (possibly aliased) timer leases a standby IP.
+	err = scanRouteRows(ctx, q, `SELECT DISTINCT host FROM v2_dispatch_check_target WHERE kind='pool'`, func(row *sql.Rows) error {
+		var host string
+		if err := row.Scan(&host); err != nil {
+			return err
+		}
+		key := routeHealthHost(host)
+		if owners := refs[key]; len(owners) > 0 {
+			kept := slices.DeleteFunc(owners, func(owner routeResource) bool { return owner.Cooling })
+			if len(kept) == 0 {
+				delete(refs, key)
+			} else {
+				refs[key] = kept
+			}
+		}
+		return nil
+	})
 	return refs, err
 }

@@ -54,6 +54,11 @@ type DispatchMonitorState struct {
 	ReportedAt *int64 `json:"reported_at"`
 }
 
+const dispatchRestartSchema = `CREATE TABLE IF NOT EXISTS v2_dispatch_monitor_restart (
+monitor_id BIGINT NOT NULL, probe_id BIGINT NOT NULL, version BIGINT NOT NULL,
+from_run BIGINT NOT NULL, to_run BIGINT NOT NULL CHECK(to_run>from_run),
+created_at BIGINT NOT NULL, PRIMARY KEY(monitor_id,probe_id,version,to_run))`
+
 func (s *DBService) ensureDispatchMonitorSchema(ctx context.Context) error {
 	if err := s.ensureDNSFailoverSchema(ctx); err != nil {
 		return err
@@ -70,10 +75,7 @@ check_port INTEGER NOT NULL CHECK (check_port BETWEEN 1 AND 65535), enabled BOOL
 check_interval_sec INTEGER NOT NULL CHECK(check_interval_sec BETWEEN 1 AND 86400),
 tcp_timeout_ms INTEGER NOT NULL CHECK(tcp_timeout_ms BETWEEN 1 AND 60000), version BIGINT NOT NULL DEFAULT 1)`,
 		`ALTER TABLE v2_dispatch_monitor ADD COLUMN IF NOT EXISTS deleted BOOLEAN NOT NULL DEFAULT FALSE`,
-		`CREATE TABLE IF NOT EXISTS v2_dispatch_monitor_restart (
-monitor_id BIGINT NOT NULL, probe_id BIGINT NOT NULL, version BIGINT NOT NULL,
-from_run BIGINT NOT NULL, to_run BIGINT NOT NULL CHECK(to_run>from_run),
-created_at BIGINT NOT NULL, PRIMARY KEY(monitor_id,probe_id,version,to_run))`,
+		dispatchRestartSchema,
 		`CREATE TABLE IF NOT EXISTS v2_dispatch_monitor_probe (
 monitor_id BIGINT NOT NULL REFERENCES v2_dispatch_monitor(id) ON DELETE CASCADE,
 probe_id BIGINT NOT NULL REFERENCES v2_dns_probe(id) ON DELETE CASCADE,
@@ -358,6 +360,22 @@ func (s *DBService) SaveDispatchMonitor(ctx context.Context, req DispatchMonitor
 		return fmt.Errorf("%w: 请先完成节点范围迁移", ErrDNSProbeInvalidRequest)
 	}
 	if routed {
+		// The catalog was read before acquiring the dispatch lock. A concurrent
+		// release must not be undone by an outstanding monitor edit.
+		var pool bool
+		if err = tx.QueryRowContext(ctx, `SELECT EXISTS(SELECT FROM v2_dispatch_check_target WHERE kind='pool' AND host=$1)`, routeHealthHost(req.Host)).Scan(&pool); err != nil {
+			return err
+		}
+		if pool {
+			at, _ := addressClock()
+			refs, err := scopedRouteResources(ctx, tx, at)
+			if err != nil {
+				return err
+			}
+			if len(refs[routeHealthHost(req.Host)]) == 0 {
+				return fmt.Errorf("%w: 该 IP 已回到备用池，请刷新后重试", ErrDNSProbeInvalidRequest)
+			}
+		}
 		id, unchanged, err := existingMonitorConfig(ctx, tx, req)
 		if err != nil {
 			return err
@@ -796,7 +814,10 @@ func (s *DBService) InitializeDispatchMonitorSchema(ctx context.Context) error {
 	if err := s.ensureDispatchMonitorSchema(ctx); err != nil {
 		return err
 	}
-	return s.excludeDeletedInvestigations(ctx)
+	if err := s.excludeDeletedInvestigations(ctx); err != nil {
+		return err
+	}
+	return s.reconcilePoolOnStartup(ctx)
 }
 
 func (s *DBService) dispatchTaskHosts(ctx context.Context) (map[string]bool, error) {

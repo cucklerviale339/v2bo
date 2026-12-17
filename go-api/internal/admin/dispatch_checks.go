@@ -151,7 +151,8 @@ func legacyPoolReferences(ctx context.Context, q dispatchQueryer) (map[string][]
 		`SELECT temporary_host,'临时入口 #'||id FROM v2_dispatch_investigation_group WHERE active AND temporary_host<>''`,
 		`SELECT host,'维护保留 #'||group_id FROM v2_entry_maintenance`,
 		`SELECT host,'故障恢复保留 #'||event_id FROM v2_entry_incident WHERE closed_at=0 AND marked_at>0`,
-		`SELECT host,'释放冷却中' FROM v2_entry_cooldown WHERE until_at>EXTRACT(EPOCH FROM clock_timestamp())`,
+		`SELECT c.host,'释放冷却中' FROM v2_entry_cooldown c WHERE c.until_at>EXTRACT(EPOCH FROM clock_timestamp())
+   AND NOT EXISTS(SELECT FROM v2_dispatch_check_target t WHERE t.kind='pool' AND t.host=c.host)`,
 		`SELECT host,'谁是卧底 #'||id FROM v2_dispatch_investigation_group WHERE active AND host<>''`,
 		`SELECT ordinary_host,'谁是卧底 #'||id||' 普通节点入口' FROM v2_dispatch_investigation_group WHERE active AND ordinary_address_group_id>0 AND ordinary_host<>''`,
 		`SELECT fixed_host,'节点地址组 #'||id FROM v2_node_address_group WHERE enabled=1 AND fixed_host<>''`,
@@ -313,13 +314,8 @@ func (s *DBService) ListDispatchPool(ctx context.Context) ([]DispatchPoolItem, e
 		items[i].Status, items[i].Available = classifyDispatchPool(items[i])
 	}
 	if active && len(items) > 0 {
-		// A live entry monitor can veto an otherwise healthy standby. Preserve
-		// the old online-only semantics strictly before cutover.
+		// Use the same all-probe check as automatic allocation after cutover.
 		pool, e := s.routeEndpointIndex(ctx, tx, now, true)
-		if e != nil {
-			return nil, e
-		}
-		current, e := s.routeEndpointIndex(ctx, tx, now, false)
 		if e != nil {
 			return nil, e
 		}
@@ -328,7 +324,7 @@ func (s *DBService) ListDispatchPool(ctx context.Context) ([]DispatchPoolItem, e
 			if !item.Available {
 				continue
 			}
-			_, status := standbyChecks(pool[item.IP], current[item.IP], item.Port)
+			_, status := standbyChecks(pool[item.IP], item.Port)
 			if status != "healthy" {
 				item.Available = false
 				item.Status = "checking"
@@ -389,6 +385,9 @@ func (s *DBService) SaveDispatchPool(ctx context.Context, items []DispatchPoolSa
 			return nil, err
 		}
 	}
+	if err := s.ensureNodeAddressSchema(ctx); err != nil {
+		return nil, err
+	}
 	if err := s.ensureDispatchMonitorSchema(ctx); err != nil {
 		return nil, err
 	}
@@ -399,6 +398,17 @@ func (s *DBService) SaveDispatchPool(ctx context.Context, items []DispatchPoolSa
 	defer tx.Rollback()
 	if _, err = tx.ExecContext(ctx, `SELECT pg_advisory_xact_lock(7642309023)`); err != nil {
 		return nil, err
+	}
+	active, err := routeLifecycleActive(ctx, tx)
+	if err != nil {
+		return nil, err
+	}
+	// Reconciliation can retire a monitor after the edit. As in the probe
+	// reporter, lock probes before updating a pool target or its bindings.
+	if active {
+		if err = lockPoolMonitorProbes(ctx, tx); err != nil {
+			return nil, err
+		}
 	}
 	ids := []int64{}
 	for _, x := range items {
@@ -428,6 +438,12 @@ func (s *DBService) SaveDispatchPool(ctx context.Context, items []DispatchPoolSa
 		}
 		ids = append(ids, id)
 	}
+	if active {
+		now, _ := addressClock()
+		if err = reconcileMigratedPool(ctx, tx, now); err != nil {
+			return nil, err
+		}
+	}
 	anyEnabled := false
 	for _, item := range items {
 		anyEnabled = anyEnabled || item.Enabled
@@ -437,7 +453,11 @@ func (s *DBService) SaveDispatchPool(ctx context.Context, items []DispatchPoolSa
 			return nil, err
 		}
 	}
-	return ids, tx.Commit()
+	if err = tx.Commit(); err != nil {
+		return nil, err
+	}
+	s.invalidateDispatchCatalog()
+	return ids, nil
 }
 
 func (s *DBService) RefreshDispatchPool(ctx context.Context, ids []int64) error {
@@ -555,7 +575,7 @@ func (s *DBService) deleteDispatchPool(ctx context.Context, ids []int64, onlyFau
 				continue
 			}
 			if active {
-				return DispatchPoolDeleteResult{}, fmt.Errorf("%w: %s 仍有配置引用或处于冷却期，请先处理占用", ErrDNSProbeInvalidRequest, x.IP)
+				return DispatchPoolDeleteResult{}, fmt.Errorf("%w: %s 仍有配置引用，请先处理占用", ErrDNSProbeInvalidRequest, x.IP)
 			}
 			return DispatchPoolDeleteResult{}, fmt.Errorf("%w: %s 有地址配置引用，请先停用备用池记录", ErrDNSProbeInvalidRequest, x.IP)
 		}

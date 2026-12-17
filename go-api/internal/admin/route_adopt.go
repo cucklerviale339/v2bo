@@ -168,6 +168,9 @@ func adoptRouteRoles(ctx context.Context, tx *sql.Tx, st RouteState, c RouteMigr
 		return r, errors.New("接续升级存在可见范围变化，未应用")
 	}
 	r.publishDirectGroups()
+	if err = reconcileMigratedPool(ctx, tx, st.At); err != nil {
+		return r, err
+	}
 	r.Applied = true
 	if _, err = tx.ExecContext(ctx, `UPDATE v2_entry_routing SET report=$1::jsonb WHERE id=1`, entryJSON(r)); err != nil {
 		r.Applied = false

@@ -179,9 +179,33 @@ func requireNoBusinessHold(ctx context.Context, tx *sql.Tx, userIDs string) erro
 }
 
 func coolEntry(ctx context.Context, tx *sql.Tx, host string) error {
+	// Legacy maintenance and restore still use the original ownership
+	// tables. Limit cleanup here to the host this operation just released.
+	host = routeHealthHost(host)
+	var pool bool
+	if err := tx.QueryRowContext(ctx, `SELECT EXISTS(SELECT FROM v2_dispatch_check_target WHERE kind='pool' AND host=$1)`, host).Scan(&pool); err != nil {
+		return err
+	}
+	if !pool {
+		return coolNonPoolEntry(ctx, tx, host)
+	}
+	refs, err := legacyPoolReferences(ctx, tx)
+	if err != nil || len(refs[host]) > 0 {
+		return err
+	}
+	at, _ := addressClock()
+	resources, err := scopedRouteResources(ctx, tx, at)
+	if err != nil || len(resources[host]) > 0 {
+		return err
+	}
+	return clearPoolEntryChecks(ctx, tx, []string{host})
+}
+
+func coolNonPoolEntry(ctx context.Context, tx *sql.Tx, host string) error {
 	now := time.Now().Unix()
 	_, err := tx.ExecContext(ctx, `INSERT INTO v2_entry_cooldown(host,released_at,until_at)
  SELECT $1::text,$2::bigint,$2::bigint+1800 WHERE NOT EXISTS(SELECT 1 FROM v2_dispatch_investigation_group WHERE active AND (host=$1 OR ordinary_host=$1 OR temporary_host=$1))
+ AND NOT EXISTS(SELECT FROM v2_dispatch_check_target WHERE kind='pool' AND host=$1)
  ON CONFLICT(host) DO UPDATE SET released_at=EXCLUDED.released_at,until_at=EXCLUDED.until_at`, host, now)
 	return err
 }
