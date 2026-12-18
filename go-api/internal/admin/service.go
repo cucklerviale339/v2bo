@@ -534,6 +534,7 @@ type DBService struct {
 	dnspodLegacyClientFactory func(apiToken string) dnspodAPI
 	dnsFailoverEvaluator      DNSFailoverEvaluationRequester
 	dnsFailoverNotifier       DNSFailoverNotifier
+	resumeProbeAlerts         bool
 	dnsFailoverAPI            dnspodAPI
 	dnsFailoverTickInterval   time.Duration
 	dnsFailoverCycle          func(context.Context) error
@@ -600,6 +601,22 @@ func (s *DBService) ensureDNSFailoverSchema(ctx context.Context) error {
 	}
 	if err := platformpostgres.EnsureDNSFailoverSchema(ctx, s.db); err != nil {
 		return fmt.Errorf("ensure DNS failover schema: %w", err)
+	}
+	// Finish durable alerts from a previous opt-in even when the operator
+	// turns off grouping at the next restart. New events follow the new setting.
+	if !dnsProbeQuietNotificationsEnabled() {
+		var outstanding bool
+		if err := s.db.QueryRowContext(ctx, `SELECT EXISTS(SELECT 1 FROM v2_dns_failover_event
+ WHERE event_type='all_probes_offline' AND (dedupe_key LIKE 'tg-probe:open:%' OR notify_next_attempt_at=9223372036854775807)
+ AND NOT (details::jsonb ? 'closed_at' OR details::jsonb ? 'episode_ended_at'))
+ OR EXISTS(SELECT 1 FROM v2_dns_probe_fleet_state WHERE id=1)`).Scan(&outstanding); err != nil {
+			if ctx.Err() != nil {
+				return ctx.Err()
+			}
+			s.logDNSFailoverWorkerError("check outstanding grouped alerts: %v", err)
+			outstanding = true
+		}
+		s.resumeProbeAlerts = outstanding
 	}
 	s.dnsFailoverSchemaOK = true
 	return nil

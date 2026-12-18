@@ -119,3 +119,25 @@ test('unrelated tabs do not poll; manual refresh remains available', async () =>
   assert.equal(r.state[0].length, 1);
   r.cleanup();
 });
+
+test('fleet separates shared exits, no heartbeat, disabled, stale and future timestamps', () => {
+  const { probeFleetSummary } = statusContext.exports;
+  const member = { enabled: true, public_ip:'192.0.2.1', last_heartbeat_at:1000, status_checked_at:1010, received_at_ms:1000 };
+  const summary = probeFleetSummary([member, member, { ...member, enabled:false }, { ...member, last_heartbeat_at:10 },
+    { ...member, last_heartbeat_at:null }, { ...member, last_heartbeat_at:1020 }, { ...member, public_ip:'' }], 1200);
+  assert.equal(summary.enabled, 6);
+  assert.equal(summary.online, 3);
+  assert.equal(summary.offline, 1);
+  assert.equal(summary.neverSeen, 1);
+  assert.equal(summary.clockError, 1);
+  assert.equal(summary.shared, 1);
+  assert.equal(summary.exits, 1);
+  assert.equal(summary.unknownExit, 1);
+  assert.equal(summary.severity, 'warning');
+  const stale = probeFleetSummary([member], 61000);
+  assert.equal(stale.stale,1);
+  assert.equal(stale.offline,0);
+  assert.equal(stale.severity,'warning');
+  assert.equal(probeFleetSummary([{ ...member, last_heartbeat_at:30 }], 1000).severity,'error');
+  assert.equal(probeFleetSummary([member, { ...member, public_ip:'192.0.2.2' }], 1000).severity,'success');
+});

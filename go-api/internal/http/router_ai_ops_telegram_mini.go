@@ -125,7 +125,7 @@ func handleAITelegramMini(w http.ResponseWriter, r *http.Request, bridgeBase aiT
 	// Explicit scope: no recursive Telegram binding/configuration, ordinary
 	// backend APIs or separate session creation through a Mini credential.
 	switch action {
-	case "config", "config/save", "sessions", "session", "session/stream", "session/access", "session/delete", "session/clear", "reset", "chat/stop", "servers", "server/save", "server/delete", "server/fingerprint", "knowledge", "knowledge/detail", "knowledge/save", "knowledge/delete":
+	case "config", "config/save", "sessions", "session", "session/stream", "session/access", "session/delete", "session/clear", "reset", "chat/stop", "servers", "server/save", "server/group", "server/delete", "server/fingerprint", "knowledge", "knowledge/detail", "knowledge/save", "knowledge/delete":
 		if r.Method == http.MethodPost {
 			err = bridge.RunMiniOperation(ctx, token, func(guarded context.Context) error {
 				handleAIOps(w, r.WithContext(guarded), miniSessionAdapter{bridge}, ai, action)
@@ -152,7 +152,7 @@ func handleAITelegramMini(w http.ResponseWriter, r *http.Request, bridgeBase aiT
 	status := http.StatusAccepted
 	if action == "chat/send" {
 		var req aiops.SendMessageRequest
-		if !decodeSupportJSON(w, r, &req) {
+		if !decodeAIOpsChatJSON(w, r, &req) {
 			return
 		}
 		if identity.IsAdmin != 1 && req.ReasoningEffort != "" && req.ReasoningEffort != "default" {

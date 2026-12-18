@@ -18,7 +18,7 @@ func TestDNSRetentionDrainsBatchesAndPreservesPendingEvents(t *testing.T) {
 	mock.ExpectExec(`(?s)WITH doomed AS.*FROM v2_dns_failover_log.*LIMIT \$2.*DELETE FROM v2_dns_failover_log`).WithArgs(sqlmock.AnyArg(), int64(5000)).WillReturnResult(sqlmock.NewResult(0, 5000))
 	mock.ExpectExec(`(?s)WITH doomed AS.*FROM v2_dns_failover_log.*LIMIT \$2.*DELETE FROM v2_dns_failover_log`).WithArgs(sqlmock.AnyArg(), int64(5000)).WillReturnResult(sqlmock.NewResult(0, 20))
 	mock.ExpectExec(`(?s)WITH doomed AS.*FROM v2_dns_probe_result_inbox.*LIMIT \$2.*DELETE FROM v2_dns_probe_result_inbox`).WithArgs(sqlmock.AnyArg(), int64(5000)).WillReturnResult(sqlmock.NewResult(0, 0))
-	mock.ExpectExec(`(?s)WITH doomed AS.*FROM v2_dns_failover_event WHERE notified_at IS NOT NULL AND created_at < \$1.*LIMIT \$2.*DELETE FROM v2_dns_failover_event`).WithArgs(sqlmock.AnyArg(), int64(5000)).WillReturnResult(sqlmock.NewResult(0, 1))
+	mock.ExpectExec(`(?s)WITH doomed AS.*FROM v2_dns_failover_event e.*e.created_at < \$1.*e.notified_at IS NOT NULL OR e.notify_next_attempt_at = 9223372036854775807.*tg-probe:open:.*g.active_incident_since.*LIMIT \$2.*DELETE FROM v2_dns_failover_event`).WithArgs(sqlmock.AnyArg(), int64(5000)).WillReturnResult(sqlmock.NewResult(0, 1))
 	if err := service.cleanupDNSFailoverRetention(context.Background()); err != nil {
 		t.Fatal(err)
 	}

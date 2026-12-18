@@ -1555,6 +1555,8 @@ func TestDNSFailoverWorkerInvalidReconcileTargetStaysPendingInsteadOfBeingAcked(
 	)
 	expectDNSFailoverProbes(mock, dnsFailoverWorkerProbeRow(4, now, 3))
 	expectDNSFailoverStates(mock, dnsFailoverWorkerStateRow(4, 10, 8, 0, "192.0.2.1"))
+	// Close a possible grouped outage left by the previous worker, if any.
+	mock.ExpectExec(`(?s)UPDATE v2_dns_failover_event SET.*episode_ended_at.*grouped_probe`).WithArgs(int64(8), now-60, sqlmock.AnyArg()).WillReturnResult(sqlmock.NewResult(0, 0))
 	expectDNSFailoverActiveIncidentSet(mock, 8, "config_error")
 	expectDNSFailoverEventInsertNullableTarget(mock, 8, nil, "config_error")
 	mock.ExpectExec(`(?s)UPDATE v2_dns_failover_eval_outbox SET attempts = \$2, next_attempt_at = \$3, last_error = \$4, updated_at = \$5 WHERE id = \$1 AND requested_at = \$6`).

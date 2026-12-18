@@ -5,6 +5,7 @@ import (
 	"database/sql"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"path"
 	"regexp"
 	"sort"
@@ -37,6 +38,9 @@ type PanelOperationError struct {
 	Code        string
 	Message     string
 	NotExecuted bool
+	// Retryable is set only by trusted in-process preflight classification.
+	// It must never be inferred from an upstream response body or status alone.
+	Retryable bool
 }
 
 func (e *PanelOperationError) Error() string {
@@ -110,7 +114,21 @@ func (s *Service) getPanelOperations() PanelOperations {
 var panelOperationName = regexp.MustCompile(`^[a-z][a-z0-9_]*(\.[a-z][a-z0-9_]*)+$`)
 
 const maxPanelResultBytes = 4 << 20
+const maxPanelParametersBytes = 24000
 const panelResultLifetime = 30 * time.Minute
+
+// This error carries only byte counts. Parameter contents may contain secrets
+// and must never be attached to validation diagnostics.
+type panelParametersTooLargeError struct {
+	Bytes int
+	Limit int
+}
+
+func (e *panelParametersTooLargeError) Error() string {
+	return fmt.Sprintf("后台操作parameters为%d字节，超过%d字节上限，未执行操作；请缩小参数并优先使用增量操作。入口监测分批添加或修改请用entry_monitors.upsert；entry_monitors.save是全量替换，不能分批提交。不要原样重试", e.Bytes, e.Limit)
+}
+
+func (e *panelParametersTooLargeError) Unwrap() error { return ErrValidation }
 
 func panelOperationPermitted(op PanelOperation) bool {
 	if !panelOperationName.MatchString(op.Name) || op.Path == "" || !strings.HasPrefix(op.Path, "/") || path.Clean(op.Path) != op.Path || strings.ContainsAny(op.Path, "%?#\\\x00") || strings.Contains(op.Path, ":") || strings.Contains(op.Path, "//") {
@@ -181,7 +199,10 @@ func panelAdminSession(ctx context.Context, q interface {
 }
 
 func normalizedPanelParameters(raw json.RawMessage) (json.RawMessage, error) {
-	if len(raw) == 0 || len(raw) > 24000 || !utf8.Valid(raw) {
+	if len(raw) > maxPanelParametersBytes {
+		return nil, &panelParametersTooLargeError{Bytes: len(raw), Limit: maxPanelParametersBytes}
+	}
+	if len(raw) == 0 || !utf8.Valid(raw) {
 		return nil, ErrValidation
 	}
 	var object map[string]json.RawMessage

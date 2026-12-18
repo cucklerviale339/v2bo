@@ -111,6 +111,7 @@ func TestPostgresAIUpgradeAndOperationalFlow(t *testing.T) {
 	var requests atomic.Int64
 	var writeMode atomic.Bool
 	var stallMode atomic.Bool
+	var inspectionCalls atomic.Int64
 	stalled := make(chan struct{}, 1)
 	relay := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		requests.Add(1)
@@ -126,11 +127,25 @@ func TestPostgresAIUpgradeAndOperationalFlow(t *testing.T) {
 			t.Error("business password sent to model")
 		}
 		hasTool := false
+		inspecting := false
 		for _, m := range req.Messages {
+			if m.Role == "user" && strings.HasPrefix(m.Content, "【只读巡检】") {
+				inspecting = true
+				hasTool = false
+			}
 			if m.Role == "user" && (m.Content == "读取入口" || m.Content == "关闭QA节点" || m.Content == "停止QA") {
+				inspecting = false
 				hasTool = false
 			}
 			hasTool = hasTool || m.Role == "tool"
+		}
+		if inspecting {
+			inspectionCalls.Add(1)
+			for _, tool := range req.Tools {
+				if !inspectionTool(tool.Function.Name) {
+					t.Error("inspection exposed", tool.Function.Name)
+				}
+			}
 		}
 		w.Header().Set("Content-Type", "text/event-stream")
 		if stallMode.Load() {
@@ -309,6 +324,28 @@ func TestPostgresAIUpgradeAndOperationalFlow(t *testing.T) {
 		t.Fatal("full access mutation missing")
 	}
 	exec(`UPDATE v2_server_vmess SET "show"=1 WHERE id=7`)
+	// A relay can emit tools absent from the request schema. Even in a full
+	// session, an inspection must not execute the deliberately injected mutation.
+	if _, err = s.SendMessage(ctx, 1, SendMessageRequest{SessionID: session.ID, Model: "fixture-model", Content: "【只读巡检】仅查看探针", RequestID: "upgrade-inspect-0001", AccessMode: "full", AccessVersion: &session.AccessVersion}); err != nil {
+		t.Fatal(err)
+	}
+	deadline = time.Now().Add(12 * time.Second)
+	for {
+		detail, e := s.GetSession(ctx, 1, session.ID)
+		if e != nil {
+			t.Fatal(e)
+		}
+		if detail.Session.Status != "running" {
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatal("inspection timed out")
+		}
+		time.Sleep(20 * time.Millisecond)
+	}
+	if e := db.QueryRow(`SELECT "show" FROM v2_server_vmess WHERE id=7`).Scan(&show); e != nil || show != 1 || inspectionCalls.Load() != 2 {
+		t.Fatal("inspection scope", e, show, inspectionCalls.Load())
+	}
 	stallMode.Store(true)
 	_, err = s.SendMessage(ctx, 1, SendMessageRequest{SessionID: session.ID, Model: "fixture-model", Content: "停止QA", RequestID: "upgrade-stop-0001", AccessMode: "full", AccessVersion: &session.AccessVersion})
 	if err != nil {
@@ -336,7 +373,12 @@ func TestPostgresAIUpgradeAndOperationalFlow(t *testing.T) {
 		}
 		time.Sleep(20 * time.Millisecond)
 	}
-	for _, name := range []string{"monitor_run", "entry_probe_run", "propose_entry_split", "sql"} {
+	before = snapshot()
+	t.Run("probe_approval_report_and_timeout", func(t *testing.T) { exerciseAIProbes(t, db, s, panel) })
+	if !reflect.DeepEqual(before, snapshot()) {
+		t.Fatal("Probe checks changed legacy subscription data")
+	}
+	for _, name := range []string{"monitor_run", "propose_entry_split", "sql"} {
 		if toolCapabilityAllowed(name) {
 			t.Fatal("unsupported tool exposed", name)
 		}

@@ -531,7 +531,7 @@ func sensitivePanelKey(key string) bool {
 		return false
 	}
 	normalized := strings.ReplaceAll(key, "_", "")
-	for _, piece := range []string{"password", "secret", "privatekey", "apikey", "credential", "authdata", "accesstoken", "refreshtoken", "clientkey", "installcommand", "accesskey", "serverkey", "encryptionkey"} {
+	for _, piece := range []string{"password", "secret", "tokenplaintext", "tokenhash", "privatekey", "apikey", "credential", "authdata", "accesstoken", "refreshtoken", "clientkey", "installcommand", "accesskey", "serverkey", "encryptionkey"} {
 		if strings.Contains(normalized, piece) {
 			return true
 		}

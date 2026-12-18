@@ -100,6 +100,7 @@ func TestInitializeDNSFailoverSchemaEagerlyMarksServiceReady(t *testing.T) {
 
 func expectAdminDNSFailoverSchema(mock sqlmock.Sqlmock) {
 	for _, table := range []string{
+		"v2_dns_probe_fleet_state",
 		"v2_dns_probe",
 		"v2_dns_failover_group",
 		"v2_dns_failover_target",
@@ -224,6 +225,9 @@ func expectAdminDNSFailoverSchema(mock sqlmock.Sqlmock) {
 			WillReturnResult(sqlmock.NewResult(0, 0))
 	}
 
+	if !dnsProbeQuietNotificationsEnabled() {
+		mock.ExpectQuery(`(?s)SELECT EXISTS.*FROM v2_dns_failover_event.*tg-probe:open:`).WillReturnRows(sqlmock.NewRows([]string{"exists"}).AddRow(false))
+	}
 }
 
 func TestDecideDNSFailover(t *testing.T) {

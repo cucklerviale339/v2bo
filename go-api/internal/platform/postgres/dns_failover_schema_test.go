@@ -101,6 +101,7 @@ func TestEnsureDNSFailoverSchemaCreatesTablesAndIndexesIdempotently(t *testing.T
 
 func expectDNSFailoverSchema(mock sqlmock.Sqlmock) {
 	for _, pattern := range []string{
+		`(?s)CREATE TABLE IF NOT EXISTS v2_dns_probe_fleet_state.*PRIMARY KEY.*announced BOOLEAN NOT NULL.*retry_at BIGINT`,
 		`CREATE TABLE IF NOT EXISTS v2_dns_probe`,
 		`(?s)CREATE TABLE IF NOT EXISTS v2_dns_failover_group.*last_evaluated_at BIGINT DEFAULT NULL.*active_incident_type varchar\(32\) NOT NULL DEFAULT ''.*active_incident_since BIGINT DEFAULT NULL.*active_dns_incident_type varchar\(32\) NOT NULL DEFAULT ''.*active_dns_incident_since BIGINT DEFAULT NULL`,
 		`CREATE TABLE IF NOT EXISTS v2_dns_failover_target`,

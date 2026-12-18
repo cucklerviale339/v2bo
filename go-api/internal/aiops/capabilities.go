@@ -24,6 +24,8 @@ type toolCapability struct {
 // handler alone cannot grant a new domain. SSH remains the authority of its
 // configured remote account, not a filesystem sandbox enforced by this catalog.
 var toolCapabilities = map[string]toolCapability{
+	"propose_server_group":     {domainServers, "server_group_set"},
+	"ssh_intakes_list":         {domainServers, ""},
 	"knowledge_search":         {domainKnowledge, ""},
 	"knowledge_get":            {domainKnowledge, ""},
 	"knowledge_save":           {domainKnowledge, ""},
@@ -44,6 +46,13 @@ var toolCapabilities = map[string]toolCapability{
 	"node_detail":              {domainNodes, ""},
 	"propose_node_change":      {domainNodes, "node_change"},
 	"propose_node_update":      {domainNodes, "node_update"},
+	"host_references":          {domainEntries, ""},
+	"entry_coverage":           {domainEntries, ""},
+	"entry_probe_targets":      {domainEntries, ""},
+	"probes_list":              {domainEntries, ""},
+	"entry_health_detail":      {domainEntries, ""},
+	"entry_probe_result":       {domainEntries, ""},
+	"entry_probe_run":          {domainEntries, "entry_probe_run"},
 	"entry_health":             {domainEntries, ""},
 	"backup_ips_list":          {domainEntries, ""},
 	"tickets_list":             {domainTickets, ""},
@@ -60,14 +69,16 @@ var toolCapabilities = map[string]toolCapability{
 }
 
 var actionCapabilities = map[string]capabilityDomain{
-	"panel_operation": domainPanelOperations,
-	"user_update":     domainUsers,
-	"node_change":     domainNodes,
-	"node_update":     domainNodes,
-	"ticket_update":   domainTickets,
-	"ticket_settings": domainTickets,
-	"ssh_command":     domainServers,
-	"server_register": domainServers,
+	"entry_probe_run":  domainEntries,
+	"server_group_set": domainServers,
+	"panel_operation":  domainPanelOperations,
+	"user_update":      domainUsers,
+	"node_change":      domainNodes,
+	"node_update":      domainNodes,
+	"ticket_update":    domainTickets,
+	"ticket_settings":  domainTickets,
+	"ssh_command":      domainServers,
+	"server_register":  domainServers,
 }
 
 func capabilityDomainAllowed(domain capabilityDomain) bool {

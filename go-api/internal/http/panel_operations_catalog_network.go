@@ -84,7 +84,7 @@ func panelNetworkOperations() []aiops.PanelOperation {
 	add("dns_failover.settings", "dns_failover", "读取探针API地址设置", "GET", df+"/settings", false, false, panelSchema{})
 	add("dns_failover.save_settings", "dns_failover", "修改探针连接面板的API地址", "PUT", df+"/settings", true, false, poFields("dns_probe_api_url"), "dns_probe_api_url")
 	add("dns_failover.probes", "dns_failover", "列出探针，凭据不回显", "GET", df+"/probes", false, false, panelSchema{})
-	add("dns_failover.create_probe", "dns_failover", "登记探针；结果包含本次新探针的secret和install_command，可继续在指定SSH服务器安装；仅在明确部署需求时创建，普通探针列表不回显凭据", "POST", df+"/probes", true, false, poFields("name"), "name")
+	add("dns_failover.create_probe", "dns_failover", "仅明确要求时登记探针。安装命令由管理员在探针管理页获取，AI 不接收安装凭据", "POST", df+"/probes", true, false, poFields("name"), "name")
 	add("dns_failover.delete_probe", "dns_failover", "删除探针", "DELETE", df+"/probes/{id}", true, false, panelSchema{"id": poID()}, "id")
 	add("dns_failover.enable_probe", "dns_failover", "启停探针", "PATCH", df+"/probes/{id}/enabled", true, false, poFields("id:i enabled:b"), "id", "enabled")
 	add("dns_failover.revoke_probe", "dns_failover", "撤销探针可用状态", "PATCH", df+"/probes/{id}/revoke", true, false, panelSchema{"id": poID()}, "id")

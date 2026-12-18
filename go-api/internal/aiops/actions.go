@@ -36,9 +36,13 @@ func hashOperation(raw string) string {
 }
 func scanAction(row interface{ Scan(...any) error }) (Action, error) {
 	var a Action
-	err := row.Scan(&a.ID, &a.SessionID, &a.ActorID, &a.ApprovedBy, &a.RejectedBy, &a.ToolCallID, &a.Kind, &a.TargetID, &a.TargetType, &a.ServerLabel, &a.Payload, &a.Reason, &a.Status, &a.ExpiresAt, &a.ClaimedAt, &a.CompletedAt, &a.Output, &a.Error, &a.CreatedAt, &a.UpdatedAt, &a.ApprovalMode, &a.AuthorizationTurnID, &a.ExitCode)
+	var setupRaw []byte
+	err := row.Scan(&a.ID, &a.SessionID, &a.ActorID, &a.ApprovedBy, &a.RejectedBy, &a.ToolCallID, &a.Kind, &a.TargetID, &a.TargetType, &a.ServerLabel, &a.Payload, &a.Reason, &a.Status, &a.ExpiresAt, &a.ClaimedAt, &a.CompletedAt, &a.Output, &a.Error, &a.CreatedAt, &a.UpdatedAt, &a.ApprovalMode, &a.AuthorizationTurnID, &a.ExitCode, &setupRaw)
 	if errors.Is(err, sql.ErrNoRows) {
 		err = ErrNotFound
+	}
+	if err == nil && a.Kind == "ssh_command" && a.Status == "failed" && a.ExitCode == nil {
+		a.SSHSetupFailure = decodeSSHSetupFailure(setupRaw)
 	}
 	return a, err
 }
@@ -138,7 +142,12 @@ func (s *Service) proposeAction(ctx context.Context, actorID, sessionID int64, c
 	if err = tx.QueryRowContext(ctx, `SELECT COUNT(*) FROM v2_ai_action WHERE session_id=$1 AND status='pending' AND expires_at>$2`, sessionID, time.Now().Unix()).Scan(&pending); err != nil {
 		return empty, err
 	}
-	if pending >= 20 {
+	pendingLimit := 20
+	if spec.Kind == "server_register" {
+		// At most one bounded paste worth of independent registration cards.
+		pendingLimit = maxSSHIntakeBatchSize
+	}
+	if pending >= pendingLimit {
 		return empty, ErrBusy
 	}
 	payload, snapshot, label, err := s.captureActionTarget(ctx, tx, spec)
@@ -183,6 +192,10 @@ func (s *Service) captureActionTarget(ctx context.Context, tx *sql.Tx, spec acti
 		return s.capturePanelOperation(ctx, tx, spec)
 	case "server_register":
 		return s.captureServerRegisterAction(ctx, tx, spec)
+	case "entry_probe_run":
+		return s.captureProbeAction(ctx, tx, spec)
+	case "server_group_set":
+		return captureServerGroupAction(ctx, tx, spec)
 	case "user_update":
 		return s.captureUserAction(ctx, tx, spec)
 	case "ticket_update", "ticket_settings":
@@ -285,7 +298,7 @@ func requireActionSessionTx(ctx context.Context, tx *sql.Tx, sessionID int64) er
 func (s *Service) changeAction(ctx context.Context, actorID, sessionID, id int64, approve bool) (Action, error) {
 	return s.changeActionAuthorized(ctx, actorID, sessionID, id, approve, 0)
 }
-func (s *Service) changeActionAuthorized(ctx context.Context, actorID, sessionID, id int64, approve bool, autoTurnID int64) (Action, error) {
+func (s *Service) changeActionAuthorizedOnce(ctx context.Context, actorID, sessionID, id int64, approve bool, autoTurnID int64) (Action, error) {
 	var empty Action
 	if id <= 0 || sessionID <= 0 {
 		return empty, ErrValidation
@@ -308,6 +321,9 @@ func (s *Service) changeActionAuthorized(ctx context.Context, actorID, sessionID
 		return empty, err
 	}
 	if err = requireActionSessionTx(ctx, tx, sessionID); err != nil {
+		if errors.Is(err, ErrBusy) {
+			return empty, &actionApprovalLockBusy{}
+		}
 		return empty, err
 	}
 	a, err := scanAction(tx.QueryRowContext(ctx, `SELECT `+actionColumns+` FROM v2_ai_action WHERE id=$1 AND session_id=$2 FOR UPDATE`, id, sessionID))
@@ -384,11 +400,15 @@ func (s *Service) changeActionAuthorized(ctx context.Context, actorID, sessionID
 			return empty, err
 		}
 	}
-	if a.Kind == "server_register" || a.Kind == "node_change" || a.Kind == "node_update" || a.Kind == "user_update" || a.Kind == "ticket_update" {
+	if a.Kind == "entry_probe_run" || a.Kind == "server_register" || a.Kind == "server_group_set" || a.Kind == "node_change" || a.Kind == "node_update" || a.Kind == "user_update" || a.Kind == "ticket_update" {
 		a.ApprovedBy = actorID
 		output := panelActionOutput(approvalMode)
 		if a.Kind == "server_register" {
 			output, err = s.applyServerRegisterAction(ctx, tx, a)
+		} else if a.Kind == "server_group_set" {
+			output, err = applyServerGroupAction(ctx, tx, a)
+		} else if a.Kind == "entry_probe_run" {
+			output, err = s.applyProbeAction(ctx, tx, a)
 		} else {
 			err = applyPanelAction(ctx, tx, a)
 		}
@@ -508,24 +528,24 @@ func applyPanelAction(ctx context.Context, tx *sql.Tx, a Action) error {
 func (s *Service) executeAction(ctx context.Context, cancel context.CancelFunc, a Action, snapshot string) {
 	defer func() { cancel(); s.mu.Lock(); delete(s.workers, -a.ID); s.mu.Unlock(); s.wg.Done() }()
 	if !actionCapabilityAllowed(a.Kind) {
-		finishCtx, finishCancel := context.WithTimeout(context.Background(), 5*time.Second)
-		defer finishCancel()
-		_, _ = s.db.ExecContext(finishCtx, `UPDATE v2_ai_action SET status='failed',error='AI 无此业务操作权限，未执行操作',completed_at=$2,updated_at=$2 WHERE id=$1 AND status='running'`, a.ID, time.Now().Unix())
+		_ = s.persistActionCompletion(a, "failed", "", "AI 无此业务操作权限，未执行操作", nil)
 		return
 	}
 	go s.watchAction(ctx, cancel, a.ID)
 	status, output, problem := "failed", "", "操作执行失败，可能已部分执行；请人工检查"
 	var exitCode *int
-	if s.requireOperator(ctx, a.ApprovedBy) != nil || s.requireSessionAccess(ctx, a.ApprovedBy, a.SessionID) != nil {
-		finishCtx, finishCancel := context.WithTimeout(context.Background(), 5*time.Second)
-		defer finishCancel()
-		_, _ = s.db.ExecContext(finishCtx, `UPDATE v2_ai_action SET status='failed',error='运维权限已变化，未执行操作',completed_at=$2,updated_at=$2 WHERE id=$1 AND status='running'`, a.ID, time.Now().Unix())
+	var setupFailure *SSHSetupFailure
+	if retryStateRead(ctx, func(check context.Context) error {
+		if err := s.requireOperator(check, a.ApprovedBy); err != nil {
+			return err
+		}
+		return s.requireSessionAccess(check, a.ApprovedBy, a.SessionID)
+	}) != nil {
+		_ = s.persistActionCompletion(a, "failed", "", "运维权限已变化，未执行操作", nil)
 		return
 	}
 	if a.ApprovalMode == "full_access" && s.requireFullAccess(ctx, a.ApprovedBy, a.SessionID, a.AuthorizationTurnID) != nil {
-		finishCtx, finishCancel := context.WithTimeout(context.Background(), 5*time.Second)
-		defer finishCancel()
-		_, _ = s.db.ExecContext(finishCtx, `UPDATE v2_ai_action SET status='failed',error='完全访问授权已撤回，未执行操作',completed_at=$2,updated_at=$2 WHERE id=$1 AND status='running'`, a.ID, time.Now().Unix())
+		_ = s.persistActionCompletion(a, "failed", "", "完全访问授权已撤回，未执行操作", nil)
 		return
 	}
 
@@ -569,9 +589,12 @@ func (s *Service) executeAction(ctx context.Context, cancel context.CancelFunc, 
 					}
 				}
 				if err == nil {
-					result := s.runSSHWithProgress(ctx, v, p.Command, func(output string) { s.persistSSHProgress(ctx, a.ID, output) })
+					result := s.runSSHWithGuard(ctx, v, p.Command, func(output string) { s.persistSSHProgress(ctx, a.ID, output) }, func(checkCtx context.Context) error {
+						return s.requireSSHActionActive(checkCtx, a)
+					})
 					output = result.Output
 					exitCode = result.ExitCode
+					setupFailure = result.SetupFailure
 					if result.Err == nil {
 						status = "succeeded"
 						problem = ""
@@ -588,7 +611,5 @@ func (s *Service) executeAction(ctx context.Context, cancel context.CancelFunc, 
 		}
 	}
 	// UPDATE only: session reset/deletion cannot be undone by a late completion.
-	finishCtx, finishCancel := context.WithTimeout(context.Background(), 5*time.Second)
-	defer finishCancel()
-	_, _ = s.db.ExecContext(finishCtx, `UPDATE v2_ai_action SET status=$2,output=$3,error=$4,completed_at=$5,updated_at=$5,exit_code=$6 WHERE id=$1 AND status='running'`, a.ID, status, output, problem, time.Now().Unix(), exitCode)
+	_ = s.persistActionCompletion(a, status, output, problem, exitCode, setupFailure)
 }

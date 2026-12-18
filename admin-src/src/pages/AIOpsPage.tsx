@@ -1,46 +1,27 @@
 import React, { useCallback, useEffect, useRef, useState } from 'react';
-import { Alert, Button, Card, Checkbox, Descriptions, Drawer, Form, Grid, Input, InputNumber, Modal, Select, Space, Spin, Switch, Tabs, Tag, Typography, message } from 'antd';
-import { BookOutlined, CloudServerOutlined, DeleteOutlined, HistoryOutlined, MessageOutlined, PlusOutlined, ReloadOutlined, SendOutlined, SettingOutlined, SlidersOutlined, StopOutlined } from '@ant-design/icons';
+import { Alert, Button, Card, Checkbox, Drawer, Form, Grid, Input, InputNumber, Modal, Select, Space, Switch, Tabs, Tag, Typography, message } from 'antd';
+import { BookOutlined, CloudServerOutlined, DeleteOutlined, HistoryOutlined, MessageOutlined, PlusOutlined, ReloadOutlined, SettingOutlined, SlidersOutlined, StopOutlined } from '@ant-design/icons';
 import { apiGet, apiJsonPost, getAdminUserInfo } from '../lib/api';
-import { AI_DEFAULT_MODELS, AI_DEFAULT_ACCESS_MODE, AI_DEFAULT_FAILOVER_TIMEOUT, AI_REASONING_OPTIONS, aiFallbackRelayForms, aiPrepareFallbackRelays, aiReasoningDefaults, aiReasoningDefaultLabel, aiSessionReasoning, aiAccessMode, aiCanReadSession, aiOwnsFullAccess, aiMergeSessionAccess, aiActionStatus, aiApplyDraft, aiCanApprove, aiConversationTurns, aiFingerprintMatches, aiLatestTurn, aiToolResultName, aiMergeSnapshot, aiParseModels, aiRequestID, aiSessionBusy, aiShouldSendKey, aiVisibleDraft, type AIAccessMode, type AIReasoningChoice, type AIAction, type AIConfig, type AIDraft, type AIFingerprint, type AIServer, type AISession, type AISessionDetail } from './aiOpsModel';
+import { AI_DEFAULT_MODELS, AI_DEFAULT_ACCESS_MODE, AI_DEFAULT_FAILOVER_TIMEOUT, AI_REASONING_OPTIONS, aiFallbackRelayForms, aiPrepareFallbackRelays, aiModelEndpointForms, aiPrepareModelEndpoints, aiNormalizeEndpointURL, aiModelReady, aiReasoningDefaults, aiReasoningDefaultLabel, aiSessionReasoning, aiAccessMode, aiCanReadSession, aiOwnsFullAccess, aiMergeSessionAccess, aiActionStatus, aiApplyDraft, aiCanApprove, aiFingerprintMatches, aiMergeSnapshot, aiParseModels, aiRequestID, aiSessionBusy, aiVisibleDraft, type AIAccessMode, type AIReasoningChoice, type AIAction, type AIConfig, type AIDraft, type AIFingerprint, type AIServer, type AISession, type AISessionDetail } from './aiOpsModel';
 import { aiReadSessionStream } from './aiOpsStream';
 import { aiReadMiniSession, aiWriteMiniSession, aiClearMiniSession, aiPickMiniSession } from './aiOpsMiniSession';
-import AIOpsMarkdown from './AIOpsMarkdown';
-import AIOpsActionSummary, { aiActionNames } from './AIOpsActionSummary';
+import AIOpsTranscript, { ActionDetails, aiDisplayTime as time } from './AIOpsTranscript';
+import AIOpsComposer, { type AIOpsComposerHandle, type AIOpsSendOptions } from './AIOpsComposer';
 import AIOpsRelaySettings from './AIOpsRelaySettings';
+import AIOpsModelEndpointSettings from './AIOpsModelEndpointSettings';
 import AIOpsKnowledge from './AIOpsKnowledge';
 import AIOpsTelegram from './AIOpsTelegram';
 import AIOpsServersPanel from './AIOpsServersPanel';
-import { aiServerConnection } from './aiOpsServerIdentity';
 import { watchAIChatScroll } from './aiOpsChatScroll';
+import { aiMergeSessionList } from './aiOpsModel';
+import { AI_CHAT_SIZE_ERROR, aiMessageTooLarge } from './aiOpsModel';
 import './AIOpsPage.css';
 
 const { Text, Paragraph } = Typography;
 const initialConfig: AIConfig = { enabled: false, base_url: '', models: AI_DEFAULT_MODELS, has_api_key: false };
-const time = (value: number) => value ? new Date(value * 1000).toLocaleString('zh-CN', { hour12: false }) : '—';
-const statusLabels: Record<string, string> = { idle: '就绪', running: '处理中', pending: '待确认', succeeded: '已执行', completed: '已完成', failed: '失败', unknown: '结果待核对', rejected: '已拒绝', expired: '已过期', interrupted: '已中断', stopped: '已停止' };
-const statusColor = (status: string) => ['succeeded', 'completed'].includes(status) ? 'success' : ['running', 'pending'].includes(status) ? 'processing' : ['failed', 'unknown', 'interrupted'].includes(status) ? 'error' : 'default';
-const pretty = (value: unknown) => JSON.stringify(value ?? {}, null, 2);
 const responseList = (response: any): any[] => Array.isArray(response?.data) ? response.data : [];
 type Confirmation = { kind: 'delete' | 'clear' | 'reset' | 'server-delete'; session?: AISession; server?: AIServer };
 type Review = { action: AIAction; decision: 'approve' | 'reject' };
-
-function ActionDetails({ action }: { action: AIAction }) {
-  const payload = action.payload || {};
-  const command = typeof payload.command === 'string' ? payload.command : '';
-  return <Space className="ai-ops-action-details" direction="vertical" size="small" style={{ width: '100%' }}>
-    <Descriptions size="small" column={1}>
-      <Descriptions.Item label="操作">{aiActionNames[action.kind] || action.kind} · #{action.id}</Descriptions.Item>
-      {action.server_label && <Descriptions.Item label="操作对象">{action.server_label}</Descriptions.Item>}
-      {action.kind === 'ssh_command' && payload.host != null && <Descriptions.Item label="连接身份"><Text code>{aiServerConnection({ username: String(payload.username || ''), host: String(payload.host), port: Number(payload.port || 22) })}</Text></Descriptions.Item>}
-      {action.kind !== 'server_register' && payload.host_key_sha256 != null && <Descriptions.Item label="固定主机指纹"><Text code>{String(payload.host_key_sha256)}</Text></Descriptions.Item>}
-      <Descriptions.Item label="原因">{action.reason || '—'}</Descriptions.Item>
-      <Descriptions.Item label="有效至">{time(action.expires_at)}</Descriptions.Item>
-    </Descriptions>
-    <AIOpsActionSummary action={action} />
-    {action.kind !== 'server_register' && (command ? <><Text strong>{action.approval_mode === 'full_access' ? '完整执行命令' : '完整命令（逐次确认后执行）'}</Text><pre className="ai-ops-pre ai-ops-command">{command}</pre></> : <><Text strong>{action.kind === 'panel_operation' ? '操作参数（敏感值已隐藏）' : '完整变更参数 / 前后快照'}</Text><pre className="ai-ops-pre">{pretty(action.kind === 'panel_operation' ? payload.parameters_preview : payload)}</pre></>)}
-  </Space>;
-}
 
 export default function AIOpsPage({ miniApp = false }: { miniApp?: boolean } = {}) {
   const [tab, setTab] = useState('chat');
@@ -66,7 +47,9 @@ export default function AIOpsPage({ miniApp = false }: { miniApp?: boolean } = {
   const actorID = Number(actor.id || 0);
   const isAdmin = Number(actor.is_admin) === 1;
   const reasoningChoice: AIReasoningChoice = isAdmin ? reasoningEffort : 'default';
-  const [draft, setDraft] = useState('');
+  const draft = useRef('');
+  const composer = useRef<AIOpsComposerHandle | null>(null);
+  const setDraft = useCallback((value: string) => { draft.current = value; composer.current?.setValue(value); }, []);
   const [loaded, setLoaded] = useState(false);
   const [loading, setLoading] = useState(false);
   const [busy, setBusy] = useState('');
@@ -100,8 +83,6 @@ export default function AIOpsPage({ miniApp = false }: { miniApp?: boolean } = {
     messageViewport.current = pane;
     if (pane) chatScroll.current?.refresh();
   }, []);
-  const composing = useRef(false);
-  const compositionEndedAt = useRef(0);
   useEffect(() => { if (!compact) setHistoryOpen(false); }, [compact]);
   useEffect(() => {
     if (!miniApp) return;
@@ -134,7 +115,7 @@ export default function AIOpsPage({ miniApp = false }: { miniApp?: boolean } = {
     if (miniApp) aiWriteMiniSession(actorID, value.session.id);
     if (!reasoningEdited.current) setReasoningEffort(aiSessionReasoning(value.session));
     setDetail((previous) => aiMergeSnapshot(previous, { ...value, turns: value.turns || [], actions: value.actions || [] }));
-    setSessions((items) => items.map((item) => item.id === value.session.id ? aiMergeSessionAccess(item, value.session) : item));
+    setSessions((items) => aiMergeSessionList(items, value.session));
   };
 
   const fail = (e: any, fallback: string) => { if (alive.current && !e?.errorFields) message.error(e?.message || fallback); };
@@ -173,7 +154,8 @@ export default function AIOpsPage({ miniApp = false }: { miniApp?: boolean } = {
   const applyConfig = (next: AIConfig) => {
     if (!next || !Array.isArray(next.models)) throw new Error('AI 配置数据格式不正确');
     setConfig(next);
-    if (isAdmin) configForm.setFieldsValue({ ...next, reasoning_efforts: aiReasoningDefaults(next.models, next.reasoning_efforts), models_text: next.models.join('\n'), api_key: '', clear_api_key: false, failover_enabled: !!next.failover_enabled, failover_timeout_seconds: next.failover_timeout_seconds ?? AI_DEFAULT_FAILOVER_TIMEOUT, fallback_relays: aiFallbackRelayForms(next.fallback_relays) });
+    if (isAdmin) configForm.setFieldsValue({ ...next, reasoning_efforts: aiReasoningDefaults(next.models, next.reasoning_efforts), models_text: next.models.join('\n'), api_key: '', clear_api_key: false, fallback_models: next.fallback_models || [], failover_enabled: !!next.failover_enabled, failover_timeout_seconds: next.failover_timeout_seconds ?? AI_DEFAULT_FAILOVER_TIMEOUT, fallback_relays: aiFallbackRelayForms(next.fallback_relays) });
+    if (isAdmin) configForm.setFieldValue('model_endpoint_forms', aiModelEndpointForms(next.models, next.model_endpoints));
     setModel((current) => next.models.includes(current) ? current : next.models[0] || AI_DEFAULT_MODELS[0]);
   };
   const load = async (refreshConfig = true) => {
@@ -216,15 +198,30 @@ export default function AIOpsPage({ miniApp = false }: { miniApp?: boolean } = {
   useEffect(() => {
     if (actorID <= 0) return;
     alive.current = true; void load();
-    const tick = window.setInterval(() => setNow(Date.now()), 1000);
     const timer = window.setInterval(async () => {
       if (!selectedRef.current || streamActive.current || pollRunning.current || document.visibilityState === 'hidden') return;
       pollRunning.current = true;
       try { await loadDetail(selectedRef.current); } catch { /* Keep the last snapshot; explicit refresh shows errors. */ }
       finally { pollRunning.current = false; }
     }, 5000);
-    return () => { alive.current = false; detailSequence.current += 1; serverListSequence.current += 1; fingerprintSequence.current += 1; window.clearInterval(tick); window.clearInterval(timer); };
+    return () => { alive.current = false; detailSequence.current += 1; serverListSequence.current += 1; fingerprintSequence.current += 1; window.clearInterval(timer); };
   }, [actorID, isAdmin]);
+  useEffect(() => {
+    // No countdown is shown for completed conversations. Avoid rebuilding a
+    // long mobile transcript every second while the operator is typing. Still
+    // refresh stale clocks when an already-expired approval is loaded/opened.
+    const pending = [...(detail?.actions || []), ...(review ? [review.action] : [])].filter((action) => action.status === 'pending');
+    if (!pending.length) return;
+    const current = Date.now();
+    setNow(current);
+    if (!pending.some((action) => action.expires_at * 1000 > current)) return;
+    const tick = window.setInterval(() => {
+      const current = Date.now();
+      setNow(current);
+      if (!pending.some((action) => action.expires_at * 1000 > current)) window.clearInterval(tick);
+    }, 1000);
+    return () => window.clearInterval(tick);
+  }, [detail?.actions, review?.action]);
   useEffect(() => {
     if (!detail || detail.session.id !== selectedRef.current) return;
     const completed = detail.actions.filter((action) => action.kind === 'server_register' && action.status === 'succeeded' && action.session_id === detail.session.id && !refreshedRegistrations.current.has(`${action.session_id}:${action.id}`));
@@ -292,6 +289,8 @@ export default function AIOpsPage({ miniApp = false }: { miniApp?: boolean } = {
     // the reader has not scrolled up. Hidden tabs have no active controller.
     chatScroll.current?.refresh();
   }, [tab, selectedID, detail?.messages, detail?.actions, visibleDraft?.draft_content]);
+  const reviewAction = useCallback((action: AIAction, decision: 'approve' | 'reject') => { setConfirmedOutput(false); setReview({ action, decision }); }, []);
+  const refreshTranscriptLayout = useCallback(() => { chatScroll.current?.refresh(); }, []);
   const selectSession = (session: AISession, fetchDetail = true) => {
     if (!aiCanReadSession(session, actorID, isAdmin)) return;
     miniResumeDone.current = true;
@@ -336,9 +335,10 @@ export default function AIOpsPage({ miniApp = false }: { miniApp?: boolean } = {
     } catch (e) { fail(e, '停止请求失败，请刷新核对执行状态'); }
     finally { finish(); }
   };
-  const send = async (contentOverride?: string) => {
-    const content = contentOverride ?? draft;
-    if (!content.trim() || !config.enabled || !config.has_api_key || (selectedRef.current > 0 && !detail) || aiSessionBusy(detail) || foreignFullAccess || !begin('send')) return;
+  const send = async (contentOverride?: string, { preserveDraft = false }: AIOpsSendOptions = {}) => {
+    const content = contentOverride ?? draft.current;
+    if (aiMessageTooLarge(content)) { message.error(AI_CHAT_SIZE_ERROR); return; }
+    if (!content.trim() || !aiModelReady(config, model) || (selectedRef.current > 0 && !detail) || aiSessionBusy(detail) || foreignFullAccess || !begin('send')) return;
     followOutput.current = true;
     const originalID = selectedRef.current;
     const selection = selectionSequence.current;
@@ -351,7 +351,7 @@ export default function AIOpsPage({ miniApp = false }: { miniApp?: boolean } = {
       const session = response?.data?.session as AISession;
       if (!session?.id) throw new Error('发送状态未确认，请刷新后重试同一消息');
       setSendRetry(null);
-      if (selectedRef.current === originalID && selectionSequence.current === selection) { reasoningEdited.current = false; setReasoningEffort(aiSessionReasoning(session)); selectedRef.current = session.id; setSelectedID(session.id); setDraft(''); setTab('chat'); await loadDetail(session.id); }
+      if (selectedRef.current === originalID && selectionSequence.current === selection) { reasoningEdited.current = false; setReasoningEffort(aiSessionReasoning(session)); selectedRef.current = session.id; setSelectedID(session.id); if (!preserveDraft && draft.current === content) setDraft(''); setTab('chat'); await loadDetail(session.id); }
       await loadLists();
     } catch (e) { fail(e, '发送失败，可刷新后重试同一消息'); }
     finally { finish(); }
@@ -360,10 +360,15 @@ export default function AIOpsPage({ miniApp = false }: { miniApp?: boolean } = {
     if (!isAdmin || !begin('config')) return;
     try {
       const values = await configForm.validateFields();
-      if (config.has_api_key && String(values.base_url || '').trim() !== config.base_url && !values.api_key && !values.clear_api_key) throw new Error('修改中转地址后必须重新输入 API Key 或明确清除旧 Key，不能自动沿用');
+      const baseURL = aiNormalizeEndpointURL(String(values.base_url || ''));
+      const defaultKey = String(values.api_key || '').trim();
+      if (defaultKey && values.clear_api_key) throw new Error('默认中转：清除 Key 和填写新 Key 不能同时使用');
+      if (config.has_api_key && baseURL !== aiNormalizeEndpointURL(config.base_url || '') && !defaultKey && !values.clear_api_key) throw new Error('修改默认中转地址后必须重新输入 API Key 或明确清除旧 Key，不能自动沿用');
       const models = aiParseModels(values.models_text || '');
+      const modelEndpoints = aiPrepareModelEndpoints(values.model_endpoint_forms, config.model_endpoints, models, !!values.enabled);
+      if (values.enabled && models.some((id) => !Object.prototype.hasOwnProperty.call(modelEndpoints, id)) && (!baseURL || (!defaultKey && (!config.has_api_key || values.clear_api_key)))) throw new Error('使用默认中转的模型需要填写默认 Base URL 和 API Key；也可为每个模型分别配置独立中转');
       const fallbackRelays = aiPrepareFallbackRelays(values.fallback_relays, config.fallback_relays, models);
-      const response = await apiJsonPost('/ai-ops/config/save', { enabled: !!values.enabled, base_url: String(values.base_url || '').trim(), models, reasoning_efforts: aiReasoningDefaults(models, values.reasoning_efforts), api_key: values.api_key || '', clear_api_key: !!values.clear_api_key, failover_enabled: !!values.failover_enabled, failover_timeout_seconds: values.failover_timeout_seconds ?? AI_DEFAULT_FAILOVER_TIMEOUT, fallback_relays: fallbackRelays });
+      const response = await apiJsonPost('/ai-ops/config/save', { enabled: !!values.enabled, base_url: baseURL, models, model_endpoints: modelEndpoints, reasoning_efforts: aiReasoningDefaults(models, values.reasoning_efforts), api_key: defaultKey, clear_api_key: !!values.clear_api_key, failover_enabled: !!values.failover_enabled, failover_timeout_seconds: values.failover_timeout_seconds ?? AI_DEFAULT_FAILOVER_TIMEOUT, fallback_relays: fallbackRelays, fallback_models: values.fallback_models || [] });
       if (!alive.current) return;
       configForm.setFieldsValue({ api_key: '', clear_api_key: false, fallback_relays: fallbackRelays.map((relay) => ({ ...relay, api_key: '', clear_api_key: false })) });
       applyConfig(response?.data as AIConfig);
@@ -373,7 +378,7 @@ export default function AIOpsPage({ miniApp = false }: { miniApp?: boolean } = {
   };
   const openServer = (server: AIServer | null) => {
     fingerprintSequence.current += 1; setFingerprintLoading(false); setFingerprint(null); setEditing(server); serverForm.resetFields();
-    serverForm.setFieldsValue({ name: server?.name || '', host: server?.host || '', port: server?.port || 22, username: server?.username || 'root', host_key_sha256: server?.host_key_sha256 || '', enabled: server?.enabled ?? true, password: '', private_key: '', key_passphrase: '', clear_password: false, clear_private_key: false, clear_key_passphrase: false });
+    serverForm.setFieldsValue({ name: server?.name || '', group: server?.group || '', host: server?.host || '', port: server?.port || 22, username: server?.username || 'root', host_key_sha256: server?.host_key_sha256 || '', enabled: server?.enabled ?? true, password: '', private_key: '', key_passphrase: '', clear_password: false, clear_private_key: false, clear_key_passphrase: false });
     setServerOpen(true);
   };
   const closeServer = () => { if (busy) return; fingerprintSequence.current += 1; setFingerprintLoading(false); setFingerprint(null); setServerOpen(false); serverForm.resetFields(); setEditing(null); };
@@ -395,11 +400,22 @@ export default function AIOpsPage({ miniApp = false }: { miniApp?: boolean } = {
       const values = await serverForm.validateFields();
       const identityChanged = editing && (editing.host !== String(values.host).trim() || editing.port !== Number(values.port) || editing.username !== String(values.username).trim() || editing.host_key_sha256 !== String(values.host_key_sha256).trim());
       if (identityChanged && !values.password && !values.private_key) throw new Error('连接身份已变更，请重新输入密码或私钥；旧凭据不会沿用');
-      await apiJsonPost('/ai-ops/server/save', { id: editing?.id || 0, version: editing?.version || 0, ...values, host: String(values.host).trim(), username: String(values.username).trim(), port: Number(values.port), enabled: !!values.enabled });
+      await apiJsonPost('/ai-ops/server/save', { id: editing?.id || 0, version: editing?.version || 0, ...values, group: String(values.group || '').trim(), host: String(values.host).trim(), username: String(values.username).trim(), port: Number(values.port), enabled: !!values.enabled });
       if (!alive.current) return;
       fingerprintSequence.current += 1; setServerOpen(false); setFingerprint(null); serverForm.resetFields(); setEditing(null); message.success('服务器已保存'); await loadLists();
     } catch (e) { fail(e, '保存服务器失败'); }
     finally { finish(); }
+  };
+  const setServerGroup = async (server: AIServer, group: string) => {
+    if (!begin('server-group')) throw new Error('请等待当前操作完成');
+    try {
+      const response = await apiJsonPost('/ai-ops/server/group', { id: server.id, version: server.version, group });
+      if (!alive.current) return;
+      const saved = response?.data as AIServer | undefined;
+      if (!saved || saved.id !== server.id || saved.group !== group || saved.version <= server.version) throw new Error('服务器已保存，但回执不完整；请刷新列表核对，不要重复提交');
+      setServers((items) => items.map((item) => item.id === saved.id ? saved : item));
+      void loadServers().catch((e) => fail(e, '刷新服务器分组失败'));
+    } finally { finish(); }
   };
   const approve = async () => {
     if (!review || !begin('review')) return;
@@ -430,10 +446,8 @@ export default function AIOpsPage({ miniApp = false }: { miniApp?: boolean } = {
   };
   const checkServer = (server: AIServer) => { newSession(); setDraft(`请检查已登记服务器 #${server.id}（${server.name}）的状态，仅使用固定只读诊断，不执行其他命令。`); };
   const deployServer = (server: AIServer) => { newSession(); setDraft(`我要在已登记服务器 #${server.id}（${server.name}，${server.host}）上部署或调整节点／中转服务。先检查系统、现有服务和端口，再按我补充的安装脚本与目标配置生成完整非交互命令，按本会话选择的权限模式执行。安装任务请设置足够的执行时间，完成后检查服务与连通性。\n\n部署需求：`); };
-  const conversationTurns = aiConversationTurns(detail);
-  const latestTurn = aiLatestTurn(detail?.turns || []);
-  const unavailable = !config.enabled || !config.has_api_key;
-  const sessionHistory = <div className="ai-ops-session-history">
+  const unavailable = !aiModelReady(config, model);
+  const sessionHistory = (!compact || historyOpen) && <div className="ai-ops-session-history">
     <Space wrap><Button ref={historyNewButton} icon={<PlusOutlined />} onClick={() => { newSession(); setHistoryOpen(false); }}>新对话</Button>{isAdmin && <Button danger type="text" disabled={!sessions.length || !!busy} onClick={() => setConfirmation({ kind: 'clear' })}>清空全部会话</Button>}</Space>
     <Paragraph type="secondary">{isAdmin ? '全部操作人的会话' : '我的会话'} · 最近 200 个</Paragraph>
     <div className="ai-ops-session-list">{sessions.map((session) => <div className={`ai-ops-session ${selectedID === session.id ? 'is-active' : ''}`} key={session.id}><button onClick={() => { selectSession(session); setHistoryOpen(false); }}><strong>{session.source === 'telegram' && <Tag color="blue">TG</Tag>}{session.title || `会话 #${session.id}`}</strong><span>{session.model}</span><span>{time(session.updated_at)} · 操作人 #{session.created_by} {session.status === 'running' ? '· 处理中' : ''}</span></button>{isAdmin && <Button type="text" danger aria-label={`删除会话 ${session.id}`} icon={<DeleteOutlined />} disabled={!!busy} onClick={() => setConfirmation({ kind: 'delete', session })} />}</div>)}</div>
@@ -451,57 +465,9 @@ export default function AIOpsPage({ miniApp = false }: { miniApp?: boolean } = {
       </div>
       {foreignFullAccess && <div className="ai-ops-access-owner"><Text type="secondary">操作人 #{detail?.session.full_access_by || '未知'} 的授权不可沿用；请切换权限或由你启用。</Text><Button size="small" disabled={!!busy || aiSessionBusy(detail)} onClick={() => void changeAccess('full')}>由我启用完全访问</Button></div>}
       <div className="ai-ops-messages" ref={mountMessageViewport} onScroll={() => chatScroll.current?.onScroll()}>
-        {!detail && !selectedID && <div className="ai-ops-empty"><MessageOutlined /><h3>告诉 AI 需要处理什么</h3><p>例如：查询实际入口及下发 ID 范围、调整节点地址规则、修改节点连接端口，或在已登记服务器上执行运维任务。</p></div>}
-        {selectedID > 0 && !detail && <Spin />}
-        {detail?.messages_truncated && <Text type="secondary">当前显示最近 400 条消息，较早记录仍保留；AI 会自动整理发送给模型的上下文。</Text>}
-        {conversationTurns.map((group) => {
-          const processCount = group.messages.reduce((count, item) => count + (item.tool_calls?.length || 0) + (item.role === 'user' || item.role === 'assistant' ? 0 : 1), group.actions.length);
-          const pendingActions = group.actions.filter((action) => aiActionStatus(action, now) === 'pending');
-          const processState = pendingActions.length ? 'pending' : group.turn?.status === 'running' || group.actions.some((action) => action.status === 'running') ? 'running' : group.turn?.error || group.actions.some((action) => ['failed', 'unknown', 'interrupted'].includes(action.status)) ? 'failed' : '';
-          const process = processCount > 0 ? <details className="ai-ops-process" key="process">
-              <summary>
-                <span>处理过程 · {processCount} 项</span>
-                {processState && <span className={`ai-ops-process-status is-${processState}`}>{processState === 'failed' ? '有异常' : statusLabels[processState]}</span>}
-                {pendingActions.map((action) => <button key={action.id} type="button" className="ai-ops-process-review" aria-label={`审核操作 #${action.id}`} disabled={!!busy || aiSessionBusy(detail) || !aiCanApprove(action, config.enabled, now)} onClick={(event) => { event.preventDefault(); event.stopPropagation(); setConfirmedOutput(false); setReview({ action, decision: 'approve' }); }}>审核操作{pendingActions.length > 1 ? ` #${action.id}` : ''}</button>)}
-              </summary>
-              <div className="ai-ops-process-content">
-                {group.messages.map((item, index) => {
-                  const toolName = aiToolResultName(group.messages, index);
-                  return <React.Fragment key={item.id}>
-                    {item.tool_calls?.map((call) => <section key={call.id} className="ai-ops-process-item ai-ops-tool-call"><div className="ai-ops-process-item-head"><Text strong>工具调用 · {call.function.name}</Text><Text type="secondary">{time(item.created_at)}</Text></div><pre className="ai-ops-pre">{call.function.arguments}</pre></section>)}
-                    {item.role !== 'user' && item.role !== 'assistant' && <section className="ai-ops-process-item ai-ops-tool-result"><div className="ai-ops-process-item-head"><Text strong>{item.role === 'tool' ? `工具结果${toolName ? ` · ${toolName}` : ''}` : '系统详情'}</Text><Text type="secondary">{time(item.created_at)}</Text></div><pre className="ai-ops-pre">{item.content}</pre></section>}
-                  </React.Fragment>;
-                })}
-                {group.actions.map((action) => { const state = aiActionStatus(action, now); return <section key={action.id} className="ai-ops-process-item ai-ops-action">
-                  <div className="ai-ops-process-item-head"><Text strong>{action.approval_mode === 'full_access' ? '执行记录' : '操作确认'} #{action.id}</Text><Tag color={statusColor(state)}>{statusLabels[state] || state}</Tag>{(action.approved_by ?? 0) > 0 && <Text type="secondary">{action.approval_mode === 'full_access' ? '完全访问授权：' : '人工批准：'}操作人 #{action.approved_by}</Text>}{(action.rejected_by ?? 0) > 0 && <Text type="secondary">人工拒绝：操作人 #{action.rejected_by}</Text>}</div>
-                  <ActionDetails action={action} />
-                  {action.output && <><Text strong>执行输出（会进入模型上下文）</Text><pre className="ai-ops-pre">{action.output}</pre></>}
-                  {action.error && <Alert type="error" showIcon message={action.error} />}
-                  {state === 'pending' && <Space wrap><Button type="primary" disabled={!!busy || aiSessionBusy(detail) || !aiCanApprove(action, config.enabled, now)} onClick={() => { setConfirmedOutput(false); setReview({ action, decision: 'approve' }); }}>审核执行</Button><Button danger disabled={!!busy} onClick={() => { setConfirmedOutput(false); setReview({ action, decision: 'reject' }); }}>拒绝</Button><Text type="secondary">尚未执行，审核时会展开完整操作。</Text></Space>}
-                  {state === 'running' && action.kind === 'ssh_command' && <Text type="secondary">SSH 正在执行，最长 {Number(action.payload.timeout_seconds || 120)} 秒；执行输出会实时更新。</Text>}
-                </section>; })}
-              </div>
-            </details> : null;
-          const content: React.ReactNode[] = [];
-          let processAdded = false;
-          for (const item of group.messages) {
-            if (!processAdded && item.role !== 'user') { if (process) content.push(process); processAdded = true; }
-            if ((item.role === 'user' || item.role === 'assistant') && item.content.trim()) content.push(<article key={item.id} className={`ai-ops-message ai-ops-message-${item.role}`}><div className="ai-ops-message-meta"><span>{item.role === 'user' ? '操作人' : 'AI'}</span>{miniApp ? <time title={time(item.created_at)} dateTime={item.created_at ? new Date(item.created_at * 1000).toISOString() : undefined}>{item.created_at ? new Date(item.created_at * 1000).toLocaleTimeString('zh-CN', { hour12: false, hour: '2-digit', minute: '2-digit' }) : '—'}</time> : <time>{time(item.created_at)}</time>}</div>{item.role === 'assistant' ? <AIOpsMarkdown content={item.content} /> : <pre className="ai-ops-text">{item.content}</pre>}</article>);
-          }
-          if (!processAdded && process) content.push(process);
-          if (visibleDraft?.id === group.turnID) content.push(<article key="draft" className="ai-ops-message ai-ops-message-assistant ai-ops-live-draft" aria-label="AI 实时回复"><div className="ai-ops-message-meta">AI · 正在回复</div><AIOpsMarkdown content={visibleDraft.draft_content || ''} /><span className="ai-ops-stream-cursor" aria-hidden="true" /></article>);
-          return <section className="ai-ops-turn" key={group.key} data-turn-id={group.turnID}>{content}</section>;
-        })}
-        {latestTurn?.error && <Alert type="error" showIcon message={`本轮${statusLabels[latestTurn.status] || latestTurn.status}`} description={latestTurn.error} />}
-        {aiSessionBusy(detail) && <Space><Spin size="small" /><Text type="secondary">{streamConnected ? '实时接收中…' : '正在处理，自动同步中…'} 可切换会话，不影响后台处理。</Text></Space>}
+        <AIOpsTranscript detail={detail} selectedID={selectedID} miniApp={miniApp} busy={!!busy} enabled={config.enabled} now={now} streamConnected={streamConnected} onReview={reviewAction} onLayout={refreshTranscriptLayout} />
       </div>
-      {miniApp ? <div className="ai-ops-composer mini-ops-composer"><div className="mini-ops-composer-row"><Input.TextArea aria-label="运维消息" value={draft} onChange={(e) => setDraft(e.target.value)} onCompositionStart={() => { composing.current = true; }} onCompositionEnd={() => { composing.current = false; compositionEndedAt.current = Date.now(); }} onKeyDown={(event) => {
-        if (!aiShouldSendKey({ key: event.key, shiftKey: event.shiftKey, ctrlKey: event.ctrlKey, altKey: event.altKey, metaKey: event.metaKey, repeat: event.repeat, isComposing: event.nativeEvent.isComposing, keyCode: event.keyCode }, composing.current || Date.now() - compositionEndedAt.current < 50)) return;
-        event.preventDefault(); void send();
-      }} placeholder={aiSessionBusy(detail) ? 'AI 正在处理…' : '发送消息…'} autoSize={{ minRows: 1, maxRows: 4 }} maxLength={12000} disabled={!loaded || busy === 'send' || aiSessionBusy(detail)} />{aiSessionBusy(detail) ? <Button className="mini-ops-send-button is-stop" shape="circle" type="primary" danger aria-label="停止当前任务" icon={<StopOutlined />} loading={busy === 'stop'} disabled={!!busy && busy !== 'stop'} onClick={() => void stop()} /> : <Button className="mini-ops-send-button" shape="circle" type="primary" aria-label="发送消息" icon={<SendOutlined />} loading={busy === 'send'} disabled={!draft.trim() || unavailable || !!busy || foreignFullAccess || (selectedID > 0 && !detail)} onClick={() => void send()} />}</div>{unavailable && <Text className="mini-ops-composer-notice" type="secondary">{isAdmin ? '请在设置中启用 AI 并保存 API Key' : '请联系管理员启用 AI 运维'}</Text>}</div> : <div className="ai-ops-composer"><Input.TextArea aria-label="运维消息" value={draft} onChange={(e) => setDraft(e.target.value)} onCompositionStart={() => { composing.current = true; }} onCompositionEnd={() => { composing.current = false; compositionEndedAt.current = Date.now(); }} onKeyDown={(event) => {
-        if (!aiShouldSendKey({ key: event.key, shiftKey: event.shiftKey, ctrlKey: event.ctrlKey, altKey: event.altKey, metaKey: event.metaKey, repeat: event.repeat, isComposing: event.nativeEvent.isComposing, keyCode: event.keyCode }, composing.current || Date.now() - compositionEndedAt.current < 50)) return;
-        event.preventDefault(); void send();
-      }} placeholder={compact ? '描述问题或操作需求…' : '描述问题或操作需求；Enter 发送，Shift+Enter 换行'} autoSize={{ minRows: compact ? 2 : 3, maxRows: compact ? 4 : 8 }} maxLength={12000} disabled={busy === 'send' || aiSessionBusy(detail)} /><div className="ai-ops-composer-actions"><div className="ai-ops-send-controls"><Button type="primary" icon={<SendOutlined />} loading={busy === 'send'} disabled={!draft.trim() || unavailable || !!busy || aiSessionBusy(detail) || foreignFullAccess || (selectedID > 0 && !detail)} onClick={() => void send()}>发送</Button>{aiSessionBusy(detail) && <Button danger icon={<StopOutlined />} loading={busy === 'stop'} disabled={!!busy && busy !== 'stop'} onClick={() => void stop()}>停止</Button>}</div><Text className="ai-ops-composer-hint" type="secondary">{unavailable ? isAdmin ? '请先在设置中启用 AI 并保存中转 API Key。' : '请联系管理员启用 AI 运维。' : compact ? 'Enter 发送 · Shift+Enter 换行' : 'Enter 发送 · Shift+Enter 换行 · 工具详情默认折叠'}</Text></div></div>}
+      <AIOpsComposer ref={composer} draftRef={draft} miniApp={miniApp} compact={compact} loaded={loaded} busy={busy} sessionBusy={aiSessionBusy(detail)} unavailable={unavailable} sendBlocked={foreignFullAccess || (selectedID > 0 && !detail)} isAdmin={isAdmin} onSend={(content, options) => void send(content, options)} onStop={() => void stop()} />
     </section>
     <Drawer title="历史会话" aria-label="历史会话" placement={miniApp ? 'bottom' : 'left'} rootClassName={miniApp ? 'mini-ops-history-drawer' : 'ai-ops-history-drawer'} width="min(360px, 90vw)" height={miniApp ? '80%' : undefined} open={compact && historyOpen} onClose={() => setHistoryOpen(false)} destroyOnHidden>{compact && sessionHistory}</Drawer>
     <Drawer title="对话设置" aria-label="对话设置" placement={compact ? 'bottom' : 'right'} rootClassName={miniApp ? 'mini-ops-settings-drawer' : 'ai-ops-settings-drawer'} width={360} height={compact ? 'auto' : undefined} open={settingsOpen} onClose={() => setSettingsOpen(false)} destroyOnHidden>
@@ -516,19 +482,20 @@ export default function AIOpsPage({ miniApp = false }: { miniApp?: boolean } = {
       </Space>
     </Drawer>
   </div>;
-  const serverPanel = <div className="ai-ops-server-panel"><Alert type="info" showIcon message="服务器凭据仅保存到后端，不发给模型" description="可通过聊天粘贴连接资料，也可在此表单登记。表单需填写已核对的 SSH 主机指纹；聊天未提供指纹时，会记录首次连接指纹，后续连接必须匹配。逐次确认模式下，每条服务器命令和部署操作均须批准；在对话窗口选择完全访问后，AI 可按当前任务连续执行。" /><AIOpsServersPanel servers={servers} compact={compact} busy={!!busy} unavailable={unavailable} onEdit={openServer} onCheck={checkServer} onDeploy={deployServer} onDelete={(server) => setConfirmation({ kind: 'server-delete', server })} onRefresh={() => { void loadServers().catch((e) => fail(e, '读取服务器列表失败')); }} /></div>;
+  const serverPanel = <div className="ai-ops-server-panel"><Alert type="info" showIcon message="支持在聊天中批量粘贴 SSH 资料，凭据由后端加密保存" description="每次最多 50 台，可粘贴多段文字、表格或 JSON，无需逐台填表。后台在本地解析并加密暂存，识别失败时整批退回。模型只接收脱敏资料和登记编号。表单需填写已核对的 SSH 主机指纹；聊天未提供指纹时，记录首次连接指纹并在后续连接中核对。操作仍按会话的逐次确认或完全访问模式执行。" /><AIOpsServersPanel servers={servers} compact={compact} busy={!!busy} unavailable={unavailable} onEdit={openServer} onSetGroup={setServerGroup} onCheck={checkServer} onDeploy={deployServer} onDelete={(server) => setConfirmation({ kind: 'server-delete', server })} onRefresh={() => { void loadServers().catch((e) => fail(e, '读取服务器列表失败')); }} /></div>;
   const settings = isAdmin ? <Space direction="vertical" size="middle" style={{ width: '100%' }}><Card title="模型中转设置" size="small"><Form form={configForm} layout="vertical" disabled={!!busy} onFinish={saveConfig}>
     <Form.Item name="enabled" label="启用 AI 运维" valuePropName="checked"><Switch /></Form.Item>
-    <Form.Item name="base_url" label="中转 Base URL" dependencies={['enabled']} rules={[({ getFieldValue }) => ({ required: !!getFieldValue('enabled'), whitespace: !!getFieldValue('enabled'), message: '请输入中转 Base URL' })]} extra="使用兼容 OpenAI Chat Completions 的 API 基址。修改中转地址后必须重新输入 API Key 或明确清除旧 Key，不会自动沿用旧凭据。"><Input placeholder="https://relay.example.com/v1" autoComplete="off" /></Form.Item>
-    <Form.Item name="api_key" label={`API Key · ${config.has_api_key ? '已保存（留空保持不变）' : '未配置'}`} extra="保存后不会回显。不要放在 URL 中或写进聊天。"><Input.Password autoComplete="new-password" placeholder={config.has_api_key ? '留空保留已有 API Key' : '输入 API Key'} /></Form.Item>
-    <Form.Item name="clear_api_key" valuePropName="checked"><Checkbox>清除已有 API Key</Checkbox></Form.Item>
+    <Form.Item name="base_url" label="默认中转 Base URL" extra="未配置独立中转的模型使用此地址；所有模型均独立配置时可留空。使用兼容 OpenAI Chat Completions 的基址，修改地址需重新输入 Key 或明确清除旧 Key。"><Input placeholder="https://relay.example.com/v1" autoComplete="off" /></Form.Item>
+    <Form.Item name="api_key" label={`默认 API Key · ${config.has_api_key ? '已保存（留空保持不变）' : '未配置'}`} extra="保存后不会回显。不要放在 URL 中或写进聊天。"><Input.Password autoComplete="new-password" placeholder={config.has_api_key ? '留空保留已有 API Key' : '输入 API Key'} /></Form.Item>
+    <Form.Item name="clear_api_key" valuePropName="checked"><Checkbox>清除默认中转已有 API Key</Checkbox></Form.Item>
     <Form.Item name="models_text" label="模型 ID（每行一个）" rules={[{ validator: (_, value) => aiParseModels(value || '').length ? Promise.resolve() : Promise.reject(new Error('至少填写一个模型 ID')) }]} extra="默认提供四个模型 ID；可以按中转支持的实际 ID 修改，不会自动替换模型。"><Input.TextArea rows={4} /></Form.Item>
+    <AIOpsModelEndpointSettings config={config} form={configForm} models={aiParseModels(configuredModelsText ?? config.models.join('\n'))} />
     <div className="ai-ops-reasoning-settings"><Text strong>各模型默认推理强度</Text><Paragraph type="secondary">具体等级取决于中转站和模型支持情况；不支持时请选择“中转默认”，请求中不传推理参数。</Paragraph><div className="ai-ops-reasoning-grid">{aiParseModels(configuredModelsText ?? config.models.join('\n')).map((id) => <Form.Item key={id} name={['reasoning_efforts', id]} label={id} initialValue="auto"><Select aria-label={`${id} 默认推理强度`} options={AI_REASONING_OPTIONS} /></Form.Item>)}</div></div>
     <AIOpsRelaySettings config={config} form={configForm} models={aiParseModels(configuredModelsText ?? config.models.join('\n'))} busy={!!busy} />
     <Button type="primary" htmlType="submit" loading={busy === 'config'}>保存设置</Button>
-  </Form></Card><Card title="数据清理" size="small"><Paragraph>清空会话只删除聊天、消息及相关操作记录，保留中转配置、服务器凭据和共享知识。重置全部 AI 数据会同时清除上述全部数据并停止进行中的 AI 任务；已经在远程服务器启动的命令不能保证撤回或回滚。有远程操作正在执行时，删除、清空和重置会被拒绝，需等操作完成或进入“结果待核对”状态后再处理。</Paragraph><Space wrap><Button danger disabled={!!busy} onClick={() => setConfirmation({ kind: 'clear' })}>清空全部会话</Button><Button danger type="primary" disabled={!!busy} onClick={() => { setResetText(''); setConfirmation({ kind: 'reset' }); }}>重置全部 AI 数据</Button></Space></Card></Space> : null;
+  </Form></Card><Card title="数据清理" size="small"><Paragraph>清空会话只删除聊天、消息及相关操作记录，保留中转配置、服务器凭据和共享知识。重置全部 AI 数据会同时清除上述全部数据并停止进行中的 AI 任务；已经在远程服务器启动的命令不能保证撤销或回滚。有远程操作正在执行时，删除、清空和重置会被拒绝，需等操作完成或进入“结果待核对”状态后再处理。</Paragraph><Space wrap><Button danger disabled={!!busy} onClick={() => setConfirmation({ kind: 'clear' })}>清空全部会话</Button><Button danger type="primary" disabled={!!busy} onClick={() => { setResetText(''); setConfirmation({ kind: 'reset' }); }}>重置全部 AI 数据</Button></Space></Card></Space> : null;
   const titles = { delete: '删除当前会话', clear: '清空全部会话', reset: '重置全部 AI 数据', 'server-delete': '删除服务器配置' };
-  const pageStatus = <Space wrap><Tag color={config.enabled && config.has_api_key ? 'success' : 'default'}>{!loaded ? '加载中' : config.enabled ? config.has_api_key ? '已启用' : '缺少 API Key' : '未启用'}</Tag><Button icon={<ReloadOutlined />} loading={loading} disabled={!!busy} onClick={() => void load()}>刷新</Button></Space>;
+  const pageStatus = <Space wrap><Tag color={!unavailable ? 'success' : 'default'}>{!loaded ? '加载中' : config.enabled ? !unavailable ? '已启用' : '当前模型中转未就绪' : '未启用'}</Tag><Button icon={<ReloadOutlined />} loading={loading} disabled={!!busy} onClick={() => void load()}>刷新</Button></Space>;
   const miniNavigation = [
     { key: 'chat', label: '聊天', icon: <MessageOutlined /> },
     { key: 'servers', label: '服务器', icon: <CloudServerOutlined /> },
@@ -541,17 +508,20 @@ export default function AIOpsPage({ miniApp = false }: { miniApp?: boolean } = {
       <Alert type="warning" showIcon message="凭据与连接身份绑定" description="修改地址、端口、用户名或主机指纹后，必须重新输入密码或私钥；旧的密码、私钥和口令都不会沿用。" style={{ marginBottom: 16 }} />
       <Form form={serverForm} layout="vertical" disabled={!!busy} onValuesChange={(changed) => { if ('host' in changed || 'port' in changed) { fingerprintSequence.current += 1; setFingerprint(null); setFingerprintLoading(false); } }}>
         <Form.Item name="name" label="名称" rules={[{ required: true, whitespace: true }]}><Input maxLength={100} /></Form.Item>
+        <Form.Item name="group" label="分组（可选）" extra="新建服务器时可直接指定分组；已有服务器可使用列表中的“分组”操作移出分组。"><Input maxLength={100} placeholder="例如：香港线路" /></Form.Item>
         <div className="ai-ops-server-form-grid"><Form.Item className="ai-ops-server-form-host" name="host" label="服务器地址" rules={[{ required: true, whitespace: true }]}><Input placeholder="IP 或主机名，不带协议" /></Form.Item><Form.Item name="port" label="SSH 端口" rules={[{ required: true }]}><InputNumber min={1} max={65535} precision={0} /></Form.Item><Form.Item name="username" label="用户名" rules={[{ required: true, whitespace: true }]}><Input autoComplete="off" /></Form.Item></div>
         <Form.Item name="host_key_sha256" label="已核对的 SSH 主机指纹" rules={[{ required: true, whitespace: true, message: '请核对并填写主机指纹' }]} extra="建议通过服务器控制台或可信渠道核对。获取指纹不会自动填入或修改这里。"><Input placeholder="SHA256:..." /></Form.Item>
         <Button loading={fingerprintLoading} disabled={!!busy} onClick={() => void probeFingerprint()}>获取主机指纹（仅观察）</Button>
         {fingerprint && <Alert style={{ marginTop: 12, marginBottom: 12 }} type="warning" showIcon message="观察到的指纹，不代表已可信" description={<><div>{fingerprint.host}:{fingerprint.port} · {fingerprint.key_type}</div><Text code copyable={{ text: fingerprint.fingerprint }}>{fingerprint.fingerprint}</Text><div>请独立核对后，手动复制到上方指纹字段；与旧值不同不要直接覆盖。</div></>} />}
         <Form.Item name="password" label={`SSH 密码${editing?.has_password ? '（已保存，留空保留）' : ''}`}><Input.Password autoComplete="new-password" /></Form.Item><Form.Item name="clear_password" valuePropName="checked"><Checkbox>清除已存密码</Checkbox></Form.Item>
-        <Form.Item name="private_key" label={`SSH 私钥${editing?.has_private_key ? '（已保存，留空保留）' : ''}`}><Input.TextArea rows={4} autoComplete="off" placeholder="可用私钥代替密码；不要填入聊天" /></Form.Item><Form.Item name="clear_private_key" valuePropName="checked"><Checkbox>清除已存私钥</Checkbox></Form.Item>
+        <Form.Item name="private_key" label={`SSH 私钥${editing?.has_private_key ? '（已保存，留空保留）' : ''}`}><Input.TextArea rows={4} autoComplete="off" placeholder="粘贴完整私钥（含 BEGIN / END 行），也支持在聊天中批量登记" /></Form.Item><Form.Item name="clear_private_key" valuePropName="checked"><Checkbox>清除已存私钥</Checkbox></Form.Item>
         <Form.Item name="key_passphrase" label={`私钥口令${editing?.has_key_passphrase ? '（已保存，留空保留）' : ''}`}><Input.Password autoComplete="new-password" /></Form.Item><Form.Item name="clear_key_passphrase" valuePropName="checked"><Checkbox>清除已存私钥口令</Checkbox></Form.Item><Form.Item name="enabled" label="启用" valuePropName="checked"><Switch /></Form.Item>
       </Form>
     </Modal>
-    <Modal rootClassName="ai-ops-modal" title={review?.decision === 'approve' ? '审核并执行操作' : '拒绝操作'} open={!!review} onCancel={() => { if (!busy) { setReview(null); setConfirmedOutput(false); } }} onOk={approve} confirmLoading={busy === 'review'} okText={review?.decision === 'approve' ? '确认执行以上操作' : '确认拒绝'} okButtonProps={{ danger: review?.decision === 'approve', disabled: !review || aiActionStatus(review.action, now) !== 'pending' || (review.decision === 'approve' && (!confirmedOutput || !aiCanApprove(review.action, config.enabled, now))) }} cancelButtonProps={{ disabled: !!busy }} closable={!busy} maskClosable={!busy} destroyOnHidden width={820}>
-      {review && <Space direction="vertical" size="middle" style={{ width: '100%' }}><Alert type="warning" showIcon message="只批准这一次操作，不授予后续命令自动执行权限" description="请完整核对目标、命令和配置变化；输出会进入对话并发往中转模型，确认无密钥或私人数据。已经启动的远程命令不保证能撤销、终止或回滚。" /><ActionDetails action={review.action} />{review.decision === 'approve' && <Checkbox checked={confirmedOutput} onChange={(e) => setConfirmedOutput(e.target.checked)}>我已核对操作对象、完整修改内容及影响范围，确认执行本次操作</Checkbox>}</Space>}
+    <Modal rootClassName="ai-ops-modal" title={review?.decision === 'approve' ? '审核并执行操作' : '拒绝操作'} open={!!review} onCancel={() => { if (!busy) { setReview(null); setConfirmedOutput(false); } }} onOk={approve} confirmLoading={busy === 'review'} okText={review?.decision === 'approve' ? review.action.kind === 'entry_probe_run' ? '提交复测' : '确认执行以上操作' : '确认拒绝'} okButtonProps={{ danger: review?.decision === 'approve' && review.action.kind !== 'entry_probe_run', disabled: !review || aiActionStatus(review.action, now) !== 'pending' || (review.decision === 'approve' && (!confirmedOutput || !aiCanApprove(review.action, config.enabled, now))) }} cancelButtonProps={{ disabled: !!busy }} closable={!busy} maskClosable={!busy} destroyOnHidden width={820}>
+      {review && <Space direction="vertical" size="middle" style={{ width: '100%' }}>{review.action.kind === 'entry_probe_run' ?
+        <Alert className="ai-ops-probe-notice" type="info" showIcon message="单次复测不影响订阅或自动切换" description="只使用已绑定的探针。地址和检测结果可能发给本会话使用的模型。" /> :
+        <Alert type="warning" showIcon message="只批准这一次操作，不授予后续命令自动执行权限" description="请完整核对目标、命令和配置变化；输出会进入对话并发往中转模型，确认无密钥或私人数据。已经启动的远程命令不保证能撤销、终止或回滚。" />}<ActionDetails action={review.action} />{review.decision === 'approve' && <Checkbox checked={confirmedOutput} onChange={(e) => setConfirmedOutput(e.target.checked)}>{review.action.kind === 'entry_probe_run' ? '我已核对地址、主端口和参与探针' : '我已核对操作对象、完整修改内容及影响范围，确认执行本次操作'}</Checkbox>}</Space>}
     </Modal>
     <Modal rootClassName="ai-ops-modal" title={confirmation ? titles[confirmation.kind] : ''} open={!!confirmation} onCancel={() => { if (!busy) { setConfirmation(null); setResetText(''); } }} afterClose={() => { if (historyOpen) historyNewButton.current?.focus(); }} onOk={remove} confirmLoading={busy === 'remove'} okText="确认删除" okButtonProps={{ danger: true, disabled: confirmation?.kind === 'reset' && resetText !== 'RESET_AI_DATA' }} cancelButtonProps={{ disabled: !!busy }} closable={!busy} maskClosable={!busy} destroyOnHidden>
       {confirmation && confirmation.kind !== 'server-delete' && <Alert type="warning" showIcon message="有远程操作正在执行时不能删除或重置" description="请等待操作完成或进入“结果待核对”状态后重试。清理记录不能撤销已经执行的命令。" style={{ marginBottom: 12 }} />}

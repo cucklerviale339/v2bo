@@ -51,21 +51,23 @@ func knowledgeToolDefinitions() []ToolDefinition {
 }
 
 type knowledgeToolSummary struct {
-	ID               int64  `json:"id"`
-	Title            string `json:"title"`
-	Summary          string `json:"summary"`
-	SummaryTruncated bool   `json:"summary_truncated"`
-	Category         string `json:"category"`
-	Version          int64  `json:"version"`
-	Pinned           bool   `json:"pinned"`
-	UpdatedAt        int64  `json:"updated_at"`
+	ID                  int64  `json:"id"`
+	Title               string `json:"title"`
+	Summary             string `json:"summary"`
+	SummaryTruncated    bool   `json:"summary_truncated"`
+	Category            string `json:"category"`
+	Version             int64  `json:"version"`
+	Pinned              bool   `json:"pinned"`
+	UpdatedAt           int64  `json:"updated_at"`
+	ContainsCredentials bool   `json:"contains_credentials"`
 }
 
 func knowledgeSummary(entry KnowledgeEntry) knowledgeToolSummary {
 	// Ten full results must fit even when JSON escapes each ASCII character
 	// as six bytes (for example '<'). Keep pagination independent of text size.
-	summary := contextText(entry.Summary, 300)
-	return knowledgeToolSummary{entry.ID, entry.Title, summary, summary != entry.Summary, entry.Category, entry.Version, entry.Pinned, entry.UpdatedAt}
+	safeSummary := knowledgeMetadata(entry.Summary, 500)
+	summary := contextText(safeSummary, 300)
+	return knowledgeToolSummary{entry.ID, knowledgeMetadata(entry.Title, 120), summary, summary != safeSummary, entry.Category, entry.Version, entry.Pinned, entry.UpdatedAt, entry.ContainsCredentials}
 }
 
 func (s *Service) callKnowledgeTool(ctx context.Context, actorID, sessionID int64, call ToolCall) (ToolOutcome, error) {
@@ -93,6 +95,7 @@ func (s *Service) callKnowledgeTool(ctx context.Context, actorID, sessionID int6
 		return ToolOutcome{}, ErrValidation
 	}
 	var result any
+	var knowledgeSecrets []string
 	switch call.Function.Name {
 	case "knowledge_search":
 		if args.PageSize == 0 {
@@ -128,11 +131,17 @@ func (s *Service) callKnowledgeTool(ctx context.Context, actorID, sessionID int6
 		if entry.Status != "active" {
 			return ToolOutcome{}, ErrNotFound
 		}
+		// Check the entire legacy record before slicing to prevent a protected
+		// value from straddling two result pages.
+		if entry.ContainsCredentials || validateKnowledgeContent(entry.Content) != nil {
+			return ToolOutcome{}, ErrForbidden
+		}
 		chars := []rune(entry.Content)
 		if args.ContentOffset > len(chars) {
 			return ToolOutcome{}, ErrValidation
 		}
 		end := min(len(chars), args.ContentOffset+args.ContentLimit)
+		knowledgeSecrets = knowledgePageSecrets(entry.Content, args.ContentOffset, end)
 		result = struct {
 			knowledgeToolSummary
 			Content           string `json:"content"`
@@ -170,7 +179,7 @@ func (s *Service) callKnowledgeTool(ctx context.Context, actorID, sessionID int6
 		if entry.Status != "active" {
 			message = "已提交草稿，管理员发布后才会共享；当前未供其他会话使用"
 		}
-		result = map[string]any{"id": entry.ID, "title": entry.Title, "version": entry.Version, "status": entry.Status, "message": message}
+		result = map[string]any{"id": entry.ID, "title": entry.Title, "version": entry.Version, "status": entry.Status, "contains_credentials": entry.ContainsCredentials, "message": message}
 	default:
 		return ToolOutcome{}, ErrValidation
 	}
@@ -178,7 +187,7 @@ func (s *Service) callKnowledgeTool(ctx context.Context, actorID, sessionID int6
 	if err != nil || len(raw) > maxToolOutputBytes {
 		return ToolOutcome{}, ErrValidation
 	}
-	return ToolOutcome{Content: string(raw)}, nil
+	return ToolOutcome{Content: string(raw), KnowledgeSecrets: knowledgeSecrets}, nil
 }
 
 func validateKnowledgeWriteIdentity(call ToolCall) error {

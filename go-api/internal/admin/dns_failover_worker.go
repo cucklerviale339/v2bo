@@ -467,6 +467,9 @@ func recordDNSFailoverIncident(ctx context.Context, tx *sql.Tx, snapshot dnsFail
 	if eventType == "" || snapshot.ActiveIncidentType == eventType {
 		return nil
 	}
+	if _, err := finishGroupedDNSProbeIncident(ctx, tx, snapshot, now); err != nil {
+		return err
+	}
 	if _, err := tx.ExecContext(ctx, `UPDATE v2_dns_failover_group
 SET active_incident_type = $2, active_incident_since = $3
 WHERE id = $1`, snapshot.Rule.ID, eventType, now); err != nil {
@@ -475,6 +478,20 @@ WHERE id = $1`, snapshot.Rule.ID, eventType, now); err != nil {
 	var targetID *int64
 	if target != nil {
 		targetID = &target.ID
+	}
+	if eventType == dnsFailoverReasonAllProbesOffline && dnsProbeQuietNotificationsEnabled() {
+		details = cloneProbeDeliveryDetails(details)
+		ids := make([]string, 0, len(snapshot.ProbeIDs))
+		ordered := append([]int64(nil), snapshot.ProbeIDs...)
+		sort.Slice(ordered, func(i, j int) bool { return ordered[i] < ordered[j] })
+		for _, id := range ordered {
+			ids = append(ids, strconv.FormatInt(id, 10))
+		}
+		key := strings.Join(ids, ",")
+		if key == "" {
+			key = "rule:" + strconv.FormatInt(snapshot.Rule.ID, 10)
+		}
+		details["probe_key"] = key
 	}
 	return insertDNSFailoverEvent(ctx, tx, snapshot.Rule.ID, targetID, eventType, message, details, now)
 }
@@ -491,6 +508,13 @@ WHERE id = $1 AND active_incident_type = $2`, snapshot.Rule.ID, snapshot.ActiveI
 	var targetID *int64
 	if target != nil {
 		targetID = &target.ID
+	}
+	grouped, err := finishGroupedDNSProbeIncident(ctx, tx, snapshot, now)
+	if err != nil {
+		return err
+	}
+	if grouped {
+		details = cloneProbeDeliveryDetails(details)
 	}
 	return insertDNSFailoverEvent(ctx, tx, snapshot.Rule.ID, targetID, "recovered", message, details, now)
 }
@@ -525,9 +549,15 @@ func insertDNSFailoverEvent(ctx context.Context, tx *sql.Tx, groupID int64, targ
 		return fmt.Errorf("encode DNS failover event details: %w", err)
 	}
 	dedupeKey := strconv.FormatInt(groupID, 10) + ":" + eventType + ":" + strconv.FormatInt(now, 10)
-	_, err = tx.ExecContext(ctx, `INSERT INTO v2_dns_failover_event (
+	query := `INSERT INTO v2_dns_failover_event (
 group_id, probe_id, target_id, event_type, message, details, dedupe_key, notified_at, created_at
-) VALUES ($1, NULL, $2, $3, $4, $5, $6, NULL, $7)`, groupID, nullableInt64(targetID), eventType, message, string(rawDetails), dedupeKey, now)
+) VALUES ($1, NULL, $2, $3, $4, $5, $6, NULL, $7)`
+	if details["telegram_delivery"] == "grouped_probe" {
+		query = `INSERT INTO v2_dns_failover_event (
+group_id, probe_id, target_id, event_type, message, details, dedupe_key, notified_at, created_at, notify_next_attempt_at
+) VALUES ($1, NULL, $2, $3, $4, $5, $6, NULL, $7, 9223372036854775807)`
+	}
+	_, err = tx.ExecContext(ctx, query, groupID, nullableInt64(targetID), eventType, message, string(rawDetails), dedupeKey, now)
 	if err != nil {
 		return fmt.Errorf("insert DNS failover event: %w", err)
 	}
@@ -576,6 +606,57 @@ func dnsFailoverEventDetails(snapshot dnsFailoverWorkerSnapshot, oldTarget, newT
 	return details
 }
 
+var dnsFailoverBeijingTime = time.FixedZone("北京时间", 8*60*60)
+
+func formatDNSFailoverNotificationTime(now time.Time) string {
+	return now.In(dnsFailoverBeijingTime).Format(time.DateTime)
+}
+
+func dnsFailoverNotificationLabel(code string) string {
+	switch code {
+	case "recovered":
+		return "已恢复"
+	case "config_error":
+		return "规则配置异常"
+	case "dnspod_error":
+		return "DNSPod 修改记录失败"
+	case "dns_state_diverged":
+		return "DNS 记录与预期不一致"
+	case "dns_state_reconciled":
+		return "DNS 记录已校准"
+	case "manual", "manual_switch":
+		return "手动切换"
+	case "legacy_reconcile":
+		return "校准已有 DNS 记录"
+	case "failover":
+		return "已切换到备用目标"
+	case "failback":
+		return "已自动回切"
+	case dnsFailoverReasonRuleDisabled:
+		return "规则已停用"
+	case dnsFailoverReasonAllProbesOffline:
+		return "全部探针离线"
+	case dnsFailoverReasonCooldown:
+		return "冷却期内，暂不切换"
+	case dnsFailoverReasonCurrentFailed:
+		return "当前目标检测失败（current_target_failed）"
+	case dnsFailoverReasonProbeDisagreement:
+		return "探针结果不一致"
+	case dnsFailoverReasonNoHealthyTarget:
+		return "没有达到恢复阈值的备用目标"
+	case dnsFailoverReasonCurrentHealthy:
+		return "当前目标健康"
+	case dnsFailoverReasonFailureThresholdPending:
+		return "检测到失败，尚未达到切换阈值"
+	case dnsFailoverReasonNoProbeData:
+		return "尚无有效探测数据"
+	case dnsFailoverReasonHigherPriorityRecovered:
+		return "高优先级目标已恢复"
+	default:
+		return code
+	}
+}
+
 func formatDNSFailoverIncidentNotification(rule DNSFailoverRuleRecord, eventType, reason string, probeIDs []int64, now int64) string {
 	probeParts := make([]string, 0, len(probeIDs))
 	for _, probeID := range probeIDs {
@@ -591,8 +672,9 @@ func formatDNSFailoverIncidentNotification(rule DNSFailoverRuleRecord, eventType
 		currentTarget = fmt.Sprintf("%s [%s %s]", target.Name, target.DNSType, target.DNSValue)
 		checkPort = strconv.FormatInt(target.CheckPort, 10)
 	}
-	return fmt.Sprintf("【DNS 故障转移】规则：%s（#%d）\n记录：%s\n当前：%s\n检测端口：%s\n状态：%s\n探针：%s\n原因：%s\n时间：%s",
-		rule.Name, rule.ID, fqdn, currentTarget, checkPort, eventType, strings.Join(probeParts, ", "), reason, time.Unix(now, 0).UTC().Format(time.RFC3339))
+	return fmt.Sprintf("【DNS 故障转移】规则：%s（#%d）\n记录：%s\n当前：%s\n检测端口：%s\n状态：%s\n探针：%s\n原因：%s\n北京时间：%s",
+		rule.Name, rule.ID, fqdn, currentTarget, checkPort, dnsFailoverNotificationLabel(eventType), strings.Join(probeParts, ", "),
+		dnsFailoverNotificationLabel(reason), formatDNSFailoverNotificationTime(time.Unix(now, 0)))
 }
 
 func onlineDNSFailoverProbeIDs(probes []dnsFailoverProbeSnapshot) []int64 {
@@ -756,6 +838,9 @@ func (s *DBService) drainPendingDNSFailoverNotifications(ctx context.Context, li
 	if s == nil || s.db == nil || limit <= 0 {
 		return nil
 	}
+	s.dnsFailoverEnsureMu.Lock()
+	resumeProbeAlerts := s.resumeProbeAlerts
+	s.dnsFailoverEnsureMu.Unlock()
 	conn, err := s.db.Conn(ctx)
 	if err != nil {
 		return fmt.Errorf("open DNS failover notification connection: %w", err)
@@ -769,6 +854,15 @@ func (s *DBService) drainPendingDNSFailoverNotifications(ctx context.Context, li
 		return nil
 	}
 	defer releaseDNSFailoverSessionLock(conn, dnsFailoverNotificationLockKey)
+	if dnsProbeQuietNotificationsEnabled() || resumeProbeAlerts {
+		if err := reconcileDNSProbeNotifications(ctx, conn, time.Now().Unix()); err != nil {
+			// An aggregation failure must not prevent delivery of DNS switches.
+			s.logDNSFailoverWorkerError("reconcile grouped DNS probe notifications: %v", err)
+		}
+		if err := s.notifyProbeFleet(ctx, conn, time.Now().Unix()); err != nil {
+			s.logDNSFailoverWorkerError("reconcile site probe status: %v", err)
+		}
+	}
 	for range limit {
 		now := time.Now().Unix()
 		tx, err := conn.BeginTx(ctx, nil)
@@ -786,6 +880,8 @@ WHERE e.notified_at IS NULL
   AND NOT EXISTS (
     SELECT 1 FROM v2_dns_failover_event older
     WHERE older.notified_at IS NULL AND older.id < e.id
+      AND older.notify_next_attempt_at < 9223372036854775807
+      AND (older.dedupe_key NOT LIKE 'tg-probe:%' OR e.dedupe_key LIKE 'tg-probe:%')
   )
 ORDER BY id ASC
 LIMIT 1
@@ -901,11 +997,11 @@ func formatDNSFailoverSwitchNotification(rule DNSFailoverRuleRecord, oldTarget, 
 	if subdomain := strings.TrimSpace(rule.Subdomain); subdomain != "" && subdomain != "@" {
 		fqdn = subdomain + "." + fqdn
 	}
-	return fmt.Sprintf("【DNS 故障转移】规则：%s（#%d）\n记录：%s\n切换：%s [%s %s] → %s [%s %s]\n检测端口：%d\n探针：%s（%s）\n原因：%s\n时间：%s",
+	return fmt.Sprintf("【DNS 故障转移】规则：%s（#%d）\n记录：%s\n切换：%s [%s %s] → %s [%s %s]\n检测端口：%d\n探针：%s（%s）\n原因：%s\n北京时间：%s",
 		rule.Name, rule.ID, fqdn,
 		oldTarget.Name, oldTarget.DNSType, oldTarget.DNSValue,
 		newTarget.Name, newTarget.DNSType, newTarget.DNSValue,
-		newTarget.CheckPort, strings.Join(probeParts, ", "), probeMode, reason,
-		now.UTC().Format(time.RFC3339),
+		newTarget.CheckPort, strings.Join(probeParts, ", "), probeMode, dnsFailoverNotificationLabel(reason),
+		formatDNSFailoverNotificationTime(now),
 	)
 }

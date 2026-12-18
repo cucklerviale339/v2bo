@@ -1,13 +1,70 @@
 export const AI_DEFAULT_MODELS = ['gpt-6.1-sol', 'claude-fable-5-1', 'deepseek-v4.1-flash', 'glm-5.3'];
 export type AIAccessMode = 'standard' | 'full';
 export const AI_DEFAULT_ACCESS_MODE: AIAccessMode = 'full';
+export const AI_CHAT_MAX_BYTES = 128 * 1024;
+export const AI_CHAT_SIZE_ERROR = '单条消息最多 128 KiB，请分批发送；原内容已保留，未截断。';
+export function aiMessageTooLarge(content: string): boolean {
+  // Most keystrokes need no encoding/allocation; UTF-8 uses at most three
+  // bytes per UTF-16 code unit (a surrogate pair uses four bytes, not six).
+  if (content.length * 3 <= AI_CHAT_MAX_BYTES) return false;
+  if (content.length > AI_CHAT_MAX_BYTES) return true;
+  return new TextEncoder().encode(content).byteLength > AI_CHAT_MAX_BYTES;
+}
 export type AIReasoningEffort = 'auto' | 'none' | 'minimal' | 'low' | 'medium' | 'high' | 'xhigh';
 export type AIReasoningChoice = 'default' | AIReasoningEffort;
 export const AI_REASONING_LABELS: Record<AIReasoningEffort, string> = { auto: '中转默认', none: '不启用推理', minimal: '极低', low: '低', medium: '中', high: '高', xhigh: '极高' };
 export const AI_REASONING_OPTIONS = Object.entries(AI_REASONING_LABELS).map(([value, label]) => ({ value: value as AIReasoningEffort, label }));
 export type AIFallbackRelay = { id: string; name: string; base_url: string; models: string[]; enabled: boolean; has_api_key: boolean };
 export type AIFallbackRelayForm = { id?: string; name: string; base_url: string; models: string[]; enabled: boolean; api_key: string; clear_api_key: boolean };
-export type AIConfig = { enabled: boolean; base_url?: string; models: string[]; has_api_key: boolean; reasoning_efforts?: Record<string, string>; failover_enabled?: boolean; failover_timeout_seconds?: number; fallback_relays?: AIFallbackRelay[] };
+export type AIModelEndpoint = { base_url: string; has_api_key: boolean };
+export type AIModelEndpointForm = { mode: 'shared' | 'dedicated'; base_url: string; api_key: string; clear_api_key: boolean };
+export type AIModelEndpointSave = { base_url: string; api_key: string; clear_api_key: boolean };
+export type AIConfig = { enabled: boolean; base_url?: string; models: string[]; has_api_key: boolean; model_endpoints?: Record<string, AIModelEndpoint>; ready_models?: string[]; reasoning_efforts?: Record<string, string>; fallback_models?: string[]; failover_enabled?: boolean; failover_timeout_seconds?: number; fallback_relays?: AIFallbackRelay[] };
+const hasOwn = (value: object, key: string) => Object.prototype.hasOwnProperty.call(value, key);
+export function aiModelEndpointForms(models: string[], endpoints: Record<string, AIModelEndpoint> = {}): Record<string, AIModelEndpointForm> {
+  return Object.fromEntries([...new Set([...models, ...Object.keys(endpoints)])].map((model) => {
+    const saved = hasOwn(endpoints, model) ? endpoints[model] : undefined;
+    return [model, { mode: saved ? 'dedicated' : 'shared', base_url: saved?.base_url || '', api_key: '', clear_api_key: false }];
+  }));
+}
+export function aiNormalizeEndpointURL(value: string): string {
+  const raw = value.trim().replace(/\/+$/, '');
+  if (!raw) return '';
+  let url: URL;
+  try { url = new URL(raw); } catch { throw new Error('请输入有效的中转 Base URL'); }
+  const loopback = url.hostname === 'localhost' || url.hostname === '[::1]' || /^127(?:\.\d{1,3}){3}$/.test(url.hostname);
+  if (url.username || url.password || url.search || url.hash || (url.protocol !== 'https:' && !(url.protocol === 'http:' && loopback))) throw new Error('Base URL 必须使用 HTTPS，且不能包含密钥、查询参数或片段');
+  // Preserve the administrator's host spelling and path: Go normalizes only
+  // these suffixes, not WHATWG URL's host casing/default ports/path segments.
+  const base = raw.endsWith('/chat/completions') ? raw.slice(0, -'/chat/completions'.length) : raw;
+  if (new URL(base).pathname === '/') return `${base.replace(/\/+$/, '')}/v1`;
+  return base;
+}
+export function aiPrepareModelEndpoints(values: Record<string, AIModelEndpointForm> = {}, previous: Record<string, AIModelEndpoint> = {}, models: string[] = [], enabled = false): Record<string, AIModelEndpointSave> {
+  const entries: [string, AIModelEndpointSave][] = [];
+  for (const [model, entry] of Object.entries(values)) {
+    if (!entry || entry.mode === 'shared') continue;
+    if (entry.mode !== 'dedicated') throw new Error(`${model}：请选择默认中转或独立中转`);
+    if (!models.includes(model)) throw new Error(`${model} 已从模型列表移除，请先将它切回默认中转以确认删除独立配置`);
+    const saved = hasOwn(previous, model) ? previous[model] : undefined;
+    const base = aiNormalizeEndpointURL(String(entry.base_url || ''));
+    if (!base) throw new Error(`${model}：请填写独立 Base URL`);
+    const key = String(entry.api_key || '').trim();
+    const clear = !!entry.clear_api_key;
+    if (key && clear) throw new Error(`${model}：清除 Key 和填写新 Key 不能同时使用`);
+    if (saved?.has_api_key && base !== aiNormalizeEndpointURL(saved.base_url) && !key && !clear) throw new Error(`${model}：修改地址后请重新输入 API Key 或明确清除旧 Key`);
+    if (enabled && !key && (!saved?.has_api_key || clear)) throw new Error(`${model}：启用前请填写独立 API Key，或切回默认中转`);
+    entries.push([model, { base_url: base, api_key: key, clear_api_key: clear }]);
+  }
+  return Object.fromEntries(entries);
+}
+export function aiModelReady(config: AIConfig, model: string): boolean {
+  if (!config.enabled || !config.models.includes(model)) return false;
+  // The safe readiness list also works for staff, whose endpoint details are hidden.
+  if (Array.isArray(config.ready_models)) return config.ready_models.includes(model);
+  if (config.model_endpoints && hasOwn(config.model_endpoints, model)) return !!config.model_endpoints[model]?.has_api_key;
+  return !!config.has_api_key;
+}
 export const AI_MAX_FALLBACK_RELAYS = 4;
 export const AI_DEFAULT_FAILOVER_TIMEOUT = 30;
 export function aiFallbackRelayForms(relays: AIFallbackRelay[] = []): AIFallbackRelayForm[] {
@@ -63,7 +120,7 @@ export type AIMessage = { id: number; session_id: number; turn_id: number; role:
 export type AITurn = { id: number; status: string; error: string; created_at: number; completed_at: number; draft_content?: string; draft_round?: number; draft_version?: number; access_mode?: AIAccessMode; stop_requested?: boolean; reasoning_effort?: AIReasoningEffort };
 export type AIAction = { id: number; session_id: number; actor_id: number; approved_by?: number; rejected_by?: number; approval_mode?: 'manual' | 'full_access'; authorization_turn_id?: number; tool_call_id: string; kind: string; target_id: number; target_type: string; server_label: string; payload: Record<string, unknown>; reason: string; status: string; expires_at: number; claimed_at: number; completed_at: number; output: string; error: string; created_at: number; updated_at: number };
 export type AISessionDetail = { session: AISession; messages: AIMessage[]; turns: AITurn[]; actions: AIAction[]; messages_truncated?: boolean };
-export type AIServer = { id: number; name: string; host: string; port: number; username: string; host_key_sha256: string; enabled: boolean; version: number; has_password: boolean; has_private_key: boolean; has_key_passphrase: boolean; created_at: number; updated_at: number };
+export type AIServer = { id: number; name: string; host: string; port: number; username: string; host_key_sha256: string; enabled: boolean; version: number; has_password: boolean; has_private_key: boolean; has_key_passphrase: boolean; group?: string; created_at: number; updated_at: number };
 export type AIFingerprint = { host: string; port: number; fingerprint: string; key_type: string };
 export function aiReasoningEffort(value: unknown): AIReasoningEffort {
   return AI_REASONING_OPTIONS.some((option) => option.value === value) ? value as AIReasoningEffort : 'auto';
@@ -95,9 +152,50 @@ export function aiCanReadSession(session: AISession, actorID: number, isAdmin: b
 export function aiOwnsFullAccess(session: AISession | null | undefined, actorID: number): boolean {
   return aiAccessMode(session) === 'full' && actorID > 0 && session?.full_access_by === actorID;
 }
+
+// API snapshots are JSON values. Compare fields without serializing large tool
+// results, and keep unchanged records so transcript memoization can skip them.
+// IDs or timestamps alone are not enough: output can change within one second.
+function aiSnapshotEqual(previous: unknown, incoming: unknown): boolean {
+  if (Object.is(previous, incoming)) return true;
+  if (previous === null || incoming === null || typeof previous !== 'object' || typeof incoming !== 'object') return false;
+  if (Array.isArray(previous) || Array.isArray(incoming)) {
+    return Array.isArray(previous) && Array.isArray(incoming) && previous.length === incoming.length && previous.every((value, index) => aiSnapshotEqual(value, incoming[index]));
+  }
+  const keys = Object.keys(previous);
+  if (keys.length !== Object.keys(incoming).length) return false;
+  return keys.every((key) => Object.prototype.hasOwnProperty.call(incoming, key) && aiSnapshotEqual(previous[key], incoming[key]));
+}
+
+function aiReuseSnapshotItems<T extends { id: number }>(previous: T[], incoming: T[], merge?: (before: T | undefined, next: T) => T): T[] {
+  if (previous === incoming) return previous;
+  const byID = new Map(previous.map((item) => [item.id, item]));
+  let sameOrder = previous.length === incoming.length;
+  const next = incoming.map((item, index) => {
+    const before = byID.get(item.id);
+    const candidate = merge ? merge(before, item) : item;
+    const value = before && aiSnapshotEqual(before, candidate) ? before : candidate;
+    if (value !== previous[index]) sameOrder = false;
+    return value;
+  });
+  return sameOrder ? previous : next;
+}
+
 export function aiMergeSessionAccess(previous: AISession | null | undefined, incoming: AISession): AISession {
-  if (!previous || previous.id !== incoming.id || (previous.access_version || 0) <= (incoming.access_version || 0)) return incoming;
-  return { ...incoming, access_mode: previous.access_mode, access_version: previous.access_version, full_access_by: previous.full_access_by };
+  if (!previous || previous.id !== incoming.id) return incoming;
+  const next = (previous.access_version || 0) > (incoming.access_version || 0)
+    ? { ...incoming, access_mode: previous.access_mode, access_version: previous.access_version, full_access_by: previous.full_access_by }
+    : incoming;
+  return aiSnapshotEqual(previous, next) ? previous : next;
+}
+export function aiMergeSessionList(items: AISession[], incoming: AISession): AISession[] {
+  const index = items.findIndex((item) => item.id === incoming.id);
+  if (index < 0) return items;
+  const session = aiMergeSessionAccess(items[index], incoming);
+  if (session === items[index]) return items;
+  const next = items.slice();
+  next[index] = session;
+  return next;
 }
 export function aiLatestTurn(turns: AITurn[]): AITurn | undefined {
   return turns.reduce<AITurn | undefined>((latest, turn) => !latest || turn.id > latest.id ? turn : latest, undefined);
@@ -169,26 +267,45 @@ export function aiFingerprintMatches(observed: AIFingerprint | null, host: unkno
 }
 
 export type AIDraft = { session_id: number; turn_id: number; round: number; content: string; status?: string; version?: number };
+function aiApplyTurnDraft(turn: AITurn, draft: AIDraft): AITurn {
+  if (turn.status !== 'running' || typeof draft.content !== 'string' || !Number.isInteger(draft.round) || draft.round < 0) return turn;
+  const versioned = Number.isSafeInteger(draft.version) && draft.version! >= 0;
+  if (versioned ? draft.version! < (turn.draft_version || 0) : draft.round < (turn.draft_round || 0)) return turn;
+  let next: AITurn;
+  if (draft.status && draft.status !== 'running') next = { ...turn, status: draft.status, draft_content: '', draft_version: draft.version ?? turn.draft_version };
+  else {
+    if (!versioned && draft.round === (turn.draft_round || 0) && draft.content.length < (turn.draft_content || '').length) return turn;
+    next = { ...turn, draft_round: draft.round, draft_content: draft.content, draft_version: draft.version ?? turn.draft_version };
+  }
+  return aiSnapshotEqual(turn, next) ? turn : next;
+}
 export function aiApplyDraft(detail: AISessionDetail | null, draft: AIDraft): AISessionDetail | null {
   if (!detail || draft.session_id !== detail.session.id || typeof draft.content !== 'string' || !Number.isInteger(draft.round) || draft.round < 0) return detail;
-  const turn = detail.turns.find((item) => item.id === draft.turn_id);
-  if (!turn || turn.status !== 'running') return detail;
-  const versioned = Number.isSafeInteger(draft.version) && draft.version! >= 0;
-  if (versioned ? draft.version! < (turn.draft_version || 0) : draft.round < (turn.draft_round || 0)) return detail;
-  if (draft.status && draft.status !== 'running') return { ...detail, turns: detail.turns.map((item) => item.id === turn.id ? { ...item, status: draft.status!, draft_content: '', draft_version: draft.version ?? item.draft_version } : item) };
-  if (!versioned && draft.round === (turn.draft_round || 0) && draft.content.length < (turn.draft_content || '').length) return detail;
-  return { ...detail, turns: detail.turns.map((item) => item.id === turn.id ? { ...item, draft_round: draft.round, draft_content: draft.content, draft_version: draft.version ?? item.draft_version } : item) };
+  const index = detail.turns.findIndex((item) => item.id === draft.turn_id);
+  if (index < 0) return detail;
+  const turn = aiApplyTurnDraft(detail.turns[index], draft);
+  if (turn === detail.turns[index]) return detail;
+  const turns = detail.turns.slice();
+  turns[index] = turn;
+  return { ...detail, turns };
 }
 export function aiMergeSnapshot(previous: AISessionDetail | null, incoming: AISessionDetail): AISessionDetail {
   if (!previous || previous.session.id !== incoming.session.id) return incoming;
-  let next = { ...incoming, session: aiMergeSessionAccess(previous.session, incoming.session) };
-  for (const turn of previous.turns) {
-    const incomingTurn = incoming.turns.find((item) => item.id === turn.id);
-    if (!incomingTurn || turn.status !== 'running' || incomingTurn.status !== 'running') continue;
-    if (turn.draft_version !== undefined && turn.draft_version <= (incomingTurn.draft_version || 0)) continue;
-    if (turn.draft_content || turn.draft_version !== undefined) next = aiApplyDraft(next, { session_id: incoming.session.id, turn_id: turn.id, round: turn.draft_round || 0, content: turn.draft_content || '', version: turn.draft_version }) || next;
-  }
-  return next;
+  const turns = aiReuseSnapshotItems(previous.turns, incoming.turns, (turn, incomingTurn) => {
+    if (!turn || turn.status !== 'running' || incomingTurn.status !== 'running') return incomingTurn;
+    if (turn.draft_version !== undefined && turn.draft_version <= (incomingTurn.draft_version || 0)) return incomingTurn;
+    return turn.draft_content || turn.draft_version !== undefined
+      ? aiApplyTurnDraft(incomingTurn, { session_id: incoming.session.id, turn_id: turn.id, round: turn.draft_round || 0, content: turn.draft_content || '', version: turn.draft_version })
+      : incomingTurn;
+  });
+  const next = {
+    ...incoming,
+    session: aiMergeSessionAccess(previous.session, incoming.session),
+    messages: aiReuseSnapshotItems(previous.messages, incoming.messages),
+    actions: aiReuseSnapshotItems(previous.actions, incoming.actions),
+    turns,
+  };
+  return aiSnapshotEqual(previous, next) ? previous : next;
 }
 export function aiVisibleDraft(detail: AISessionDetail | null): AITurn | undefined {
   if (!detail) return undefined;

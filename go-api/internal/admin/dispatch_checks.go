@@ -146,6 +146,10 @@ func dispatchPoolReferences(ctx context.Context, q dispatchQueryer) (map[string]
 }
 
 func legacyPoolReferences(ctx context.Context, q dispatchQueryer) (map[string][]string, error) {
+	return legacyDispatchReferences(ctx, q, false)
+}
+
+func legacyDispatchReferences(ctx context.Context, q dispatchQueryer, names bool) (map[string][]string, error) {
 	refs := map[string][]string{}
 	queries := []string{
 		`SELECT temporary_host,'临时入口 #'||id FROM v2_dispatch_investigation_group WHERE active AND temporary_host<>''`,
@@ -177,8 +181,13 @@ func legacyPoolReferences(ctx context.Context, q dispatchQueryer) (map[string][]
 			for _, part := range strings.Split(host, ",") {
 				part = strings.TrimSpace(strings.SplitN(part, "(", 2)[0])
 				ip, err := netip.ParseAddr(strings.Trim(part, "[]"))
+				key := ""
 				if err == nil && ip.Zone() == "" {
-					key := ip.Unmap().String()
+					key = ip.Unmap().String()
+				} else if names {
+					key = routeHealthHost(part)
+				}
+				if key != "" {
 					if !seen[key] {
 						refs[key] = append(refs[key], source)
 						seen[key] = true
@@ -209,14 +218,25 @@ func (s *DBService) syncDispatchPoolBindings(ctx context.Context, probeIDs ...in
 }
 
 func (s *DBService) ListDispatchPool(ctx context.Context) ([]DispatchPoolItem, error) {
+	return s.dispatchPoolList(ctx, true)
+}
+
+// ReadDispatchPool is for read-only consumers. Binding repair belongs to the
+// regular task scheduler, never to a model query or recovery retry.
+func (s *DBService) ReadDispatchPool(ctx context.Context) ([]DispatchPoolItem, error) {
+	return s.dispatchPoolList(ctx, false)
+}
+func (s *DBService) dispatchPoolList(ctx context.Context, syncBindings bool) ([]DispatchPoolItem, error) {
 	if err := s.ensureNodeAddressSchema(ctx); err != nil {
 		return nil, err
 	}
 	if err := s.ensureDispatchMonitorSchema(ctx); err != nil {
 		return nil, err
 	}
-	if err := s.syncDispatchPoolBindings(ctx); err != nil {
-		return nil, err
+	if syncBindings {
+		if err := s.syncDispatchPoolBindings(ctx); err != nil {
+			return nil, err
+		}
 	}
 	owners, err := s.dispatchPoolOwners(ctx)
 	if err != nil {
@@ -655,6 +675,13 @@ func (s *DBService) expireDispatchRuns(ctx context.Context) error {
 	return err
 }
 
+type dispatchSelection struct {
+	host, name    string
+	port, timeout int64
+	scope         usersvc.DispatchEntry
+	probes        []int64
+}
+
 func (s *DBService) StartDispatchRun(ctx context.Context, req DispatchRunRequest) (int64, error) {
 	if len(req.Hosts)+len(req.PoolIDs) == 0 || len(req.Hosts)+len(req.PoolIDs) > 500 {
 		return 0, fmt.Errorf("%w: 请选择 1 至 500 个目标", ErrDNSProbeInvalidRequest)
@@ -667,13 +694,7 @@ func (s *DBService) StartDispatchRun(ctx context.Context, req DispatchRunRequest
 	if err != nil {
 		return 0, err
 	}
-	type selection struct {
-		host, name    string
-		port, timeout int64
-		scope         usersvc.DispatchEntry
-		probes        []int64
-	}
-	selected := []selection{}
+	selected := []dispatchSelection{}
 	seen := map[string]bool{}
 	for _, host := range req.Hosts {
 		found := false
@@ -686,7 +707,7 @@ func (s *DBService) StartDispatchRun(ctx context.Context, req DispatchRunRequest
 				for _, port := range ports {
 					key := fmt.Sprintf("%s:%d", m.Host, port)
 					if !seen[key] {
-						selected = append(selected, selection{m.Host, m.Host, port, m.TCPTimeoutMS, m.DispatchEntry, m.ProbeIDs})
+						selected = append(selected, dispatchSelection{m.Host, m.Host, port, m.TCPTimeoutMS, m.DispatchEntry, m.ProbeIDs})
 						seen[key] = true
 					}
 				}
@@ -708,7 +729,7 @@ func (s *DBService) StartDispatchRun(ctx context.Context, req DispatchRunRequest
 					for _, st := range p.States {
 						probes = append(probes, st.ProbeID)
 					}
-					selected = append(selected, selection{p.IP, p.Name, p.Port, p.TCPTimeoutMS, p.Ownership, probes})
+					selected = append(selected, dispatchSelection{p.IP, p.Name, p.Port, p.TCPTimeoutMS, p.Ownership, probes})
 					seen[key] = true
 				}
 				found = true
@@ -727,11 +748,22 @@ func (s *DBService) StartDispatchRun(ctx context.Context, req DispatchRunRequest
 		return 0, err
 	}
 	defer tx.Rollback()
+	runID, err := insertDispatchRun(ctx, tx, selected)
+	if err != nil {
+		return 0, err
+	}
+	return runID, tx.Commit()
+}
+
+// Manual checks and approved assistant checks share the same queue, concurrency
+// limit and isolation from automatic failover. The caller owns the transaction.
+func insertDispatchRun(ctx context.Context, tx *sql.Tx, selected []dispatchSelection) (int64, error) {
+	var err error
 	if _, err = tx.ExecContext(ctx, `SELECT pg_advisory_xact_lock(7642309021)`); err != nil {
 		return 0, err
 	}
 	var active int
-	if err = tx.QueryRowContext(ctx, `SELECT count(*) FROM v2_dispatch_check_run WHERE status='running'`).Scan(&active); err != nil {
+	if err = tx.QueryRowContext(ctx, `SELECT count(*) FROM v2_dispatch_check_run WHERE status='running' AND deadline_at>EXTRACT(EPOCH FROM clock_timestamp())`).Scan(&active); err != nil {
 		return 0, err
 	}
 	if active >= 10 {
@@ -771,7 +803,7 @@ func (s *DBService) StartDispatchRun(ctx context.Context, req DispatchRunRequest
 			}
 		}
 	}
-	return runID, tx.Commit()
+	return runID, nil
 }
 
 func (s *DBService) ListDispatchRuns(ctx context.Context, page int) ([]DispatchCheckRun, int64, error) {

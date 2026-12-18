@@ -190,7 +190,7 @@ func filterPanelSystemLogs(raw []byte) ([]byte, error) {
 // Only task-specific credential reads are exempt. General lists/configuration
 // remain scrubbed, and no payment setting can enter these explicit paths.
 func restorePanelExplicitCredentials(path, method string, serverToken bool, original, sanitized []byte) ([]byte, error) {
-	if !(path == "/dns-failover/probes" && method == "POST") && path != "/apple-id/order/credentials" && !(path == "/config/fetch" && serverToken) {
+	if path != "/apple-id/order/credentials" && !(path == "/config/fetch" && serverToken) {
 		return sanitized, nil
 	}
 	var before, after map[string]any
@@ -204,8 +204,6 @@ func restorePanelExplicitCredentials(path, method string, serverToken bool, orig
 	}
 	fields := []string{}
 	switch path {
-	case "/dns-failover/probes":
-		fields = []string{"secret", "install_command"}
 	case "/apple-id/order/credentials":
 		fields = []string{"password", "credential"}
 	case "/config/fetch":

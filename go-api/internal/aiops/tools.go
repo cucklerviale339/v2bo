@@ -61,8 +61,35 @@ func (s *Service) declaredToolDefinitions() []ToolDefinition {
 	p["status"] = num("状态0-4")
 	add("orders_list", "查询套餐订单，金额为分，不含支付凭据与Apple ID交付。", p)
 	add("nodes_list", "查询节点基础配置和上报状态，不含节点凭据或安装命令。", page())
-	add("entry_health", "读取已有入口检测结果，不发新探测，TCP正常不代表业务全链路正常。", page())
-	add("backup_ips_list", "读取备用IP健康及占用，不清检测状态不领取IP。", page())
+	revision := str("翻页时原样传回首屏 revision，用于识别配置变化。首次可省略")
+	refs := page()
+	refs["host"] = str("完整 IP 或域名，精确匹配")
+	refs["revision"] = revision
+	add("host_references", "反查已配置入口被哪些组、节点、规则或临时保留引用。引用及解析别名只代表占用，不证明有订阅下发。", refs, "host")
+	health := page()
+	health["revision"] = revision
+	health["host"] = str("可选，已配置的完整域名或 IP，精确匹配")
+	add("entry_coverage", "按入口监控清单汇总主端口覆盖，区分未配置、停用、无探针、缺样本与备用池代测。不能据此推断用户数。", health)
+	add("entry_health", "读取入口来源、范围摘要和已有探针结果。不会发起复测，TCP正常不代表业务全链路正常。", health)
+	add("probes_list", "读取已登记探针的心跳、状态、版本、出口与全站在线概况，不含安装凭据。", page())
+	targets := page()
+	targets["revision"] = revision
+	targets["host"] = health["host"]
+	targets["kind"] = map[string]any{"type": "string", "enum": []string{"entry", "pool"}}
+	add("entry_probe_targets", "查找入口监控或备用池的主检测端口、绑定的探针和最近有效样本。monitor_id 与 pool_id 分开使用。只读。", targets)
+	detail := page()
+	detail["revision"] = revision
+	detail["monitor_id"] = num("入口监控 ID，与 pool_id 二选一")
+	detail["pool_id"] = num("备用池 ID，与 monitor_id 二选一")
+	add("entry_health_detail", "指定一个监控或备用池 ID，逐探针分页读取持续监测状态，不发起检测。", detail)
+	ids := func(d string) any {
+		return map[string]any{"type": "array", "description": d, "minItems": 1, "maxItems": 20, "items": map[string]any{"type": "integer", "minimum": 1}}
+	}
+	add("entry_probe_run", "仅当用户明确要求复测时，提交已有启用目标的主端口检测，最多20个目标、20台不同探针和100份结果。逐次确认需审批，完全访问按当轮授权执行。成功表示入队，按 run_id 查结果。", map[string]any{"monitor_ids": ids("入口监控 ID 列表，与 pool_ids 至少一项"), "pool_ids": ids("备用池 ID 列表"), "probe_ids": ids("可选，每个目标均已绑定的在线探针 ID，省略时使用各自已绑定的启用探针，必须全部在线"), "reason": str("用户指定的复测原因和范围")}, "reason")
+	results := page()
+	results["run_id"] = num("已受理的单次检测批次 ID")
+	add("entry_probe_result", "查询单次检测批次和逐探针结果。等待上报和超时缺报均不能判定可用。不发起复测。", results, "run_id")
+	add("backup_ips_list", "读取备用IP健康及占用，不清检测状态不领取IP。", health)
 	add("servers_list", "分页读取管理员登记SSH服务器，不返回密码/私钥；按next_offset继续。", page())
 	add("ssh_status", "检查已登记服务器的系统与端口；完全访问自动执行，逐次确认模式等待操作人批准。", map[string]any{"server_id": num("已登记SSH服务器ID"), "reason": str("检查原因")}, "server_id", "reason")
 	add("propose_ssh_command", "提议通过SSH在已登记落地机或中转机执行完整命令，可安装节点、运行非交互安装脚本、修改配置、重启服务；完全访问自动执行，逐次确认模式等待批准。先检查目标系统并确认脚本来源和参数，不猜测安装地址；不可在命令中放SSH密码私钥。执行输出实时更新；明确非零exit_code时先检查输出和现状，再修正命令继续，不能原样重跑；断线或结果unknown时停止后续写入。", map[string]any{"server_id": num("已登记服务器ID"), "command": str("完整非交互命令，最多16000字节；没有终端和键盘输入，安装脚本须明确非交互参数"), "timeout_seconds": map[string]any{"type": "integer", "minimum": 30, "maximum": 1800, "default": 120, "description": "最长执行秒数，默认120；安装可选较长时间，最长1800秒"}, "reason": str("原因、风险与可回滚性，最多500字")}, "server_id", "command", "reason")
@@ -77,7 +104,7 @@ func (s *Service) declaredToolDefinitions() []ToolDefinition {
 	return out
 }
 func (s *Service) callTool(ctx context.Context, actorID, sessionID int64, call ToolCall) (ToolOutcome, error) {
-	if !toolCapabilityAllowed(call.Function.Name) {
+	if !toolCapabilityAllowed(call.Function.Name) || ctx.Value(inspectionContextKey{}) == true && !inspectionTool(call.Function.Name) {
 		return ToolOutcome{}, ErrForbidden
 	}
 	ctx, cancel := context.WithTimeout(ctx, 30*time.Second)
@@ -102,10 +129,16 @@ func (s *Service) callTool(ctx context.Context, actorID, sessionID int64, call T
 		return ToolOutcome{}, ErrUnavailable
 	}
 	switch call.Function.Name {
+	case "entry_coverage", "host_references", "entry_health", "backup_ips_list", "entry_health_detail", "entry_probe_targets", "probes_list", "entry_probe_run", "entry_probe_result":
+		return s.callProbeTool(ctx, actorID, sessionID, call)
 	case "panel_operations_list", "panel_operation_describe", "panel_query", "propose_panel_operation", "panel_result_read":
 		return s.callPanelOperationTool(ctx, actorID, sessionID, call)
 	case "plans_list", "groups_list", "user_detail", "propose_user_update":
 		return s.callUserTool(ctx, actorID, sessionID, call)
+	case "propose_server_group":
+		return s.callServerGroupTool(ctx, actorID, sessionID, call)
+	case "ssh_intakes_list":
+		return s.callSSHIntakesList(ctx, actorID, sessionID, call)
 	case "tickets_list", "tickets_list_global", "ticket_get", "ticket_message_get", "ticket_settings", "propose_ticket_update", "propose_ticket_settings":
 		return s.callTicketTool(ctx, actorID, sessionID, call)
 	case "node_detail", "propose_node_update":
@@ -210,30 +243,6 @@ func (s *Service) callTool(ctx context.Context, actorID, sessionID int64, call T
 				items = append(items, projectNode(r))
 			}
 			result = boundedPage(items, int64(len(v)), a.Limit, a.Offset, maxToolOutputBytes)
-		}
-	case "entry_health":
-		if reader, ok := s.panel.(interface {
-			ListDispatchMonitors(context.Context) ([]admin.DispatchMonitor, error)
-		}); ok {
-			var rows []admin.DispatchMonitor
-			rows, err = reader.ListDispatchMonitors(ctx)
-			if err == nil {
-				result = boundedPage(window(rows, a.Limit, a.Offset), int64(len(rows)), a.Limit, a.Offset, maxToolOutputBytes)
-			}
-		} else {
-			err = ErrUnavailable
-		}
-	case "backup_ips_list":
-		if reader, ok := s.panel.(interface {
-			ListDispatchPool(context.Context) ([]admin.DispatchPoolItem, error)
-		}); ok {
-			var rows []admin.DispatchPoolItem
-			rows, err = reader.ListDispatchPool(ctx)
-			if err == nil {
-				result = boundedPage(window(rows, a.Limit, a.Offset), int64(len(rows)), a.Limit, a.Offset, maxToolOutputBytes)
-			}
-		} else {
-			err = ErrUnavailable
 		}
 	case "servers_list":
 		var v []Server
@@ -340,6 +349,18 @@ func oneOf(s string, v ...string) bool {
 	return false
 }
 func safeAIError(e error) error {
+	var parametersTooLarge *panelParametersTooLargeError
+	if errors.As(e, &parametersTooLarge) {
+		return &panelParametersTooLargeError{Bytes: parametersTooLarge.Bytes, Limit: parametersTooLarge.Limit}
+	}
+	var readExhausted *readToolRetryExhausted
+	if errors.As(e, &readExhausted) {
+		return readExhausted
+	}
+	var unavailable *safeUnavailableError
+	if errors.As(e, &unavailable) {
+		return unavailable
+	}
 	var nodeValidation *admin.ManagedServerValidationError
 	if errors.As(e, &nodeValidation) {
 		return nodeValidation
@@ -347,7 +368,7 @@ func safeAIError(e error) error {
 	var panelError *PanelOperationError
 	if errors.As(e, &panelError) {
 		code, message := panelOperationErrorText(panelError)
-		return &PanelOperationError{Status: panelError.Status, Code: code, Message: message, NotExecuted: panelError.NotExecuted && panelOperationNotExecutedCode(code)}
+		return &PanelOperationError{Status: panelError.Status, Code: code, Message: message, NotExecuted: panelError.NotExecuted && panelOperationNotExecutedCode(code), Retryable: panelError.NotExecuted && panelError.Retryable && oneOf(code, "dns_domain_metadata", "dns_record_line_unavailable", "dns_preflight_failed")}
 	}
 	for _, v := range []error{errNeedsRoutePreview, ErrForbidden, ErrValidation, ErrConflict, ErrNotFound, ErrBusy, ErrUnavailable} {
 		if errors.Is(e, v) {
@@ -360,16 +381,27 @@ func safeAIError(e error) error {
 	if errors.Is(e, context.Canceled) {
 		return context.Canceled
 	}
-	return ErrUnavailable
+	return &safeUnavailableError{retryable: retryableReadToolError(context.Background(), e)}
 }
 
 // Only fixed error categories reach the model. SQL, network error bodies and
 // administrator credentials must never be copied into a tool result.
 func toolErrorContent(err error) string {
+	var parametersTooLarge *panelParametersTooLargeError
+	if errors.As(err, &parametersTooLarge) {
+		raw, _ := json.Marshal(map[string]any{
+			"status": "error", "code": "panel_parameters_too_large", "execution_state": "not_executed",
+			"bytes": parametersTooLarge.Bytes, "limit": parametersTooLarge.Limit, "message": parametersTooLarge.Error(),
+		})
+		return string(raw)
+	}
 	code, message := "unavailable", "当前查询暂不可用，请核对后台服务状态；不要连续重复请求"
 	var nodeValidation *admin.ManagedServerValidationError
 	var panelError *PanelOperationError
+	var readExhausted *readToolRetryExhausted
 	switch {
+	case errors.As(err, &readExhausted):
+		code, message = "read_retry_exhausted", readExhausted.Error()
 	case errors.Is(err, errNeedsRoutePreview):
 		code, message = "route_preview_required", errNeedsRoutePreview.Error()
 	case errors.As(err, &nodeValidation):
