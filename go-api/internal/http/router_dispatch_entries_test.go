@@ -16,8 +16,9 @@ import (
 
 type fakeDispatchAdmin struct {
 	*fakeDNSAdminService
-	saves   []admin.DispatchMonitorSaveRequest
-	deleted [][]string
+	saves     []admin.DispatchMonitorSaveRequest
+	deleted   [][]string
+	automatic []admin.DispatchProbeModeTarget
 }
 
 func (f *fakeDispatchAdmin) ListDispatchMonitors(context.Context) ([]admin.DispatchMonitor, error) {
@@ -41,6 +42,43 @@ func (f *fakeDispatchAdmin) DeleteDispatchMonitors(_ context.Context, hosts []st
 	return nil
 }
 
+func (f *fakeDispatchAdmin) EnableAutomaticMonitorProbes(_ context.Context, targets []admin.DispatchProbeModeTarget) error {
+	if len(targets) == 0 {
+		return admin.ErrDNSProbeInvalidRequest
+	}
+	f.automatic = targets
+	return nil
+}
+func TestDispatchAutomaticProbePolicyRequiresAdministrator(t *testing.T) {
+	path := "/api/v1/control/dns-failover/dispatch-entries/auto-probes"
+	body := `{"targets":[{"id":6,"host":"entry.example","version":4}]}`
+	f := &fakeDispatchAdmin{fakeDNSAdminService: &fakeDNSAdminService{}}
+	for _, identity := range []*session.Identity{nil, {ID: 1}, {ID: 2, IsStaff: 1}, {ID: 3, IsAdmin: 1}} {
+		auth := &fakeSessionService{user: identity}
+		if identity == nil || identity.IsAdmin == 0 {
+			auth.authErr = session.ErrUnauthorized
+		}
+		router := NewRouter(config.Config{AdminPath: "control"}, WithSessionService(auth), WithAdminService(f))
+		rec := dnsFailoverRequest(router, http.MethodPost, path, body)
+		if identity == nil || identity.IsAdmin == 0 {
+			if rec.Code != http.StatusForbidden || len(f.automatic) != 0 {
+				t.Fatal("unexpected access", rec.Code)
+			}
+			continue
+		}
+		if rec.Code != 200 || !auth.lastRequireAdmin || len(f.automatic) != 1 || f.automatic[0].Version != 4 || !strings.Contains(rec.Header().Get("Cache-Control"), "no-store") {
+			t.Fatal(rec.Code, rec.Body.String(), f.automatic)
+		}
+		for _, invalid := range []string{`{}`, `{"targets":[]}`, `{"targets":[{"host":"x","enabled":true}]}`, body + "{}"} {
+			if rec = dnsFailoverRequest(router, http.MethodPost, path, invalid); rec.Code != 400 {
+				t.Fatal(rec.Code, invalid)
+			}
+		}
+		if rec = dnsFailoverRequest(router, http.MethodGet, path, ""); rec.Code != 405 {
+			t.Fatal(rec.Code)
+		}
+	}
+}
 func TestDispatchDeleteAndDeletedViewRoutes(t *testing.T) {
 	f := &fakeDispatchAdmin{fakeDNSAdminService: &fakeDNSAdminService{}}
 	path := "/api/v1/control/dns-failover/dispatch-entries"

@@ -13,6 +13,7 @@ import (
 	"net/netip"
 	"net/url"
 	"sort"
+	"strconv"
 	"strings"
 	"time"
 	"unicode"
@@ -202,8 +203,14 @@ func normalizeDNSProbeAPIURL(value string) (string, error) {
 		return "", nil
 	}
 	parsed, err := url.ParseRequestURI(value)
-	if err != nil || parsed.Scheme == "" || parsed.Host == "" || parsed.User != nil || parsed.RawQuery != "" || parsed.Fragment != "" {
+	if err != nil || parsed.Scheme == "" || parsed.Hostname() == "" || parsed.User != nil || parsed.ForceQuery || parsed.RawQuery != "" || parsed.Fragment != "" {
 		return "", errors.New("探针接入地址必须是有效的 HTTPS 地址")
+	}
+	if port := parsed.Port(); port != "" {
+		n, err := strconv.ParseUint(port, 10, 16)
+		if err != nil || n == 0 {
+			return "", errors.New("探针接入地址的端口必须为 1 至 65535")
+		}
 	}
 	scheme := strings.ToLower(parsed.Scheme)
 	if scheme == "https" {
@@ -296,10 +303,23 @@ func (s *DBService) CreateDNSProbe(ctx context.Context, request DNSProbeCreateRe
 	hashText := hex.EncodeToString(hash[:])
 	now := time.Now().Unix()
 	probe := DNSProbeRecord{Name: name, Enabled: true}
-	if err := s.db.QueryRowContext(ctx, `INSERT INTO v2_dns_probe (name, token_hash, token_plaintext, enabled, created_at, updated_at)
+	tx, dispatch, err := beginProbeChange(ctx, s.db)
+	if err != nil {
+		return DNSProbeCreateResult{}, err
+	}
+	defer tx.Rollback()
+	if err := tx.QueryRowContext(ctx, `INSERT INTO v2_dns_probe (name, token_hash, token_plaintext, enabled, created_at, updated_at)
 VALUES ($1, $2, $3, 1, $4, $5)
 RETURNING id, created_at, updated_at`, name, hashText, secret, now, now).Scan(&probe.ID, &probe.CreatedAt, &probe.UpdatedAt); err != nil {
 		return DNSProbeCreateResult{}, fmt.Errorf("创建探针失败: %w", err)
+	}
+	if dispatch {
+		if err = syncAutoProbeBindings(ctx, tx, probe.ID); err != nil {
+			return DNSProbeCreateResult{}, err
+		}
+	}
+	if err = tx.Commit(); err != nil {
+		return DNSProbeCreateResult{}, err
 	}
 	return DNSProbeCreateResult{Probe: probe, Secret: secret}, nil
 }
@@ -332,7 +352,7 @@ func (s *DBService) SetDNSProbeEnabled(ctx context.Context, id int64, enabled bo
 	if id <= 0 {
 		return false, errors.New("探针 ID 无效")
 	}
-	tx, err := s.db.BeginTx(ctx, nil)
+	tx, dispatch, err := beginProbeChange(ctx, s.db)
 	if err != nil {
 		return false, fmt.Errorf("开始更新探针状态失败: %w", err)
 	}
@@ -364,6 +384,14 @@ func (s *DBService) SetDNSProbeEnabled(ctx context.Context, id int64, enabled bo
 		}
 		if _, err := tx.ExecContext(ctx, `DELETE FROM v2_dns_probe_target_state WHERE probe_id = $1`, id); err != nil {
 			return false, fmt.Errorf("重置探针测活状态失败: %w", err)
+		}
+		if _, err = tx.ExecContext(ctx, `UPDATE v2_dns_probe_activity SET dns_at=0,monitor_at=0,dns_count=0,entry_count=0,port_count=0,pool_count=0,run_count=0 WHERE probe_id=$1`, id); err != nil {
+			return false, err
+		}
+		if dispatch {
+			if err = syncAutoProbeBindings(ctx, tx, id); err != nil {
+				return false, err
+			}
 		}
 	}
 	if err := tx.Commit(); err != nil {

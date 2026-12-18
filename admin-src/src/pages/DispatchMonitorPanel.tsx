@@ -3,7 +3,7 @@ import DispatchMonitorStatus from './DispatchMonitorStatus';
 import { useRouting } from './route-plan/data';
 import { Health, healthLabels, parseAdditionalPorts } from './route-plan/model';
 import React, { useEffect, useRef, useState } from 'react';
-import { Alert, Button, Descriptions, Form, Input, InputNumber, Modal, Popconfirm, Select, Space, Switch, Table, Tag, Typography, message } from 'antd';
+import { Alert, Button, Descriptions, Form, Grid, Input, InputNumber, Modal, Popconfirm, Select, Space, Switch, Table, Tag, Typography, message } from 'antd';
 import { DeleteOutlined, ReloadOutlined, SettingOutlined } from '@ant-design/icons';
 import { apiGet, apiJsonPost, apiPut, unwrapList } from '../lib/api';
 import { getMonitorPort, rememberMonitorPort } from '../lib/monitorPortPreference';
@@ -16,7 +16,8 @@ type ProbeState = {
 };
 type Entry = {
   host: string; user_ids: string[]; user_id_ranges: string[]; sources: string[];
-  id: number; check_port: number; enabled: boolean; deleted: boolean; check_interval_sec: number;
+  id: number; version: number; probe_mode?: 'all' | 'selected';
+  check_port: number; enabled: boolean; deleted: boolean; check_interval_sec: number;
   tcp_timeout_ms: number; probe_ids: number[]; states: ProbeState[];
   pool_health?: Health;
   ports?: {port:number; health:Health; states:ProbeState[]}[];
@@ -30,6 +31,7 @@ const scopeLabel = (entry: Entry) => [...(entry.user_id_ranges || []).map(rangeL
 
 export default function DispatchMonitorPanel({ probes, initialHost = '', live = true }: { probes: Probe[]; initialHost?: string; live?: boolean }) {
   const active = useRouting();
+  const compact = Grid.useBreakpoint().lg === false;
   const changedPorts = useRef(false);
   const [batch, setBatch] = useState(false);
   const [entries, setEntries] = useState<Entry[]>([]);
@@ -39,12 +41,17 @@ export default function DispatchMonitorPanel({ probes, initialHost = '', live = 
   const [search, setSearch] = useState(initialHost);
   useEffect(() => { setSearch(initialHost); setSelected([]); }, [initialHost]);
   const [selected, setSelected] = useState<React.Key[]>([]);
-  const [showDeleted, setShowDeleted] = useState(false);
+  const [view, setView] = useState<'active' | 'deleted' | 'unbound' | 'all' | 'selected'>('active');
+  const showDeleted = view === 'deleted';
+  const [switching, setSwitching] = useState(false);
+  const [pendingSwitch, setPendingSwitch] = useState<Entry[]>([]);
   const [deleting, setDeleting] = useState(false);
   const [historyHost, setHistoryHost] = useState<string>();
   const [editing, setEditing] = useState<string[]>([]);
   const [saving, setSaving] = useState(false);
   const [form] = Form.useForm();
+  const mode = Form.useWatch('probe_mode', form);
+  const enabledProbes = probes.filter(p => p.enabled);
   const request = useRef(0);
   const alive = useRef(true);
 
@@ -85,6 +92,9 @@ export default function DispatchMonitorPanel({ probes, initialHost = '', live = 
       check_port: entry?.id || entry?.pool_health ? entry.check_port : getMonitorPort('entry'),
       enabled: entry?.pool_health ? true : entry?.enabled ?? true,
       check_interval_sec: entry?.check_interval_sec ?? 30, tcp_timeout_ms: entry?.tcp_timeout_ms ?? 3000,
+      // Preserve the existing choice. A mixed batch requires an explicit selection.
+      probe_mode: entry ? (entry.probe_mode || (entry.id ? 'selected' : 'all'))
+        : hosts.every(host => !entries.find(e => e.host === host)?.id) ? 'all' : undefined,
       probe_ids: entry?.probe_ids ?? [],
       additional_ports: active && entry ? (entry.ports || []).map(item => String(item.port)) : undefined,
     });
@@ -95,6 +105,7 @@ export default function DispatchMonitorPanel({ probes, initialHost = '', live = 
     if (saving || deleting) return;
     let value;
     try { value = await form.validateFields(); } catch { return; }
+    if (value.probe_mode === 'all') value.probe_ids = [];
     if (active && !batch && changedPorts.current) {
       value.additional_ports = parseAdditionalPorts(value.additional_ports || [], value.check_port);
     } else {
@@ -142,8 +153,47 @@ export default function DispatchMonitorPanel({ probes, initialHost = '', live = 
   };
 
   const single = !batch && editing.length === 1 ? entries.find(e => e.host === editing[0]) : undefined;
-  const visible = entries.filter(entry => !!entry.deleted === showDeleted && `${entry.host} ${active ? '' : scopeLabel(entry)} ${(entry.sources || []).join(' ')}`.toLowerCase().includes(search.trim().toLowerCase()));
-  const changeView = (deleted: boolean) => { setShowDeleted(deleted); setSelected([]); };
+  const unbound = (entry: Entry) => !!entry.id && entry.enabled && !entry.deleted && !entry.probe_ids.length;
+  const visible = entries.filter(entry => {
+    if (!!entry.deleted !== showDeleted) return false;
+    if (view === 'unbound' && !unbound(entry)) return false;
+    if ((view === 'all' || view === 'selected') && (!entry.id || entry.probe_mode !== view)) return false;
+    return `${entry.host} ${active ? '' : scopeLabel(entry)} ${(entry.sources || []).join(' ')}`.toLowerCase().includes(search.trim().toLowerCase());
+  });
+  const chosen = visible.filter(entry => selected.includes(entry.host));
+  const canSwitch = !!selected.length && selected.length <= 500 && chosen.length === selected.length
+    && chosen.every(e => e.id > 0 && e.version > 0 && e.enabled && !e.deleted && e.probe_mode === 'selected');
+  const switchToAll = async () => {
+    if (switching || !pendingSwitch.length) return;
+    setSwitching(true);
+    try {
+      const targets = pendingSwitch.map(({ id, host, version }) => ({ id, host, version }));
+      await apiJsonPost(`${ENDPOINT}/auto-probes`, { targets });
+      if (!alive.current) return;
+      message.success(`已将 ${targets.length} 个入口切换为全部启用探针`);
+      setSelected([]);
+    } catch (cause: any) {
+      if (alive.current) message.error(cause.message || '切换失败，请刷新后核对');
+    } finally {
+      if (alive.current) { setSwitching(false); setPendingSwitch([]); load(); }
+    }
+  };
+  const unboundCount = entries.filter(unbound).length;
+  const probeScope = (entry: Entry) => entry.pool_health ? '随备用池' : !entry.id ? '—' : <>
+    <span>{entry.probe_mode === 'all' ? '全部启用探针' : '指定探针'}</span>
+    <span className="rp-sub" style={{ display: compact ? 'inline' : 'block' }}> {entry.states.filter(state => state.online).length} / {entry.probe_ids.length} 在线</span>
+  </>;
+  const health = (entry: Entry) => active && entry.pool_health
+    ? <span className={'rp-health rp-health-'+entry.pool_health}>{healthLabels[entry.pool_health]}</span>
+    : <DispatchMonitorStatus entry={entry} />;
+  const actions = (entry: Entry) => <Space size={0} wrap>
+    <Button type="link" size="small" href={(active ? '#/server/manage?host=' : '#/server/address?host=') + encodeURIComponent(entry.host)}>{active ? '查询去向' : '分配'}</Button>
+    <Button type="link" size="small" onClick={() => setHistoryHost(entry.host)}>历史</Button>
+    <Button type="link" size="small" icon={<SettingOutlined />} disabled={deleting || switching} onClick={() => configure([entry.host])}>{entry.deleted ? '恢复配置' : '配置'}</Button>
+    {!entry.deleted && <Popconfirm title={`删除 ${entry.host} 的入口监控？`} description="仍有生效分配时禁止删除。仅需暂停探测时请关闭监控。" onConfirm={() => remove([entry.host])} disabled={deleting || switching}>
+      <Button danger type="link" size="small" icon={<DeleteOutlined />} disabled={deleting || saving || switching}>删除</Button>
+    </Popconfirm>}
+  </Space>;
 
   return <>
     {historyHost && <MonitoringHistoryModal host={historyHost} source={entries.find(row=>row.host===historyHost)?.pool_health ? 'pool' : 'entry'} onClose={() => setHistoryHost(undefined)} />}
@@ -151,16 +201,27 @@ export default function DispatchMonitorPanel({ probes, initialHost = '', live = 
       <Space wrap>
         <Input.Search allowClear value={search} onChange={event => { setSearch(event.target.value); setSelected([]); }} placeholder={active ? "搜索入口或来源" : "搜索入口、ID 范围或来源"} style={{ width: 280 }} />
         <Button icon={<ReloadOutlined />} loading={loading} onClick={() => load()}>刷新入口与状态</Button>
-        <Button type="primary" icon={<SettingOutlined />} disabled={!selected.length} onClick={() => configure(selected.map(String))}>批量配置{selected.length ? `（${selected.length}）` : ''}</Button>
+        <Button type="primary" icon={<SettingOutlined />} disabled={!selected.length || switching} onClick={() => configure(selected.map(String))}>批量配置{selected.length ? `（${selected.length}）` : ''}</Button>
+        {!showDeleted && <Button disabled={!canSwitch || deleting || saving || switching} onClick={() => setPendingSwitch(chosen)}
+          title="仅选择已启用的指定探针监控，最多 500 个">仅切换为全部探针</Button>}
         {!showDeleted && <Popconfirm title={`删除选中的 ${selected.length} 个入口监控？`} description="有生效分配时整批取消。仅需暂停探测时请在配置中关闭监控。" onConfirm={() => remove(selected.map(String))} disabled={!selected.length || selected.length > 500 || deleting}>
           <Button danger icon={<DeleteOutlined />} loading={deleting} disabled={!selected.length || selected.length > 500 || saving}>批量删除{selected.length ? `（${selected.length}）` : ''}</Button>
         </Popconfirm>}
-        <Select aria-label="入口监控视图" value={showDeleted ? 'deleted' : 'active'} onChange={value => changeView(value === 'deleted')} options={[{ value: 'active', label: '入口监控' }, { value: 'deleted', label: `已删除入口（${entries.filter(entry => entry.deleted).length}）` }]} style={{ minWidth: 160 }} />
+        <Select aria-label="入口监控视图" value={view} onChange={value => { setView(value); setSelected([]); }}
+          options={[
+            { value: 'active', label: '全部入口' }, { value: 'unbound', label: `启用未绑定（${unboundCount}）` },
+            { value: 'all', label: '全部探针模式' }, { value: 'selected', label: '指定探针模式' },
+            { value: 'deleted', label: `已删除入口（${entries.filter(entry => entry.deleted).length}）` },
+          ]} style={{ minWidth: 170 }} />
         <Typography.Text type="secondary">更新于 {time(calculatedAt)} · 每 15 秒刷新</Typography.Text>
       </Space>
+      {unboundCount > 0 && !showDeleted && <Alert type="warning" showIcon style={{ marginTop: 12 }}
+        message={`${unboundCount} 个入口已启用监控，但没有绑定探针`}
+        description={compact ? undefined : "请核对需要监测的入口。指定模式可切换为全部探针，自动模式会在探针启用后接管。"}
+        action={<Button size="small" onClick={() => { setView('unbound'); setSearch(''); setSelected([]); }}>查看未绑定</Button>} />}
       {error && <Alert type="error" showIcon message={error} description="当前显示可能是旧数据，请刷新后确认。" style={{ marginTop: 12 }} />}
     </div>
-    <Table<Entry> rowKey="host" dataSource={visible} loading={loading} scroll={{ x: 1000 }}
+    <Table<Entry> rowKey="host" dataSource={visible} loading={loading} size={compact ? "small" : "middle"} scroll={compact ? undefined : { x: 1090 }}
       rowSelection={{ selectedRowKeys: selected, onChange: setSelected }}
       pagination={{ defaultPageSize: 20, showSizeChanger: true }}
       locale={{ emptyText: showDeleted ? '暂无已删除入口' : '暂无可监控的节点入口，可检查节点下发地址或已删除入口' }}
@@ -186,27 +247,34 @@ export default function DispatchMonitorPanel({ probes, initialHost = '', live = 
         ]} />
         </div>)}
       </div> }}
-      columns={[
-        { title: '节点入口', dataIndex: 'host', width: 240, render: host => <Typography.Text copyable style={{ overflowWrap: 'anywhere' }}>{host}</Typography.Text> },
-        { title: active ? '端口' : 'port', dataIndex: 'check_port', width: active ? 120 : 80,
+      columns={compact ? [{title: '入口与监控', render: (_, entry) => <div style={{ overflowWrap: 'anywhere', lineHeight: 1.8 }}>
+        <Typography.Text strong copyable>{entry.host}</Typography.Text>
+        <div>{health(entry)}{(!!entry.id || !!entry.pool_health) && <span>端口 {entry.check_port}{entry.ports?.length ? ` · 附加 ${entry.ports.length} 个` : ''}</span>}</div>
+        <div>{probeScope(entry)}</div>
+        {actions(entry)}
+      </div>}] : [
+        { title: '节点入口', dataIndex: 'host', width: 195, render: host => <Typography.Text copyable style={{ overflowWrap: 'anywhere' }}>{host}</Typography.Text> },
+        { title: active ? '端口' : 'port', dataIndex: 'check_port', width: active ? 96 : 80,
           render: (port, entry) => <div>{active && !entry.id && !entry.pool_health ? '—' : port || '—'}
             {active && entry.pool_health && <div className="rp-sub">备用 IP 池</div>}
             {active && !!entry.ports?.length && <div className="rp-sub">附加 {entry.ports.length} 个
               {entry.ports.some(p => p.health === 'unhealthy') ? <span className="rp-health-unhealthy"> · 异常</span>
                 : entry.ports.some(p => p.health === 'unknown') ? ' · 待核实' : ' · 正常'}</div>}
           </div> },
-        { title: active ? '主端口监控' : '监控状态', width: 180, render: (_, entry) => active && entry.pool_health
-          ? <span className={'rp-health rp-health-'+entry.pool_health}>{healthLabels[entry.pool_health]}</span>
-          : <DispatchMonitorStatus entry={entry} /> },
-        { title: active ? '地址来源' : '下发 ID / ID 范围', render: (_, entry) => <Typography.Paragraph ellipsis={{ rows: 2, expandable: true, symbol: '展开' }} style={{ margin: 0, minWidth: 200, maxWidth: 450 }}>{active ? (entry.sources||[]).join('、') || '—' : scopeLabel(entry)}</Typography.Paragraph> },
-        { title: '探针', width: 90, render: (_, entry) => entry.pool_health ? '随备用池' : `${entry.states.filter(state => state.online).length} / ${entry.probe_ids.length}` },
-        { title: '操作', width: active ? 330 : 295, fixed: 'right', render: (_, entry) => <Space size={0}><Button type="link" href={(active ? '#/server/manage?host=' : '#/server/address?host=') + encodeURIComponent(entry.host)}>{active ? '查询去向' : '分配'}</Button><Button type="link" onClick={() => setHistoryHost(entry.host)}>历史</Button>
-          <Button type="link" icon={<SettingOutlined />} disabled={deleting} onClick={() => configure([entry.host])}>{entry.deleted ? '恢复配置' : '配置'}</Button>
-          {!entry.deleted && <Popconfirm title={`删除 ${entry.host} 的入口监控？`} description="仍有生效分配时禁止删除。仅需暂停探测时请关闭监控。" onConfirm={() => remove([entry.host])} disabled={deleting}>
-            <Button danger type="link" icon={<DeleteOutlined />} disabled={deleting || saving}>删除</Button>
-          </Popconfirm>}
-        </Space> },
+        { title: active ? '主端口监控' : '监控状态', width: 160, render: (_, entry) => health(entry) },
+        { title: active ? '地址来源' : '下发 ID / ID 范围', render: (_, entry) => <Typography.Paragraph ellipsis={{ rows: 2, expandable: true, symbol: '展开' }} style={{ margin: 0, overflowWrap: 'anywhere' }}>{active ? (entry.sources||[]).join('、') || '—' : scopeLabel(entry)}</Typography.Paragraph> },
+        { title: '探针范围', width: 132, render: (_, entry) => probeScope(entry) },
+        { title: '操作', width: active ? 285 : 268, fixed: 'right', render: (_, entry) => actions(entry) },
       ]} />
+    <Modal open={!!pendingSwitch.length} title={`切换 ${pendingSwitch.length} 个入口的探针范围`}
+      onOk={switchToAll} okText="切换为全部探针" onCancel={() => !switching && setPendingSwitch([])} cancelText="取消"
+      confirmLoading={switching} closable={!switching} maskClosable={!switching}>
+      <p>保留各入口的端口、间隔、超时和分配。当前与以后启用的探针都会接管，健康状态将等待新的检测结果。</p>
+      {!enabledProbes.length && <Alert type="warning" message="当前没有启用的探针，切换后将等待接入。" />}
+      <div style={{maxHeight: 245, overflow: 'auto', overflowWrap: 'anywhere'}}>
+        {pendingSwitch.map(entry => <div key={entry.id}>{entry.host} · {entry.check_port} · {entry.probe_ids.length ? `已指定 ${entry.probe_ids.length} 台` : '未绑定'}</div>)}
+      </div>
+    </Modal>
     <Modal open={!!editing.length} title={editing.length === 1 ? `入口监控 · ${editing[0]}` : `批量配置 ${editing.length} 个入口`} onCancel={() => !saving && setEditing([])}
       onOk={save} confirmLoading={saving} okText="保存" cancelText="取消" maskClosable={!saving} closable={!saving} forceRender>
       <Form form={form} layout="vertical" preserve={false}>
@@ -219,8 +287,14 @@ export default function DispatchMonitorPanel({ probes, initialHost = '', live = 
           <Select mode="tags" tokenSeparators={[' ', ',', '，', '、']} options={[]} notFoundContent={null}
             onChange={() => { changedPorts.current = true; }} placeholder="输入其他业务端口" allowClear/>
         </Form.Item>}
-        <Form.Item name="probe_ids" label="绑定探针" dependencies={['enabled']} rules={[({ getFieldValue }) => ({ validator: (_, ids) => getFieldValue('enabled') && !ids?.length ? Promise.reject(new Error('启用监控前请选择探针')) : Promise.resolve() })]}>
-          <Select mode="multiple" placeholder="选择已部署的探针" options={probes.filter(probe => probe.enabled).map(probe => ({ value: probe.id, label: `${probe.name} (#${probe.id})` }))} />
+        <Form.Item name="probe_mode" label="探针范围" rules={[{ required: true, message: '请选择探针范围' }]}
+          extra={mode === 'all' ? `当前启用 ${enabledProbes.length} 台。新增或重新启用的探针会自动接管。` : mode === 'selected' ? '仅使用所选探针，删除后需要重新指定。' : '批量配置将更新所有选中入口，请明确选择探针范围。'}>
+          <Select placeholder="选择探针范围" options={[{ value: 'all', label: '全部启用探针' }, { value: 'selected', label: '指定探针' }]} />
+        </Form.Item>
+        {mode === 'all' && !enabledProbes.length && <Alert type="warning" showIcon message="当前没有启用的探针，保存后将等待接入。" style={{marginBottom: 12}} />}
+        <Form.Item name="probe_ids" hidden={mode !== 'selected'} label="绑定探针" dependencies={['enabled','probe_mode']}
+          rules={[({ getFieldValue }) => ({ validator: (_, ids) => getFieldValue('probe_mode') === 'selected' && getFieldValue('enabled') && !ids?.length ? Promise.reject(new Error('启用监控前请选择探针')) : Promise.resolve() })]}>
+          <Select mode="multiple" placeholder="选择已部署的探针" options={enabledProbes.map(probe => ({ value: probe.id, label: `${probe.name} (#${probe.id})` }))} />
         </Form.Item>
         <Form.Item name="check_interval_sec" label="检测间隔（秒）" rules={[{ required: true }]}><InputNumber min={1} max={86400} /></Form.Item>
         <Form.Item name="tcp_timeout_ms" label="TCP 超时（毫秒）" rules={[{ required: true }]}><InputNumber min={1} max={60000} /></Form.Item>

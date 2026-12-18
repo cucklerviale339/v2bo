@@ -46,6 +46,7 @@ type DNSProbeHeartbeatResult struct {
 }
 
 type DNSProbeTask struct {
+	Kind             string `json:"kind,omitempty"`
 	TargetID         int64  `json:"target_id"`
 	GroupID          int64  `json:"group_id"`
 	RunID            int64  `json:"run_id,omitempty"`

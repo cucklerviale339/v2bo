@@ -35,7 +35,8 @@ func (c *isolatedProbeChecker) Check(_ context.Context, host string, port int, t
 	return probeagent.CheckResult{Success: true, LatencyMS: &ms, ResolvedIP: "192.0.2.77"}
 }
 
-func TestAIProbeQueueThroughAgentAndRouter(t *testing.T) {
+func newProbeLoopbackDatabase(t *testing.T) (*sql.DB, func(string, ...any)) {
+	t.Helper()
 	dsn := os.Getenv("DNS_FAILOVER_TEST_DSN")
 	if dsn == "" {
 		t.Skip("DNS_FAILOVER_TEST_DSN not set")
@@ -48,18 +49,18 @@ func TestAIProbeQueueThroughAgentAndRouter(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	defer root.Close()
-	ctx, cancel := context.WithTimeout(context.Background(), 45*time.Second)
-	defer cancel()
+	t.Cleanup(func() { root.Close() })
+	ctx, cancel := context.WithTimeout(context.Background(), 90*time.Second)
+	t.Cleanup(cancel)
 	schema := fmt.Sprintf("probe_loopback_%d", time.Now().UnixNano())
 	if _, err = root.ExecContext(ctx, "CREATE SCHEMA "+schema); err != nil {
 		t.Fatal(err)
 	}
-	defer func() {
+	t.Cleanup(func() {
 		if _, err := root.Exec("DROP SCHEMA " + schema + " CASCADE"); err != nil {
 			t.Error(err)
 		}
-	}()
+	})
 	q := u.Query()
 	q.Set("search_path", schema)
 	u.RawQuery = q.Encode()
@@ -67,7 +68,7 @@ func TestAIProbeQueueThroughAgentAndRouter(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	defer db.Close()
+	t.Cleanup(func() { db.Close() })
 	exec := func(query string, args ...any) {
 		t.Helper()
 		if _, err := db.ExecContext(ctx, query, args...); err != nil {
@@ -84,9 +85,15 @@ func TestAIProbeQueueThroughAgentAndRouter(t *testing.T) {
  INSERT INTO v2_server_group(id,name,created_at,updated_at) VALUES(1,'test',1,1);
  INSERT INTO v2_server_vmess(id,group_id,name,host,port,server_port,rate,network,"show",created_at,updated_at)
  VALUES(7,'[1]','fixture','entry.example.test','443',443,'1','tcp',1,1,1)`)
+	return db, exec
+}
+func TestAIProbeQueueThroughAgentAndRouter(t *testing.T) {
+	db, exec := newProbeLoopbackDatabase(t)
+	ctx, cancel := context.WithTimeout(context.Background(), 45*time.Second)
+	defer cancel()
 	cfg := config.Config{AdminPath: "localadmin"}
 	panel := admin.NewDBService(cfg, db)
-	if err = panel.InitializeDispatchMonitorSchema(ctx); err != nil {
+	if err := panel.InitializeDispatchMonitorSchema(ctx); err != nil {
 		t.Fatal(err)
 	}
 	created, err := panel.CreateDNSProbe(ctx, admin.DNSProbeCreateRequest{Name: "Local fixture"})
@@ -130,6 +137,7 @@ func TestAIProbeQueueThroughAgentAndRouter(t *testing.T) {
 		}
 	}
 	await("continuous failure", `SELECT EXISTS (SELECT FROM v2_dispatch_monitor_state WHERE monitor_id=7 AND probe_id=$1 AND NOT success)`, created.Probe.ID)
+	await("agent acknowledged one live entry and reported a failed check", `SELECT EXISTS(SELECT FROM v2_dns_probe_activity WHERE probe_id=$1 AND dns_at>0 AND monitor_at>0 AND dns_count=0 AND entry_count=1 AND port_count+pool_count+run_count=0 AND last_result_at>0)`, created.Probe.ID)
 	tx, err := db.BeginTx(ctx, nil)
 	if err != nil {
 		t.Fatal(err)

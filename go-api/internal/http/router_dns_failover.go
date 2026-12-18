@@ -118,11 +118,16 @@ func handleDNSFailoverProbes(w http.ResponseWriter, r *http.Request, service adm
 		if err != nil {
 			return writeDNSFailoverError(w, err)
 		}
+		activity := probeActivityByID(r.Context(), service)
 		data := make([]map[string]any, 0, len(probes))
 		for _, probe := range probes {
 			raw, _ := json.Marshal(probe)
 			item := map[string]any{}
 			_ = json.Unmarshal(raw, &item)
+			if activity != nil {
+				item["activity"] = activity[probe.ID]
+			}
+			item["instance_id"] = probeInstanceID(settings.ProbeAPIURL)
 			item["install_command"] = dnsFailoverInstallCommand(settings.ProbeAPIURL, probe.Secret, probe.Name)
 			data = append(data, item)
 		}
@@ -149,6 +154,7 @@ func handleDNSFailoverProbes(w http.ResponseWriter, r *http.Request, service adm
 		data := map[string]any{"probe": created.Probe}
 		if created.Secret != "" {
 			data["secret"] = created.Secret
+			data["instance_id"] = probeInstanceID(settings.ProbeAPIURL)
 			data["install_command"] = dnsFailoverInstallCommand(settings.ProbeAPIURL, created.Secret, created.Probe.Name)
 		}
 		writeJSON(w, http.StatusOK, map[string]any{"data": data})

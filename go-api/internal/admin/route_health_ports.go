@@ -61,9 +61,9 @@ func existingMonitorConfig(ctx context.Context, tx *sql.Tx, req DispatchMonitorS
 	err := tx.QueryRowContext(ctx, `SELECT m.id,m.check_port,m.enabled AND NOT m.deleted,
     NOT m.deleted AND (m.check_port,m.enabled,m.check_interval_sec,m.tcp_timeout_ms)=($2,$3,$4,$5)
     AND ARRAY(SELECT b.probe_id FROM v2_dispatch_monitor_probe b WHERE b.monitor_id=m.id ORDER BY b.probe_id) =
-        COALESCE($6::bigint[],ARRAY[]::bigint[])
+        COALESCE($6::bigint[],ARRAY[]::bigint[]) AND m.probe_mode=$7
     FROM v2_dispatch_monitor m WHERE m.host=$1 FOR UPDATE`,
-		req.Host, req.CheckPort, req.Enabled, req.CheckIntervalSec, req.TCPTimeoutMS, req.ProbeIDs).Scan(&id, &port, &active, &same)
+		req.Host, req.CheckPort, req.Enabled, req.CheckIntervalSec, req.TCPTimeoutMS, req.ProbeIDs, req.ProbeMode).Scan(&id, &port, &active, &same)
 	if errors.Is(err, sql.ErrNoRows) {
 		return 0, false, nil
 	}

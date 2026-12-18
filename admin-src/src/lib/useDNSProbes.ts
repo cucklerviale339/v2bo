@@ -1,11 +1,12 @@
 import { useCallback, useEffect, useRef, useState } from 'react';
 import { message } from 'antd';
 import { apiGet, unwrapList } from './api';
-import { ProbeStatus } from './dnsProbeStatus';
+import { ProbeActivity, ProbeStatus } from './dnsProbeStatus';
 
 export type DNSProbe = ProbeStatus & {
   id: number; name: string; version?: string; arch?: string; public_ip?: string;
   prewarm_count?: number; secret?: string; install_command?: string;
+  instance_id?: string; activity?: ProbeActivity;
 };
 
 export function useDNSProbes(live = true) {

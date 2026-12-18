@@ -904,12 +904,14 @@ func NewRouter(cfg config.Config, options ...Option) http.Handler {
 				handleDispatchChecks(w, r, state.admin, checkPath)
 				return
 			}
-			if checkPath == "dispatch-entries" || checkPath == "dispatch-entries/delete" {
+			if checkPath == "dispatch-entries" || checkPath == "dispatch-entries/delete" || checkPath == "dispatch-entries/auto-probes" {
 				w.Header().Set("Cache-Control", "no-store")
 				if _, ok := authenticateSupportSession(w, r, state.session, true); !ok {
 					return
 				}
-				if checkPath == "dispatch-entries/delete" {
+				if checkPath == "dispatch-entries/auto-probes" {
+					handleDNSDispatchAutomaticProbes(w, r, state.admin)
+				} else if checkPath == "dispatch-entries/delete" {
 					handleDNSDispatchEntriesDelete(w, r, state.admin)
 				} else {
 					handleDNSDispatchEntries(w, r, state.admin)

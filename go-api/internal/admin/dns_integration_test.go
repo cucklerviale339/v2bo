@@ -55,14 +55,14 @@ INSERT INTO v2_subscribe_access_log VALUES (1, 42)`); err != nil {
 	}
 	var token string
 	var oldRows, dnsTables int
-	var hasFleetState bool
+	var hasFleetState, hasActivity bool
 	if err := db.QueryRowContext(ctx, `SELECT token FROM v2_user WHERE id=42`).Scan(&token); err != nil || token != "unchanged-subscription" {
 		t.Fatalf("legacy user changed: %v", err)
 	}
 	if err := db.QueryRowContext(ctx, `SELECT count(*) FROM v2_subscribe_access_log WHERE user_id=42`).Scan(&oldRows); err != nil || oldRows != 1 {
 		t.Fatalf("legacy statistics changed: %v", err)
 	}
-	if err := db.QueryRowContext(ctx, `SELECT count(*), COALESCE(bool_or(table_name='v2_dns_probe_fleet_state'),false) FROM information_schema.tables WHERE table_schema=current_schema() AND table_name LIKE 'v2_dns_%'`).Scan(&dnsTables, &hasFleetState); err != nil || dnsTables != 11 || !hasFleetState {
+	if err := db.QueryRowContext(ctx, `SELECT count(*), COALESCE(bool_or(table_name='v2_dns_probe_fleet_state'),false),COALESCE(bool_or(table_name='v2_dns_probe_activity'),false) FROM information_schema.tables WHERE table_schema=current_schema() AND table_name LIKE 'v2_dns_%'`).Scan(&dnsTables, &hasFleetState, &hasActivity); err != nil || dnsTables != 12 || !hasFleetState || !hasActivity {
 		t.Fatalf("DNS schema incomplete: %d, fleet state=%v, error=%v", dnsTables, hasFleetState, err)
 	}
 	service := &DBService{db: db, dnsFailoverSchemaOK: true}

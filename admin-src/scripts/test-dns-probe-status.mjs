@@ -141,3 +141,27 @@ test('fleet separates shared exits, no heartbeat, disabled, stale and future tim
   assert.equal(probeFleetSummary([{ ...member, last_heartbeat_at:30 }], 1000).severity,'error');
   assert.equal(probeFleetSummary([member, { ...member, public_ip:'192.0.2.2' }], 1000).severity,'success');
 });
+
+test('task receipts separate empty, unknown, stale and partially reported work', () => {
+  const { probeWorkStatus, probeFleetSummary } = statusContext.exports;
+  const probe = { enabled: true, online: true, last_heartbeat_at: 1000, status_checked_at: 1000, received_at_ms: 1000 };
+  const activity = { dns_at: 999, monitor_at: 990, dns_count: 0, entry_count: 0, port_count: 0, pool_count: 0, run_count: 0, last_result_at: 905 };
+  const status = (data, at = 1200) => probeWorkStatus({ ...probe, activity: data }, at);
+  assert.equal(status(undefined).idle, false);
+  assert.equal(status(undefined).label, '任务未确认');
+  assert.equal(status(activity).idle, true);
+  assert.equal(probeFleetSummary([{ ...probe, activity }], 1200).issues.some(v => v.includes('没有领取任务')), true);
+  assert.equal(status({ ...activity, entry_count: 112, pool_count: 15, dns_count: 4, port_count: 2, run_count: 1 }).count, 134);
+  const pool = { ...activity, pool_count: 9 };
+  assert.equal(status(pool).label, '9 项任务 · 仅备用 IP');
+  assert.equal(status(pool).idle, false);
+  assert.equal(status({ ...pool, entry_count: 1 }).poolOnly, false);
+  assert.equal(status({ ...pool, dns_at: 0 }).poolOnly, false);
+  assert.equal(status({ ...pool, monitor_at: 909 }).poolOnly, false);
+  assert.equal(status({ ...pool, dns_count: 1 }).poolOnly, false);
+  assert.equal(status({ ...activity, monitor_at: 909 }).count, null);
+  assert.equal(status({ ...activity, monitor_at: 1001 }).label, '监控未确认');
+  assert.equal(status({ ...activity, dns_at: 0 }).label, 'DNS 未确认');
+  assert.equal(status(activity, 61000).label, '—');
+  assert.equal(probeWorkStatus({ ...probe, online: false, activity }, 1200).idle, false);
+});

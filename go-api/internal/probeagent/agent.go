@@ -36,6 +36,7 @@ type fileConfig struct {
 	Version  string `json:"version"`
 }
 type Task struct {
+	Kind             string `json:"kind,omitempty"`
 	TargetID         int64  `json:"target_id"`
 	GroupID          int64  `json:"group_id"`
 	RunID            int64  `json:"run_id,omitempty"`
@@ -74,6 +75,8 @@ type Agent struct {
 	auxiliary        bool
 	monitorTransport atomic.Bool
 	auxiliaryParent  *Agent
+	dnsReceipt       atomic.Pointer[taskReceipt]
+	monitorReceipt   atomic.Pointer[taskReceipt]
 }
 
 func LoadConfig(path string) (Config, error) {
@@ -323,6 +326,9 @@ func (a *Agent) tasks(ctx context.Context) ([]Task, error) {
 			return nil, errors.New("auxiliary task limit exceeded")
 		}
 	}
+	if err == nil {
+		a.acknowledgeTasks(payload.Data)
+	}
 	a.logOperationResult(ctx, "tasks", err)
 	return payload.Data, err
 }
@@ -372,6 +378,9 @@ func (a *Agent) request(ctx context.Context, method, path string, body any, targ
 		return err
 	}
 	req.Header.Set("Authorization", "Bearer "+a.cfg.Token)
+	if path == "/api/v1/probe/heartbeat" {
+		a.addTaskReceipts(req)
+	}
 	if body != nil {
 		req.Header.Set("Content-Type", "application/json")
 	}

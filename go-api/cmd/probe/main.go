@@ -37,7 +37,7 @@ func main() {
 		cfg.Version = *version
 	}
 	if cfg.Version == "" {
-		cfg.Version = "forest-probe"
+		cfg.Version = "forest-probe/2"
 	}
 	if cfg.Interval <= 0 {
 		cfg.Interval = 30 * time.Second

@@ -69,6 +69,11 @@ func handleDNSProbeHeartbeat(w http.ResponseWriter, r *http.Request, service adm
 		writeDNSProbeServiceError(w, err)
 		return
 	}
+	receipt := parseProbeReceipt(r.Header)
+	receipt.Reconnected = result.Reconnected
+	if receipt.DNS != nil || receipt.Monitor != nil || receipt.Reconnected {
+		recordProbeActivity(r, service, identity.ID, &receipt)
+	}
 	writeJSON(w, http.StatusOK, map[string]any{"data": result})
 }
 
@@ -120,6 +125,7 @@ func handleDispatchProbeTasks(w http.ResponseWriter, r *http.Request, service ad
 		tasks = append(tasks, extra...)
 	}
 
+	tasks = prioritizeContinuousChecks(tasks)
 	if len(tasks) > 1000 {
 		writeJSON(w, 409, map[string]any{"message": "每枚探针最多支持 1000 个新增监控目标，请减少目标或停用部分监控"})
 		return
@@ -132,6 +138,31 @@ func handleDispatchProbeTasks(w http.ResponseWriter, r *http.Request, service ad
 	w.Header().Set("Content-Type", "application/json")
 	w.WriteHeader(http.StatusOK)
 	_, _ = w.Write(payload)
+}
+
+// A queued manual run must never displace an entry, an additional port or a
+// pool health check. Unissued one-shots stay pending in the existing queue;
+// the oldest get the remaining slots on the next poll. Keep the hard failure
+// for an invalid configuration with too many continuous checks.
+func prioritizeContinuousChecks(tasks []admin.DNSProbeTask) []admin.DNSProbeTask {
+	if len(tasks) <= 1000 {
+		return tasks
+	}
+	continuous := make([]admin.DNSProbeTask, 0, 1000)
+	for _, task := range tasks {
+		if task.Kind != "run" {
+			continuous = append(continuous, task)
+		}
+	}
+	for _, task := range tasks {
+		if len(continuous) >= 1000 {
+			break
+		}
+		if task.Kind == "run" {
+			continuous = append(continuous, task)
+		}
+	}
+	return continuous
 }
 
 func handleDNSProbeResults(w http.ResponseWriter, r *http.Request, service admin.DNSProbeService) {
@@ -185,6 +216,9 @@ func handleDNSProbeResults(w http.ResponseWriter, r *http.Request, service admin
 	// A legacy endpoint never depends on auxiliary writes. Previous mixed batches
 	// are acknowledged as skipped for negatives; new agents use monitor-results.
 	if r.URL.Path != "/api/v1/probe/monitor-results" {
+		if result.Accepted > 0 {
+			recordProbeActivity(r, service, identity.ID, nil)
+		}
 		result.Skipped += len(dispatch.Results) + len(checks.Results)
 		writeJSON(w, http.StatusOK, map[string]any{"data": result})
 		return
@@ -213,17 +247,19 @@ func handleDNSProbeResults(w http.ResponseWriter, r *http.Request, service admin
 		}
 		var extra admin.DNSProbeReportResult
 		extra, err = monitor.ReportDispatchProbeResults(r.Context(), identity.ID, dispatch)
-		result.Accepted += extra.Accepted
-		result.Duplicates += extra.Duplicates
-		result.Skipped += extra.Skipped
 		if err != nil {
+			if result.Accepted > 0 {
+				recordProbeActivity(r, service, identity.ID, nil)
+			}
 			writeDNSProbeServiceError(w, err)
 			return
 		}
+		result.Accepted += extra.Accepted
+		result.Duplicates += extra.Duplicates
+		result.Skipped += extra.Skipped
 	}
-	if err != nil {
-		writeDNSProbeServiceError(w, err)
-		return
+	if result.Accepted > 0 {
+		recordProbeActivity(r, service, identity.ID, nil)
 	}
 	writeJSON(w, http.StatusOK, map[string]any{"data": result})
 }

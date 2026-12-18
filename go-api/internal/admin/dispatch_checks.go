@@ -653,10 +653,13 @@ func (s *DBService) deleteDispatchPool(ctx context.Context, ids []int64, onlyFau
 func checkDispatchCapacity(ctx context.Context, tx *sql.Tx) error {
 	var total int64
 	err := tx.QueryRowContext(ctx, `SELECT (SELECT count(*) FROM v2_dispatch_check_target WHERE kind='pool' AND enabled)+
+ GREATEST((SELECT count(DISTINCT m.id)+count(t.id) FROM v2_dispatch_monitor m
+ LEFT JOIN v2_dispatch_monitor_port t ON t.monitor_id=m.id
+ WHERE m.probe_mode='all' AND m.enabled AND NOT m.deleted),
  COALESCE((SELECT max(n) FROM (SELECT count(*)+sum(coalesce(t.extra,0))::bigint n FROM v2_dispatch_monitor m
  JOIN v2_dispatch_monitor_probe b ON b.monitor_id=m.id
  LEFT JOIN (SELECT monitor_id,count(*) extra FROM v2_dispatch_monitor_port GROUP BY monitor_id) t ON t.monitor_id=m.id
- WHERE m.enabled AND NOT m.deleted GROUP BY b.probe_id) counts),0)`).Scan(&total)
+ WHERE m.enabled AND NOT m.deleted GROUP BY b.probe_id) counts),0))`).Scan(&total)
 	if err != nil {
 		return err
 	}
@@ -915,7 +918,7 @@ func (s *DBService) ListDispatchCheckTasks(ctx context.Context, pid int64) ([]DN
 	if err := s.syncDispatchPoolBindings(ctx, pid); err != nil {
 		return nil, err
 	}
-	rows, err := s.db.QueryContext(ctx, `SELECT t.id,t.host,t.port,t.tcp_timeout_ms,t.check_interval_sec,t.version,b.session
+	rows, err := s.db.QueryContext(ctx, `SELECT t.id,t.host,t.port,t.tcp_timeout_ms,t.check_interval_sec,t.version,b.session,t.kind
  FROM v2_dispatch_check_target t JOIN v2_dispatch_check_binding b ON b.target_id=t.id
  JOIN v2_dns_probe p ON p.id=b.probe_id AND p.enabled=1 LEFT JOIN v2_dispatch_check_run r ON r.id=t.run_id
  WHERE b.probe_id=$1 AND t.enabled AND (t.kind='pool' OR (r.status='running' AND b.reported_at IS NULL)) ORDER BY t.id`, pid)
@@ -927,7 +930,7 @@ func (s *DBService) ListDispatchCheckTasks(ctx context.Context, pid int64) ([]DN
 	for rows.Next() {
 		var x DNSProbeTask
 		var id int64
-		if err = rows.Scan(&id, &x.CheckHost, &x.CheckPort, &x.TCPTimeoutMS, &x.CheckIntervalSec, &x.TargetVersion, &x.RunID); err != nil {
+		if err = rows.Scan(&id, &x.CheckHost, &x.CheckPort, &x.TCPTimeoutMS, &x.CheckIntervalSec, &x.TargetVersion, &x.RunID, &x.Kind); err != nil {
 			return nil, err
 		}
 		x.TargetID = -(dispatchCheckOffset + id)

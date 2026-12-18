@@ -32,12 +32,12 @@ func TestRouterProbeInstallRendersValidatedScript(t *testing.T) {
 			t.Fatalf("script missing %q: %s", want, body)
 		}
 	}
-	for _, want := range []string{"systemctl enable forest-probe.service", "systemctl restart forest-probe.service"} {
+	for _, want := range []string{`systemctl enable "$UNIT"`, `systemctl restart "$UNIT"`, `UNIT="forest-probe-$INSTANCE.service"`, `CONFIG_DIR="/etc/forest-probe/instances/$INSTANCE"`} {
 		if !strings.Contains(body, want) {
 			t.Fatalf("script missing update activation command %q: %s", want, body)
 		}
 	}
-	if strings.Contains(body, "systemctl enable --now forest-probe.service") {
+	if strings.Contains(body, `systemctl enable --now "$UNIT"`) {
 		t.Fatalf("installer would leave an already-running probe on the old binary: %s", body)
 	}
 	if strings.Contains(body, "internal-upstream.example") {
@@ -117,6 +117,9 @@ func TestProbeInstallOnlyAllowsHTTPSOrExplicitLoopbackHTTP(t *testing.T) {
 		localFlag bool
 	}{
 		{"https%3A%2F%2Fprobe.example.com", 200, false},
+		{"https%3A%2F%2F%3A443", 400, false},
+		{"https%3A%2F%2Fprobe.example.com%3A65536", 400, false},
+		{"https%3A%2F%2Fprobe.example.com%3A0", 400, false},
 		{"http%3A%2F%2Fprobe.example.com", 400, false},
 		{"http%3A%2F%2F127.0.0.1%3A8080", 200, true},
 		{"https%3A%2F%2Fprobe.example.com%3Fkey%3Dtest", 400, false},

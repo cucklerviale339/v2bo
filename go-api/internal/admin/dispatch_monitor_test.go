@@ -36,7 +36,7 @@ func TestDispatchMonitorSaveCustomPortAndBindingValidation(t *testing.T) {
 	mock.ExpectExec(`SELECT pg_advisory_xact_lock`).WillReturnResult(sqlmock.NewResult(0, 0))
 	mock.ExpectQuery(`SELECT enabled FROM v2_dns_probe WHERE id=\$1 FOR SHARE`).WithArgs(int64(7)).WillReturnRows(sqlmock.NewRows([]string{"enabled"}).AddRow(1))
 	mock.ExpectQuery(`SELECT enabled FROM v2_entry_routing`).WillReturnRows(sqlmock.NewRows([]string{"enabled"}).AddRow(false))
-	mock.ExpectQuery(`INSERT INTO v2_dispatch_monitor.*version=v2_dispatch_monitor.version\+1 RETURNING id`).WithArgs("entry.example", int64(18443), true, int64(10), int64(500)).WillReturnRows(sqlmock.NewRows([]string{"id"}).AddRow(3))
+	mock.ExpectQuery(`INSERT INTO v2_dispatch_monitor.*version=v2_dispatch_monitor.version\+1 RETURNING id`).WithArgs("entry.example", int64(18443), true, int64(10), int64(500), ProbeModeSelected).WillReturnRows(sqlmock.NewRows([]string{"id"}).AddRow(3))
 	mock.ExpectExec(`DELETE FROM v2_dispatch_monitor_probe WHERE monitor_id=\$1`).WithArgs(int64(3)).WillReturnResult(sqlmock.NewResult(0, 1))
 	mock.ExpectExec(`INSERT INTO v2_dispatch_monitor_probe`).WithArgs(int64(3), int64(7)).WillReturnResult(sqlmock.NewResult(0, 1))
 	mock.ExpectQuery(`SELECT \(SELECT count`).WillReturnRows(sqlmock.NewRows([]string{"count"}).AddRow(1))
@@ -131,7 +131,7 @@ func TestDispatchMonitorListShowsOwnershipAndMasksExpiredResults(t *testing.T) {
 	s.nodeAddressSchemaOK = true
 	// The retained address is also in the active catalog. It must be shown once.
 	mock.ExpectQuery(`SELECT DISTINCT host FROM v2_entry_maintenance WHERE host<>'' ORDER BY host`).WillReturnRows(sqlmock.NewRows([]string{"host"}).AddRow("entry.example"))
-	mock.ExpectQuery(`SELECT id,host,check_port`).WillReturnRows(sqlmock.NewRows([]string{"id", "host", "port", "enabled", "interval", "timeout", "deleted"}).AddRow(3, "entry.example", 18443, true, 10, 500, false).AddRow(4, "removed.example", 443, true, 10, 500, false))
+	mock.ExpectQuery(`SELECT id,host,check_port`).WillReturnRows(sqlmock.NewRows([]string{"id", "host", "port", "enabled", "interval", "timeout", "deleted", "mode", "version"}).AddRow(3, "entry.example", 18443, true, 10, 500, false, "selected", 1).AddRow(4, "removed.example", 443, true, 10, 500, false, "all", 2))
 	now := time.Now().Unix()
 	mock.ExpectQuery(`SELECT b.monitor_id,p.id,p.name`).WillReturnRows(sqlmock.NewRows([]string{"monitor", "probe", "name", "enabled", "heartbeat", "success", "latency", "error", "ip", "reported"}).AddRow(3, 7, "fresh", 1, now, true, 12, "", "192.0.2.1", now).AddRow(3, 8, "stale", 1, now, true, 12, "", "192.0.2.2", now-100))
 	mock.ExpectQuery(`SELECT t.monitor_id,t.port`).WillReturnRows(sqlmock.NewRows([]string{"id", "port"}))

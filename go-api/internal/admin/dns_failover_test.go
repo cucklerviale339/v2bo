@@ -28,6 +28,9 @@ func TestDNSFailoverSettingsValidateNormalizeAndPersistProbeAPIURL(t *testing.T)
 	for _, rawURL := range []string{
 		"http://probe.example.com",
 		"ftp://probe.example.com",
+		"https://:443",
+		"https://probe.example.com:65536",
+		"https://probe.example.com:0",
 		"https://probe.example.com/path?token=secret",
 	} {
 		if _, err := service.SaveDNSFailoverSettings(context.Background(), DNSFailoverSettingsSaveRequest{ProbeAPIURL: rawURL}); err == nil || !strings.Contains(err.Error(), "探针接入地址") {
@@ -103,10 +106,15 @@ func TestDNSFailoverProbeSecretIsPersistedAndReturnedInList(t *testing.T) {
 
 	service := &DBService{db: db, dnsFailoverSchemaOK: true}
 	hashMatcher := &dnsProbeTokenHashMatcher{}
+	mock.ExpectBegin()
+	mock.ExpectExec(`SELECT pg_advisory_xact_lock`).WillReturnResult(sqlmock.NewResult(0, 0))
+	mock.ExpectQuery(`SELECT EXISTS.*pg_attribute`).WillReturnRows(sqlmock.NewRows([]string{"ready"}).AddRow(false))
+
 	mock.ExpectQuery(`INSERT INTO v2_dns_probe \(name, token_hash, token_plaintext, enabled, created_at, updated_at\)\s+VALUES \(\$1, \$2, \$3, 1, \$4, \$5\)\s+RETURNING id, created_at, updated_at`).
 		WithArgs("北京探针", hashMatcher, sqlmock.AnyArg(), sqlmock.AnyArg(), sqlmock.AnyArg()).
 		WillReturnRows(sqlmock.NewRows([]string{"id", "created_at", "updated_at"}).AddRow(int64(7), int64(100), int64(100)))
 
+	mock.ExpectCommit()
 	created, err := service.CreateDNSProbe(context.Background(), DNSProbeCreateRequest{Name: " 北京探针 "})
 	if err != nil {
 		t.Fatalf("CreateDNSProbe: %v", err)
@@ -195,6 +203,8 @@ func TestDNSFailoverProbeListAndRevoke(t *testing.T) {
 	}
 
 	mock.ExpectBegin()
+	mock.ExpectExec(`SELECT pg_advisory_xact_lock`).WillReturnResult(sqlmock.NewResult(0, 0))
+	mock.ExpectQuery(`SELECT EXISTS.*pg_attribute`).WillReturnRows(sqlmock.NewRows([]string{"ready"}).AddRow(true))
 	mock.ExpectQuery(`SELECT enabled FROM v2_dns_probe WHERE id = \$1 FOR UPDATE`).
 		WithArgs(int64(3)).WillReturnRows(sqlmock.NewRows([]string{"enabled"}).AddRow(int64(1)))
 	mock.ExpectExec(`UPDATE v2_dns_probe SET enabled = \$2, updated_at = \$3 WHERE id = \$1`).
@@ -210,12 +220,17 @@ func TestDNSFailoverProbeListAndRevoke(t *testing.T) {
 		WithArgs(int64(3)).WillReturnResult(sqlmock.NewResult(0, 1))
 	mock.ExpectExec(`DELETE FROM v2_dns_probe_target_state WHERE probe_id = \$1`).
 		WithArgs(int64(3)).WillReturnResult(sqlmock.NewResult(0, 1))
+	mock.ExpectExec(`UPDATE v2_dns_probe_activity SET`).WithArgs(int64(3)).WillReturnResult(sqlmock.NewResult(0, 1))
+	mock.ExpectExec(`WITH detached AS`).WithArgs(int64(3)).WillReturnResult(sqlmock.NewResult(0, 1))
+	mock.ExpectExec(`INSERT INTO v2_dispatch_monitor_probe`).WithArgs(int64(3)).WillReturnResult(sqlmock.NewResult(0, 0))
 	mock.ExpectCommit()
 	if ok, err := service.SetDNSProbeEnabled(context.Background(), 3, false); err != nil || !ok {
 		t.Fatalf("SetDNSProbeEnabled revoke = %v, %v", ok, err)
 	}
 
 	mock.ExpectBegin()
+	mock.ExpectExec(`SELECT pg_advisory_xact_lock`).WillReturnResult(sqlmock.NewResult(0, 0))
+	mock.ExpectQuery(`SELECT EXISTS.*pg_attribute`).WillReturnRows(sqlmock.NewRows([]string{"ready"}).AddRow(true))
 	mock.ExpectQuery(`SELECT enabled FROM v2_dns_probe WHERE id = \$1 FOR UPDATE`).
 		WithArgs(int64(3)).WillReturnRows(sqlmock.NewRows([]string{"enabled"}).AddRow(int64(0)))
 	mock.ExpectExec(`UPDATE v2_dns_probe SET enabled = \$2, updated_at = \$3 WHERE id = \$1`).
@@ -231,6 +246,9 @@ func TestDNSFailoverProbeListAndRevoke(t *testing.T) {
 		WithArgs(int64(3)).WillReturnResult(sqlmock.NewResult(0, 1))
 	mock.ExpectExec(`DELETE FROM v2_dns_probe_target_state WHERE probe_id = \$1`).
 		WithArgs(int64(3)).WillReturnResult(sqlmock.NewResult(0, 1))
+	mock.ExpectExec(`UPDATE v2_dns_probe_activity SET`).WithArgs(int64(3)).WillReturnResult(sqlmock.NewResult(0, 1))
+	mock.ExpectExec(`WITH detached AS`).WithArgs(int64(3)).WillReturnResult(sqlmock.NewResult(0, 1))
+	mock.ExpectExec(`INSERT INTO v2_dispatch_monitor_probe`).WithArgs(int64(3)).WillReturnResult(sqlmock.NewResult(0, 0))
 	mock.ExpectCommit()
 	if ok, err := service.SetDNSProbeEnabled(context.Background(), 3, true); err != nil || !ok {
 		t.Fatalf("SetDNSProbeEnabled enable = %v, %v", ok, err)
@@ -281,6 +299,8 @@ func TestDNSFailoverRowsAffectedErrorIsNotReportedAsMissing(t *testing.T) {
 	dbErr := errors.New("rows affected unavailable")
 
 	mock.ExpectBegin()
+	mock.ExpectExec(`SELECT pg_advisory_xact_lock`).WillReturnResult(sqlmock.NewResult(0, 0))
+	mock.ExpectQuery(`SELECT EXISTS.*pg_attribute`).WillReturnRows(sqlmock.NewRows([]string{"ready"}).AddRow(true))
 	mock.ExpectQuery(`SELECT enabled FROM v2_dns_probe WHERE id = \$1 FOR UPDATE`).
 		WithArgs(int64(3)).WillReturnRows(sqlmock.NewRows([]string{"enabled"}).AddRow(int64(1)))
 	mock.ExpectExec(`UPDATE v2_dns_probe SET enabled = \$2, updated_at = \$3 WHERE id = \$1`).

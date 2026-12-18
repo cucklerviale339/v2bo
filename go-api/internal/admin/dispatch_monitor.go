@@ -19,6 +19,7 @@ import (
 )
 
 type DispatchMonitorSaveRequest struct {
+	ProbeMode        string  `json:"probe_mode,omitempty"`
 	AdditionalPorts  []int64 `json:"additional_ports"`
 	Host             string  `json:"host"`
 	CheckPort        int64   `json:"check_port"`
@@ -29,6 +30,8 @@ type DispatchMonitorSaveRequest struct {
 }
 
 type DispatchMonitor struct {
+	ProbeMode string `json:"probe_mode"`
+	Version   int64  `json:"version"`
 	usersvc.DispatchEntry
 	PoolHealth       string                 `json:"pool_health,omitempty"`
 	Ports            []DispatchMonitorPort  `json:"ports,omitempty"`
@@ -75,6 +78,7 @@ check_port INTEGER NOT NULL CHECK (check_port BETWEEN 1 AND 65535), enabled BOOL
 check_interval_sec INTEGER NOT NULL CHECK(check_interval_sec BETWEEN 1 AND 86400),
 tcp_timeout_ms INTEGER NOT NULL CHECK(tcp_timeout_ms BETWEEN 1 AND 60000), version BIGINT NOT NULL DEFAULT 1)`,
 		`ALTER TABLE v2_dispatch_monitor ADD COLUMN IF NOT EXISTS deleted BOOLEAN NOT NULL DEFAULT FALSE`,
+		`ALTER TABLE v2_dispatch_monitor ADD COLUMN IF NOT EXISTS probe_mode TEXT NOT NULL DEFAULT 'selected' CHECK (probe_mode IN ('selected','all'))`,
 		dispatchRestartSchema,
 		`CREATE TABLE IF NOT EXISTS v2_dispatch_monitor_probe (
 monitor_id BIGINT NOT NULL REFERENCES v2_dispatch_monitor(id) ON DELETE CASCADE,
@@ -100,6 +104,12 @@ FOREIGN KEY(monitor_id,probe_id) REFERENCES v2_dispatch_monitor_probe(monitor_id
 		return err
 	}
 	defer tx.Rollback()
+	if _, err = tx.ExecContext(ctx, `SELECT pg_advisory_xact_lock(7642309023)`); err != nil {
+		return err
+	}
+	if err = syncAutoProbeBindings(ctx, tx, 0); err != nil {
+		return err
+	}
 	// Only service startup may bridge sessions. Reconnects and configuration
 	// changes still invalidate old runs; queued old reports remain rejected.
 	if _, err = tx.ExecContext(ctx, `INSERT INTO v2_dispatch_monitor_restart(monitor_id,probe_id,version,from_run,to_run,created_at) SELECT b.monitor_id,b.probe_id,m.version,b.run_id,b.run_id+1,EXTRACT(EPOCH FROM clock_timestamp())::bigint FROM v2_dispatch_monitor_probe b JOIN v2_dispatch_monitor m ON m.id=b.monitor_id ON CONFLICT DO NOTHING`); err != nil {
@@ -221,16 +231,16 @@ func (s *DBService) readDispatchMonitorsAt(ctx context.Context, q dispatchQuerye
 	byID := make(map[int64]int)
 	for _, entry := range entries {
 		byHost[entry.Host] = len(result)
-		result = append(result, DispatchMonitor{DispatchEntry: entry, CheckPort: 443, CheckIntervalSec: 30, TCPTimeoutMS: 3000, ProbeIDs: []int64{}, States: []DispatchMonitorState{}})
+		result = append(result, DispatchMonitor{DispatchEntry: entry, ProbeMode: ProbeModeAll, CheckPort: 443, CheckIntervalSec: 30, TCPTimeoutMS: 3000, ProbeIDs: []int64{}, States: []DispatchMonitorState{}})
 	}
-	rows, err := q.QueryContext(ctx, `SELECT id,host,check_port,enabled,check_interval_sec,tcp_timeout_ms,deleted FROM v2_dispatch_monitor ORDER BY id`)
+	rows, err := q.QueryContext(ctx, `SELECT id,host,check_port,enabled,check_interval_sec,tcp_timeout_ms,deleted,probe_mode,version FROM v2_dispatch_monitor ORDER BY id`)
 	if err != nil {
 		return nil, err
 	}
 	for rows.Next() {
 		var m DispatchMonitor
 		var host string
-		if err := rows.Scan(&m.ID, &host, &m.CheckPort, &m.Enabled, &m.CheckIntervalSec, &m.TCPTimeoutMS, &m.Deleted); err != nil {
+		if err := rows.Scan(&m.ID, &host, &m.CheckPort, &m.Enabled, &m.CheckIntervalSec, &m.TCPTimeoutMS, &m.Deleted, &m.ProbeMode, &m.Version); err != nil {
 			rows.Close()
 			return nil, err
 		}
@@ -342,14 +352,23 @@ func (s *DBService) SaveDispatchMonitor(ctx context.Context, req DispatchMonitor
 			return fmt.Errorf("%w: 仅允许为维护保留的原址恢复同端口监控", ErrDNSProbeInvalidRequest)
 		}
 	}
-	for _, id := range req.ProbeIDs {
-		var enabled int64
-		err := tx.QueryRowContext(ctx, `SELECT enabled FROM v2_dns_probe WHERE id=$1 FOR SHARE`, id).Scan(&enabled)
-		if errors.Is(err, sql.ErrNoRows) || (err == nil && enabled != 1) {
-			return fmt.Errorf("%w: 请选择已启用的探针", ErrDNSProbeInvalidRequest)
+	if req.ProbeMode == ProbeModeAll {
+		if req.Enabled {
+			req.ProbeIDs, err = enabledMonitorProbeIDs(ctx, tx)
+			if err != nil {
+				return err
+			}
 		}
-		if err != nil {
-			return err
+	} else {
+		for _, id := range req.ProbeIDs {
+			var enabled int64
+			err := tx.QueryRowContext(ctx, `SELECT enabled FROM v2_dns_probe WHERE id=$1 FOR SHARE`, id).Scan(&enabled)
+			if errors.Is(err, sql.ErrNoRows) || (err == nil && enabled != 1) {
+				return fmt.Errorf("%w: 请选择已启用的探针", ErrDNSProbeInvalidRequest)
+			}
+			if err != nil {
+				return err
+			}
 		}
 	}
 	routed, err := routeLifecycleActive(ctx, tx)
@@ -393,9 +412,9 @@ func (s *DBService) SaveDispatchMonitor(ctx context.Context, req DispatchMonitor
 		}
 	}
 	var id int64
-	err = tx.QueryRowContext(ctx, `INSERT INTO v2_dispatch_monitor(host,check_port,enabled,check_interval_sec,tcp_timeout_ms)
-VALUES($1,$2,$3,$4,$5) ON CONFLICT(host) DO UPDATE SET check_port=EXCLUDED.check_port,enabled=EXCLUDED.enabled,
-check_interval_sec=EXCLUDED.check_interval_sec,tcp_timeout_ms=EXCLUDED.tcp_timeout_ms,deleted=FALSE,version=v2_dispatch_monitor.version+1 RETURNING id`, req.Host, req.CheckPort, req.Enabled, req.CheckIntervalSec, req.TCPTimeoutMS).Scan(&id)
+	err = tx.QueryRowContext(ctx, `INSERT INTO v2_dispatch_monitor(host,check_port,enabled,check_interval_sec,tcp_timeout_ms,probe_mode)
+VALUES($1,$2,$3,$4,$5,$6) ON CONFLICT(host) DO UPDATE SET check_port=EXCLUDED.check_port,enabled=EXCLUDED.enabled,probe_mode=EXCLUDED.probe_mode,
+check_interval_sec=EXCLUDED.check_interval_sec,tcp_timeout_ms=EXCLUDED.tcp_timeout_ms,deleted=FALSE,version=v2_dispatch_monitor.version+1 RETURNING id`, req.Host, req.CheckPort, req.Enabled, req.CheckIntervalSec, req.TCPTimeoutMS, req.ProbeMode).Scan(&id)
 	if err != nil {
 		return err
 	}
@@ -425,6 +444,16 @@ func normalizeDispatchMonitorSave(req *DispatchMonitorSaveRequest) error {
 	if !addrutil.IsIPOrHostname(req.Host) || req.CheckPort < 1 || req.CheckPort > 65535 || req.CheckIntervalSec < 1 || req.CheckIntervalSec > 86400 || req.TCPTimeoutMS < 1 || req.TCPTimeoutMS > 60000 || len(req.ProbeIDs) > 500 {
 		return fmt.Errorf("%w: 请检查入口、端口和探测策略", ErrDNSProbeInvalidRequest)
 	}
+	// Older clients send only explicit IDs. Never widen their selection.
+	if req.ProbeMode == "" {
+		req.ProbeMode = ProbeModeSelected
+	}
+	if req.ProbeMode != ProbeModeSelected && req.ProbeMode != ProbeModeAll {
+		return fmt.Errorf("%w: 探针范围无效", ErrDNSProbeInvalidRequest)
+	}
+	if req.ProbeMode == ProbeModeAll && len(req.ProbeIDs) != 0 {
+		return fmt.Errorf("%w: 自动模式无需指定探针", ErrDNSProbeInvalidRequest)
+	}
 	seen := make(map[int64]bool)
 	ids := make([]int64, 0, len(req.ProbeIDs))
 	for _, id := range req.ProbeIDs {
@@ -436,7 +465,7 @@ func normalizeDispatchMonitorSave(req *DispatchMonitorSaveRequest) error {
 			ids = append(ids, id)
 		}
 	}
-	if req.Enabled && len(ids) == 0 {
+	if req.Enabled && req.ProbeMode == ProbeModeSelected && len(ids) == 0 {
 		return fmt.Errorf("%w: 启用监控前请选择探针", ErrDNSProbeInvalidRequest)
 	}
 	sort.Slice(ids, func(i, j int) bool { return ids[i] < ids[j] })
@@ -579,6 +608,10 @@ WHERE b.probe_id=$1 AND p.enabled=1 AND m.enabled AND NOT m.deleted ORDER BY 1`,
 			return nil, err
 		}
 		if hosts[task.CheckHost] {
+			task.Kind = "entry"
+			if task.TargetID >= dispatchPortOffset {
+				task.Kind = "port"
+			}
 			task.TargetID = -task.TargetID
 			tasks = append(tasks, task)
 		}

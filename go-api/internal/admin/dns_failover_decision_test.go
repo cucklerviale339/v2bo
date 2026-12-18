@@ -102,6 +102,7 @@ func expectAdminDNSFailoverSchema(mock sqlmock.Sqlmock) {
 	for _, table := range []string{
 		"v2_dns_probe_fleet_state",
 		"v2_dns_probe",
+		"v2_dns_probe_activity",
 		"v2_dns_failover_group",
 		"v2_dns_failover_target",
 		"v2_dns_failover_group_probe",

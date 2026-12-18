@@ -57,7 +57,7 @@ func cloneDispatchPoolMonitorAtPort(ctx context.Context, tx *sql.Tx, source int6
 		}
 	}
 	var id int64
-	if err = tx.QueryRowContext(ctx, `INSERT INTO v2_dispatch_monitor(host,check_port,enabled,check_interval_sec,tcp_timeout_ms) VALUES($1,$2,TRUE,$3,$4) RETURNING id`, host, port, interval, timeout).Scan(&id); err != nil {
+	if err = tx.QueryRowContext(ctx, `INSERT INTO v2_dispatch_monitor(host,check_port,enabled,check_interval_sec,tcp_timeout_ms,probe_mode) SELECT $1,$2,TRUE,$3,$4,probe_mode FROM v2_dispatch_monitor WHERE id=$5 RETURNING id`, host, port, interval, timeout, source).Scan(&id); err != nil {
 		return 0, err
 	}
 	result, err := tx.ExecContext(ctx, `INSERT INTO v2_dispatch_monitor_probe(monitor_id,probe_id) SELECT $2,b.probe_id FROM v2_dispatch_monitor_probe b JOIN v2_dns_probe p ON p.id=b.probe_id AND p.enabled=1 WHERE b.monitor_id=$1`, source, id)
@@ -75,23 +75,8 @@ func cloneDispatchPoolMonitorAtPort(ctx context.Context, tx *sql.Tx, source int6
 func lockPoolMonitorProbes(ctx context.Context, tx *sql.Tx) error {
 	// Reporters lock probes before monitors. Take the same order before retiring
 	// any old monitor, including probes no longer bound to the source entrance.
-	rows, err := tx.QueryContext(ctx, `SELECT id FROM v2_dns_probe WHERE enabled=1 ORDER BY id FOR SHARE`)
-	if err != nil {
-		return err
-	}
-	for rows.Next() {
-		var id int64
-		if err = rows.Scan(&id); err != nil {
-			rows.Close()
-			return err
-		}
-	}
-	err = rows.Err()
-	rows.Close()
-	if err != nil {
-		return err
-	}
-	return nil
+	_, err := enabledMonitorProbeIDs(ctx, tx)
+	return err
 }
 
 // The caller has verified that the host has no current owners and taken
