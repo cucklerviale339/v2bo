@@ -63,7 +63,7 @@ func (s *DBService) DispatchEntries(ctx context.Context) ([]DispatchEntry, error
 	if err := projectScopedOrigins(ctx, s.db, nodes.addresses); err != nil {
 		return nil, err
 	}
-	assignments, err := loadInvestigationAssignments(ctx, s.db, 0, nil, 0)
+	assignments, err := loadMonitorAssignments(ctx, s.db)
 	if err != nil {
 		return nil, err
 	}

@@ -548,6 +548,10 @@ VALUES($1,$2,$3,$4,$5,$6,NULLIF($7,'')::jsonb)`, root, group, kind, first, time.
 }
 func (s *DBService) invalidateDispatchCatalog() {
 	s.dispatchCacheMu.Lock()
+	if s.dispatchCacheLoading != nil {
+		close(s.dispatchCacheLoading)
+		s.dispatchCacheLoading = nil
+	}
 	s.dispatchCacheAt = time.Time{}
 	s.dispatchCachedHosts = nil
 	s.dispatchCachedScopes = nil

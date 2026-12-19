@@ -141,10 +141,7 @@ func (s *DBService) prepareDispatchHistory(ctx context.Context) *dispatchHistory
 	}
 	// Share the five-second catalog snapshot with task generation, never resolve
 	// every user's ownership separately for every target or every sample.
-	_, err := s.dispatchTaskHosts(historyCtx)
-	s.dispatchCacheMu.Lock()
-	scopes := s.dispatchCachedScopes
-	s.dispatchCacheMu.Unlock()
+	_, scopes, err := s.dispatchTaskCatalog(historyCtx)
 	return &dispatchHistoryBatch{scopes: scopes, scopesKnown: err == nil && scopes != nil}
 }
 

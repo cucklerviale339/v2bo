@@ -586,7 +586,7 @@ func (s *DBService) ListDispatchProbeTasks(ctx context.Context, probeID int64) (
 	if err := s.checkDispatchProbeReset(ctx, probeID); err != nil {
 		return nil, err
 	}
-	hosts, err := s.dispatchTaskHosts(ctx)
+	hosts, _, err := s.dispatchTaskCatalog(ctx)
 	if err != nil {
 		return nil, err
 	}
@@ -853,19 +853,54 @@ func (s *DBService) InitializeDispatchMonitorSchema(ctx context.Context) error {
 	return s.reconcilePoolOnStartup(ctx)
 }
 
-func (s *DBService) dispatchTaskHosts(ctx context.Context) (map[string]bool, error) {
-	s.dispatchCacheMu.Lock()
-	defer s.dispatchCacheMu.Unlock()
-	if s.dispatchCachedHosts != nil && time.Since(s.dispatchCacheAt) < 5*time.Second {
-		return s.dispatchCachedHosts, nil
+// Tasks and history share a snapshot. Only one caller builds it, but each
+// waiter can leave at its own deadline. Never hold the mutex across SQL.
+func (s *DBService) dispatchTaskCatalog(ctx context.Context) (map[string]bool, map[string]usersvc.DispatchEntry, error) {
+	for {
+		if err := ctx.Err(); err != nil {
+			return nil, nil, err
+		}
+		s.dispatchCacheMu.Lock()
+		if s.dispatchCachedHosts != nil && time.Since(s.dispatchCacheAt) < 5*time.Second {
+			hosts, scopes := s.dispatchCachedHosts, s.dispatchCachedScopes
+			s.dispatchCacheMu.Unlock()
+			return hosts, scopes, nil
+		}
+		if ready := s.dispatchCacheLoading; ready != nil {
+			s.dispatchCacheMu.Unlock()
+			select {
+			case <-ctx.Done():
+				return nil, nil, ctx.Err()
+			case <-ready:
+				continue
+			}
+		}
+		ready := make(chan struct{})
+		s.dispatchCacheLoading = ready
+		s.dispatchCacheMu.Unlock()
+		if err := s.refreshDispatchCatalog(ctx, ready); err != nil {
+			return nil, nil, err
+		}
+		// Recheck in case a committed change invalidated this load.
 	}
+}
+
+func (s *DBService) refreshDispatchCatalog(ctx context.Context, ready chan struct{}) error {
+	defer func() {
+		s.dispatchCacheMu.Lock()
+		if s.dispatchCacheLoading == ready {
+			close(ready)
+			s.dispatchCacheLoading = nil
+		}
+		s.dispatchCacheMu.Unlock()
+	}()
 	entries, err := s.dispatchEntries(ctx)
 	if err != nil {
-		return nil, err
+		return err
 	}
 	monitored, err := s.dispatchEntriesWithRecipients(ctx, entries)
 	if err != nil {
-		return nil, err
+		return err
 	}
 	hosts := map[string]bool{}
 	scopes := map[string]usersvc.DispatchEntry{}
@@ -878,10 +913,16 @@ func (s *DBService) dispatchTaskHosts(ctx context.Context) (map[string]bool, err
 		scopes[entry.Host] = entry
 	}
 	if err = addReservedEntryHosts(ctx, s.db, hosts); err != nil {
-		return nil, err
+		return err
 	}
-	s.dispatchCachedHosts = hosts
-	s.dispatchCachedScopes = scopes
-	s.dispatchCacheAt = time.Now()
-	return hosts, nil
+	s.dispatchCacheMu.Lock()
+	// Invalidation detaches the old channel. A late reader must not put
+	// a removed host back into either the task or history snapshot.
+	if s.dispatchCacheLoading == ready {
+		s.dispatchCachedHosts = hosts
+		s.dispatchCachedScopes = scopes
+		s.dispatchCacheAt = time.Now()
+	}
+	s.dispatchCacheMu.Unlock()
+	return nil
 }

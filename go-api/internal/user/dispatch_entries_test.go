@@ -131,7 +131,7 @@ func TestDispatchCatalogDoesNotFilterAccountEligibilityOrNodePermissions(t *test
 	}
 	// Only existing accounts may receive investigation overrides. The original
 	// configured range still includes every positive ID without eligibility checks.
-	mock.ExpectQuery(`SELECT m.group_id,m.root_id.*JOIN v2_user u ON u.id=m.user_id`).WithArgs(int64(0)).WillReturnRows(sqlmock.NewRows([]string{"group_id", "root_id", "user_id", "origin_host", "host", "generation"}))
+	mock.ExpectQuery(`SELECT g.id,m.origin_host.*JOIN v2_user u ON u.id=m.user_id.*JOIN v2_user u ON u.id=w.user_id`).WithoutArgs().WillReturnRows(sqlmock.NewRows([]string{"id", "origin_host", "host", "ordinary_address_group_id", "ordinary_host", "ids"}))
 	entries, err := s.DispatchEntries(context.Background())
 	if err != nil {
 		t.Fatal(err)
@@ -141,6 +141,63 @@ func TestDispatchCatalogDoesNotFilterAccountEligibilityOrNodePermissions(t *test
 	}
 	if err := mock.ExpectationsWereMet(); err != nil {
 		t.Fatal(err)
+	}
+}
+
+func TestIndexedInvestigationCatalogPreservesOwnership(t *testing.T) {
+	const high = math.MaxInt64
+	base := []DispatchEntry{
+		{Host: "a.example", UserIDs: []string{"1", "7"}, UserIDRanges: []string{"10-15", "9223372036854775806-9223372036854775807"}, Sources: []string{"a"}},
+		{Host: "b.example", UserIDRanges: []string{"1-20"}, Sources: []string{"b"}},
+	}
+	assignments := []InvestigationAssignment{
+		{GroupID: 1, UserID: 7, OriginHost: "*", Host: "global.example"},
+		{GroupID: 2, UserID: 10, OriginHost: "a.example", Host: "group.example"},
+		{GroupID: 2, UserID: high, OriginHost: "a.example", Host: "group.example"},
+		{GroupID: 2, UserID: 9, OriginHost: "a.example", Host: "group.example"},
+		{GroupID: 3, UserID: 1, OriginHost: "removed.example", Host: "group.example"},
+	}
+	entries, members, err := investigationCatalogForAssignments(base, assignments)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(members) != 2 || !members[1].IDs[7] || !reflect.DeepEqual(members[2].IDs, map[int64]bool{10: true, high: true}) {
+		t.Fatalf("unexpected recipients: %+v", members)
+	}
+	want := map[string][]int64{
+		"a.example":      {1, 11, 15, high - 1},
+		"b.example":      {1, 9, 10, 11, 15, 20},
+		"global.example": {7},
+		"group.example":  {10, high},
+	}
+	got := map[string][]int64{}
+	for _, e := range entries {
+		for _, id := range []int64{1, 7, 9, 10, 11, 15, 20, high - 1, high} {
+			if DispatchEntryContains(e, id) {
+				got[e.Host] = append(got[e.Host], id)
+			}
+		}
+	}
+	if !reflect.DeepEqual(got, want) {
+		t.Fatalf("ownership changed: %v", got)
+	}
+}
+
+func BenchmarkInvestigationCatalogFragmented(b *testing.B) {
+	base := DispatchEntry{Host: "base.example", Sources: []string{"base"}}
+	var assignments []InvestigationAssignment
+	for id := int64(1); id <= 16000; id++ {
+		if id%10 == 1 {
+			base.UserIDRanges = append(base.UserIDRanges, fmt.Sprintf("%d-%d", id, id+7))
+		}
+		assignments = append(assignments, InvestigationAssignment{GroupID: 1, UserID: id, OriginHost: base.Host, Host: "target.example"})
+	}
+	b.ReportAllocs()
+	for b.Loop() {
+		_, members, err := investigationCatalogForAssignments([]DispatchEntry{base}, assignments)
+		if err != nil || len(members[1].IDs) != 12800 {
+			b.Fatal("projection changed", err)
+		}
 	}
 }
 

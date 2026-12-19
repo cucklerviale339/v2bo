@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"net/netip"
+	"slices"
 	"sort"
 	"strconv"
 	"strings"
@@ -167,6 +168,50 @@ func loadInvestigationAssignments(ctx context.Context, q DispatchQueryer, userID
 	return readInvestigationAssignments(ctx, q, userID, hosts, group, false)
 }
 
+// Share the account and global-override predicates with the full subscription
+// query. Frozen rows whose accounts were deleted cannot activate a monitor.
+const (
+	businessAssignmentFrom = ` FROM v2_dispatch_investigation_group g JOIN v2_dispatch_investigation_member m ON g.id=m.group_id JOIN v2_user u ON u.id=m.user_id`
+	globalAssignmentFrom   = ` FROM v2_dispatch_global_member w JOIN v2_user u ON u.id=w.user_id JOIN v2_dispatch_investigation_group g ON g.id=w.group_id`
+	assignmentCovered      = `EXISTS(SELECT 1 FROM v2_dispatch_global_member w JOIN v2_dispatch_investigation_group wg ON wg.id=w.group_id AND wg.active WHERE w.user_id=m.user_id)`
+)
+
+// The legacy monitor projection takes a union of ownership sets. It has no
+// per-user precedence, receipt versions or link lookups to resolve here:
+// projectScopedOrigins already projected the links onto the original hosts.
+// Send each group's host metadata once instead of once per membership.
+func loadMonitorAssignments(ctx context.Context, q DispatchQueryer) ([]InvestigationAssignment, error) {
+	rows, err := q.QueryContext(ctx, `SELECT g.id,m.origin_host,COALESCE(NULLIF(g.temporary_host,''),g.host),
+ g.ordinary_address_group_id,g.ordinary_host,string_agg(m.user_id::text,',')`+businessAssignmentFrom+`
+ WHERE g.active AND g.route_scope='business' AND NOT `+assignmentCovered+`
+ GROUP BY g.id,m.origin_host
+ UNION ALL
+ SELECT g.id,'*',COALESCE(NULLIF(g.temporary_host,''),g.host),0,'',string_agg(w.user_id::text,',')`+globalAssignmentFrom+`
+ WHERE g.active AND g.route_scope='global' GROUP BY g.id`)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var out []InvestigationAssignment
+	for rows.Next() {
+		var a InvestigationAssignment
+		var ids string
+		if err := rows.Scan(&a.GroupID, &a.OriginHost, &a.Host, &a.OrdinaryAddressGroupID, &a.OrdinaryHost, &ids); err != nil {
+			return nil, err
+		}
+		out = slices.Grow(out, 1+strings.Count(ids, ","))
+		for raw := range strings.SplitSeq(ids, ",") {
+			id, err := strconv.ParseInt(raw, 10, 64)
+			if err != nil {
+				return nil, err
+			}
+			a.UserID = id
+			out = append(out, a)
+		}
+	}
+	return out, rows.Err()
+}
+
 // Only a migration audit needs the old business rows hidden by a global
 // assignment. Keep them separate from the legacy request's winning rows.
 func readInvestigationAssignments(ctx context.Context, q DispatchQueryer, userID int64, hosts []string, group int64, coveredOnly bool) ([]InvestigationAssignment, error) {
@@ -196,17 +241,16 @@ func readInvestigationAssignments(ctx context.Context, q DispatchQueryer, userID
  FROM v2_entry_scope_member s` + selection + ` GROUP BY GROUPING SETS ((s.user_id,s.link_id),(s.user_id))
  )
  SELECT m.group_id,m.root_id,m.user_id,m.origin_host,COALESCE(NULLIF(g.temporary_host,''),g.host),g.generation,g.ordinary_address_group_id,g.ordinary_host,g.ordinary_entry_revision,m.entry_version,COALESCE(b.addresses,'')
- FROM v2_dispatch_investigation_group g JOIN v2_dispatch_investigation_member m ON g.id=m.group_id JOIN v2_user u ON u.id=m.user_id
+ ` + businessAssignmentFrom + `
  LEFT JOIN scoped b ON b.user_id=m.user_id AND b.link_id=m.link_id
  WHERE g.active AND g.route_scope='business' AND ($1::bigint=0 OR m.user_id=$1)` + filter
-	const covered = `EXISTS(SELECT 1 FROM v2_dispatch_global_member w JOIN v2_dispatch_investigation_group wg ON wg.id=w.group_id AND wg.active WHERE w.user_id=m.user_id)`
 	if coveredOnly {
-		query += " AND " + covered
+		query += " AND " + assignmentCovered
 	} else {
-		query += " AND NOT " + covered + `
+		query += " AND NOT " + assignmentCovered + `
 UNION ALL
 SELECT g.id,g.root_id,w.user_id,'*',COALESCE(NULLIF(g.temporary_host,''),g.host),g.generation,0,'',0,w.entry_version,COALESCE(b.addresses,'')
- FROM v2_dispatch_global_member w JOIN v2_user u ON u.id=w.user_id JOIN v2_dispatch_investigation_group g ON g.id=w.group_id
+ ` + globalAssignmentFrom + `
  LEFT JOIN scoped b ON b.user_id=w.user_id AND b.link_id IS NULL
  WHERE g.active AND g.route_scope='global' AND ($1::bigint=0 OR w.user_id=$1)` + globalFilter
 	}
@@ -262,9 +306,16 @@ func investigationCatalog(ctx context.Context, q DispatchQueryer, entries []Disp
 }
 
 func investigationCatalogForAssignments(entries []DispatchEntry, assignments []InvestigationAssignment) ([]DispatchEntry, map[int64]InvestigationMembers, error) {
-	byHost := map[string]DispatchEntry{}
+	// These entries are the normalized, unique hosts from configuredDispatchEntries.
+	// Compile once per projection: a fragmented host can have thousands of
+	// selectors and tens of thousands of assignments on a single probe poll.
+	byHost := make(map[string]*userselector.Matcher, len(entries))
 	for _, e := range entries {
-		byHost[e.Host] = e
+		matcher, err := userselector.Compile(e.UserIDs, e.UserIDRanges)
+		if err != nil {
+			return nil, nil, fmt.Errorf("index dispatch ownership for %q: %w", e.Host, err)
+		}
+		byHost[e.Host] = matcher
 	}
 	result := map[string]*dispatchOwnership{}
 	masks := map[string][]dispatchSpan{}
@@ -273,7 +324,7 @@ func investigationCatalogForAssignments(entries []DispatchEntry, assignments []I
 		if a.OriginHost == "*" {
 			matched := false
 			for _, e := range entries {
-				if DispatchEntryContains(e, a.UserID) {
+				if byHost[e.Host].Matches(a.UserID) {
 					masks[e.Host] = append(masks[e.Host], dispatchSpan{a.UserID, a.UserID})
 					matched = true
 				}
@@ -287,8 +338,7 @@ func investigationCatalogForAssignments(entries []DispatchEntry, assignments []I
 			}
 			continue
 		}
-		original, ok := byHost[a.OriginHost]
-		if !ok || !DispatchEntryContains(original, a.UserID) {
+		if !byHost[a.OriginHost].Matches(a.UserID) {
 			continue
 		}
 		if members[a.GroupID].IDs == nil {

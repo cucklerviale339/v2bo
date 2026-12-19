@@ -268,11 +268,7 @@ func (s *DBService) EditDispatchSplitGroups(ctx context.Context, req DispatchSpl
 	if err = tx.Commit(); err != nil {
 		return err
 	}
-	s.dispatchCacheMu.Lock()
-	s.dispatchCachedHosts = nil
-	s.dispatchCachedScopes = nil
-	s.dispatchCacheAt = time.Time{}
-	s.dispatchCacheMu.Unlock()
+	s.invalidateDispatchCatalog()
 	return nil
 }
 

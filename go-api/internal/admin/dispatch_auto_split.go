@@ -474,11 +474,7 @@ func (s *DBService) processDispatchAutoSplit(ctx context.Context, c dispatchSpli
 		}
 		changed := op.Status == "succeeded"
 		if changed {
-			s.dispatchCacheMu.Lock()
-			s.dispatchCachedHosts = nil
-			s.dispatchCachedScopes = nil
-			s.dispatchCacheAt = time.Time{}
-			s.dispatchCacheMu.Unlock()
+			s.invalidateDispatchCatalog()
 		}
 		return changed, nil
 	}

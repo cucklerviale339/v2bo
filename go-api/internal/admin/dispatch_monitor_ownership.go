@@ -24,23 +24,32 @@ func (s *DBService) dispatchEntriesWithRecipients(ctx context.Context, entries [
 	if len(entries) == 0 {
 		return entries, nil
 	}
-	type scope struct {
-		Host string `json:"host"`
-		A    int64  `json:"a"`
-		B    int64  `json:"b"`
+	type span struct {
+		A int64 `json:"a"`
+		B int64 `json:"b"`
 	}
-	scopes := []scope{}
+	type scope struct {
+		Host  string `json:"host"`
+		Spans []span `json:"spans"`
+	}
+	// One recipient is enough to monitor a host. Keep its spans together
+	// so PostgreSQL can stop after the first occupied one.
+	scopes := make([]scope, 0, len(entries))
 	for _, entry := range entries {
-		for _, span := range splitEntrySpans(entry) {
-			scopes = append(scopes, scope{Host: entry.Host, A: span.a, B: span.b})
+		ranges := splitEntrySpans(entry)
+		item := scope{Host: entry.Host, Spans: make([]span, len(ranges))}
+		for i, r := range ranges {
+			item.Spans[i] = span{A: r.a, B: r.b}
 		}
+		scopes = append(scopes, item)
 	}
 	raw, err := json.Marshal(scopes)
 	if err != nil {
 		return nil, err
 	}
-	rows, err := s.db.QueryContext(ctx, `SELECT DISTINCT scope.host FROM jsonb_to_recordset($1::jsonb) scope(host text,a bigint,b bigint)
-WHERE EXISTS(SELECT 1 FROM v2_user u WHERE u.id BETWEEN scope.a AND scope.b)
+	rows, err := s.db.QueryContext(ctx, `SELECT DISTINCT scope.host FROM jsonb_to_recordset($1::jsonb) scope(host text,spans jsonb)
+WHERE EXISTS(SELECT 1 FROM jsonb_to_recordset(scope.spans) s(a bigint,b bigint)
+ JOIN v2_user u ON u.id BETWEEN s.a AND s.b)
 UNION SELECT h.host FROM v2_dispatch_investigation_group g
 CROSS JOIN LATERAL unnest(ARRAY[g.host,g.temporary_host]) h(host)
 WHERE g.active AND g.address_id>0 AND g.route_scope='business' AND h.host<>''

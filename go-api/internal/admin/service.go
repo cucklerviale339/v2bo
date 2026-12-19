@@ -500,6 +500,7 @@ type DBService struct {
 	dispatchHealthMu             sync.Mutex
 	dispatchResetBlocked         map[int64]bool
 	dispatchCacheMu              sync.Mutex
+	dispatchCacheLoading         chan struct{}
 	dispatchCacheAt              time.Time
 	dispatchCachedHosts          map[string]bool
 	dispatchCachedScopes         map[string]usersvc.DispatchEntry

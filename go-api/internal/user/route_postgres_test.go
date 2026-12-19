@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"net/url"
 	"os"
+	"reflect"
 	"slices"
 	"testing"
 	"time"
@@ -75,6 +76,7 @@ INSERT INTO v2_subscribe_access_log VALUES(1,7,'ios',100),(2,7,'desktop',130),(3
 		t.Fatal(err)
 	}
 	testPostgresLegacyFeedbackAudit(t, ctx, db)
+	testMonitorAssignmentProjection(t, ctx, db)
 	exec(`INSERT INTO v2_node_address_group(id,name,created_at,updated_at) VALUES(10,'Area A',1,1),(11,'Area B',1,1);
 INSERT INTO v2_server_trojan(id,name,host,port) VALUES
  (1,'Node A','default-a.example','443,8443'),(2,'Node B','default-b.example','8443'),(3,'Conditional','conditional.example(Uios)','9443'),
@@ -304,4 +306,46 @@ UPDATE v2_entry_routing SET enabled=true,epoch=3,switched_at=150 WHERE id=1;`)
 	}
 	testPostgresRouteClientSamples(t, ctx, db, s)
 	testPostgresFeedbackSubscriptions(t, ctx, db, s)
+}
+
+// Compare only fields consumed by the inventory. A monitor must see the same
+// winners as the full legacy query, including masked and vanished accounts.
+func testMonitorAssignmentProjection(t *testing.T, ctx context.Context, db *sql.DB) {
+	t.Helper()
+	tx, err := db.BeginTx(ctx, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer tx.Rollback()
+	if _, err = tx.ExecContext(ctx, `INSERT INTO v2_dispatch_investigation_group
+ (id,root_id,name,kind,host,monitor_id,epoch_at,created_at,route_scope,active,ordinary_address_group_id,ordinary_host,temporary_host) VALUES
+ (201,201,'Business','observation','business.example',1,1,1,'business',true,3,'ordinary.example','tmp.example'),
+ (202,202,'Global','observation','global.example',2,1,1,'global',true,0,'',''),
+ (203,203,'Inactive','observation','off.example',3,1,1,'global',false,0,'',''),
+ (204,204,'Old','observation','retired.example',4,1,1,'business',false,0,'','');
+ INSERT INTO v2_dispatch_investigation_member(root_id,origin_host,user_id,group_id)
+ VALUES (201,'a.example',1,201),(201,'a.example',2,201),(201,'b.example',3,201),
+ (201,'a.example',4,201),(201,'a.example',99,201),(204,'a.example',5,204);
+ INSERT INTO v2_dispatch_global_member(user_id,group_id,joined_at) VALUES (2,202,1),(3,203,1),(98,202,1)`); err != nil {
+		t.Fatal(err)
+	}
+	full, err := loadInvestigationAssignments(ctx, tx, 0, nil, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	compact, err := loadMonitorAssignments(ctx, tx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	index := func(rows []InvestigationAssignment) map[InvestigationAssignment]int {
+		result := make(map[InvestigationAssignment]int)
+		for _, a := range rows {
+			result[InvestigationAssignment{GroupID: a.GroupID, UserID: a.UserID, Host: a.Host, OriginHost: a.OriginHost,
+				OrdinaryAddressGroupID: a.OrdinaryAddressGroupID, OrdinaryHost: a.OrdinaryHost}]++
+		}
+		return result
+	}
+	if len(compact) != 4 || !reflect.DeepEqual(index(compact), index(full)) {
+		t.Fatalf("monitor projection differs from subscription assignments: %v vs %v", compact, full)
+	}
 }
