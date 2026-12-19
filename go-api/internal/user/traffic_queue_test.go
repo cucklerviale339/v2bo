@@ -2,11 +2,15 @@ package user
 
 import (
 	"context"
+	"errors"
+	"fmt"
+	"io"
 	"testing"
 
 	"forest/go-api/internal/config"
 	"forest/go-api/internal/queue"
 	"github.com/DATA-DOG/go-sqlmock"
+	"github.com/jackc/pgx/v5/pgconn"
 )
 
 func TestQueueTrafficReportEnqueuesTrafficAndStatJobs(t *testing.T) {
@@ -58,6 +62,55 @@ func TestApplyTrafficFetchDoesNotRestoreTrafficCollectedBeforeReset(t *testing.T
 	}
 	if err := mock.ExpectationsWereMet(); err != nil {
 		t.Fatalf("expectations: %v", err)
+	}
+}
+
+func TestTrafficFetchOnlyRetriesConfirmedAborts(t *testing.T) {
+	deadlock := &pgconn.PgError{Code: "40P01"}
+	serialization := &pgconn.PgError{Code: "40001"}
+	messageOnly := errors.New("SQLSTATE 40P01")
+	constraint := &pgconn.PgError{Code: "23505"}
+	const collectedAt = int64(1_754_000_000_123)
+	for _, tc := range []struct {
+		name     string
+		failures []error
+		want     error
+	}{
+		{"deadlock", []error{deadlock}, nil},
+		{"wrapped serialization", []error{fmt.Errorf("DB: %w", serialization), deadlock}, nil},
+		{"bounded", []error{deadlock, serialization, deadlock}, deadlock},
+		{"unknown outcome", []error{io.ErrUnexpectedEOF}, io.ErrUnexpectedEOF},
+		{"no message matching", []error{messageOnly}, messageOnly},
+		{"non-retryable database error", []error{constraint}, constraint},
+		{"cancelled", []error{context.Canceled}, context.Canceled},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			db, mock, err := sqlmock.New()
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer db.Close()
+			expect := func() *sqlmock.ExpectedExec {
+				return mock.ExpectExec(`(?s)ORDER BY account.id FOR NO KEY UPDATE OF account.*UPDATE v2_user AS target.*FROM locked.*traffic_reset_at`).
+					WithArgs(int64(5), int64(3), int64(5), collectedAt, sqlmock.AnyArg())
+			}
+			for _, failure := range tc.failures {
+				expect().WillReturnError(failure)
+			}
+			if tc.want == nil {
+				expect().WillReturnResult(sqlmock.NewResult(0, 1))
+			}
+			err = (&DBService{db: db}).applyTrafficFetch(context.Background(), TrafficReport{
+				ServerID: 7, ServerRate: 1.5, CollectedAt: collectedAt,
+				Traffic: map[int64]TrafficUsage{5: {U: 2, D: 3}},
+			})
+			if !errors.Is(err, tc.want) {
+				t.Fatalf("expected %v, got %v", tc.want, err)
+			}
+			if err := mock.ExpectationsWereMet(); err != nil {
+				t.Error(err)
+			}
+		})
 	}
 }
 

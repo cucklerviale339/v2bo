@@ -2,11 +2,14 @@ package user
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"math"
 	"strconv"
 	"strings"
 	"time"
+
+	"github.com/jackc/pgx/v5/pgconn"
 )
 
 func (s *DBService) QueueTrafficReport(ctx context.Context, report TrafficReport) error {
@@ -86,18 +89,47 @@ func (s *DBService) applyTrafficFetch(ctx context.Context, report TrafficReport)
 	collectedAtPlaceholder := strconv.Itoa(len(args) - 1)
 	nowPlaceholder := strconv.Itoa(len(args))
 
-	_, err := s.db.ExecContext(ctx, `UPDATE v2_user AS target
+	// Concurrent node reports overlap. Sorting a VALUES list alone cannot
+	// constrain the planner's join order. Acquire row locks in account order
+	// before each delta can reach the UPDATE, in the same atomic statement.
+	query := `WITH locked AS MATERIALIZED (
+	SELECT account.id, usage.u, usage.d
+	FROM v2_user AS account
+	JOIN (VALUES ` + strings.Join(values, ",") + `) AS usage(id, u, d) ON usage.id = account.id
+	WHERE COALESCE(account.traffic_reset_at, 0) < $` + collectedAtPlaceholder + `
+	ORDER BY account.id
+	FOR NO KEY UPDATE OF account
+)
+UPDATE v2_user AS target
 SET u = target.u + delta.u,
 	d = target.d + delta.d,
-	t = $`+nowPlaceholder+`,
-	updated_at = $`+nowPlaceholder+`
-FROM (VALUES `+strings.Join(values, ",")+`) AS delta(id, u, d)
+	t = $` + nowPlaceholder + `,
+	updated_at = $` + nowPlaceholder + `
+FROM locked AS delta
 WHERE target.id = delta.id
-  AND COALESCE(target.traffic_reset_at, 0) < $`+collectedAtPlaceholder, args...)
-	if err != nil {
-		return fmt.Errorf("apply traffic fetch: %w", err)
+  AND COALESCE(target.traffic_reset_at, 0) < $` + collectedAtPlaceholder
+
+	// Only replay a statement PostgreSQL explicitly rolled back. Never
+	// replay the stats job, an ambiguous network error, or a reset window.
+	const maxAttempts = 3
+	for attempt := 1; ; attempt++ {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+		_, err := s.db.ExecContext(ctx, query, args...)
+		if err == nil {
+			return nil
+		}
+		var pgErr *pgconn.PgError
+		if attempt >= maxAttempts || !errors.As(err, &pgErr) || (pgErr.Code != "40P01" && pgErr.Code != "40001") {
+			return fmt.Errorf("apply traffic fetch: %w", err)
+		}
+		select {
+		case <-ctx.Done():
+			return ctx.Err()
+		case <-time.After(time.Duration(attempt) * 15 * time.Millisecond):
+		}
 	}
-	return nil
 }
 
 func (s *DBService) recordTrafficStats(ctx context.Context, report TrafficReport) error {
