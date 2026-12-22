@@ -121,13 +121,7 @@ func legacyEntriesBeforeInvestigation(ctx context.Context, q DispatchQueryer) ([
 	if err := projectScopedOrigins(ctx, q, nodes.addresses); err != nil {
 		return nil, err
 	}
-	servers := make([]map[string]any, 0, len(nodes.servers))
-	for _, server := range nodes.servers {
-		if nodes.addresses.fixedHostForNode(fmt.Sprint(server["type"]), mapInt64(server["id"])) == "" {
-			servers = append(servers, server)
-		}
-	}
-	return configuredDispatchEntries(ctx, servers, nodes.addresses, nodes.insiders)
+	return configuredDispatchEntries(ctx, nodes.servers, nodes.addresses, nodes.insiders)
 }
 
 type dispatchNodes struct {
@@ -210,11 +204,13 @@ func monitoredDispatchEntries(ctx context.Context, nodes dispatchNodes, assignme
 	for group, servers := range partitions {
 		if fixedHost := nodes.addresses.fixedHosts[group]; fixedHost != "" {
 			addFixedDispatchOwnership(result, fixedHost, group, nodes.addresses, nodes.insiders)
-			continue
 		}
 		base, err := configuredDispatchEntries(ctx, servers, nodes.addresses, nodes.insiders)
 		if err != nil {
 			return nil, err
+		}
+		if len(base) == 0 {
+			continue
 		}
 		projected := make([]InvestigationAssignment, 0, len(assignments))
 		for _, assignment := range assignments {
@@ -266,8 +262,8 @@ func addIndependentDispatchOwnership(result map[string]*dispatchOwnership, nodes
 	}
 }
 
-// A fixed entrance changes the address of the managed nodes that survive
-// existing extra-node replacement rules.
+// Fixed entrances cover non-insiders whose managed nodes survive replacement.
+// Insider ownership still follows its original path through the catalog.
 func addFixedDispatchOwnership(result map[string]*dispatchOwnership, host string, group int64, addresses *nodeAddressSelector, insiders *insiderSelector) {
 	var insiderRules []nodeAddressRule
 	if insiders != nil {
@@ -275,17 +271,11 @@ func addFixedDispatchOwnership(result map[string]*dispatchOwnership, host string
 			insiderRules = append(insiderRules, rule.nodeAddressRule)
 		}
 	}
-	insiderScopes, insiderCovered := dispatchRuleScopes(insiderRules)
-	var excluded []dispatchSpan
-	for _, scope := range insiderScopes {
-		if _, keep := dispatchManagedHost(scope.rule, host, true); !keep {
-			excluded = append(excluded, scope.spans...)
-		}
-	}
+	_, excluded := dispatchRuleScopes(insiderRules)
 	scopes, _ := dispatchRuleScopes(addresses.rules[group])
 	for _, scope := range scopes {
 		if _, keep := dispatchManagedHost(scope.rule, host, false); !keep {
-			excluded = append(excluded, subtractDispatchSpans(scope.spans, insiderCovered)...)
+			excluded = append(excluded, scope.spans...)
 		}
 	}
 	spans := subtractDispatchSpans([]dispatchSpan{{1, math.MaxInt64}}, mergeDispatchSpans(excluded))
@@ -317,6 +307,11 @@ func configuredDispatchEntries(ctx context.Context, servers []map[string]any, ad
 		var nodeRules []nodeAddressRule
 		if addresses != nil {
 			group = addresses.bindings[nodeAddressServerKey(fmt.Sprint(server["type"]), mapInt64(server["id"]))]
+			// Only insider matches on a fixed group can still contribute
+			// an origin to the investigation catalog.
+			if addresses.fixedHosts[group] != "" {
+				continue
+			}
 			nodeRules = addresses.rules[group]
 		}
 		// A group can serve many nodes. When a before-extra rule uses the

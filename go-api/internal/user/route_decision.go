@@ -531,7 +531,7 @@ func (d *routeDataset) decideLegacy(a routeAccount, out []RouteDecision) ([]Rout
 			if winner.OriginHost == "*" {
 				r.Reason = "旧全站分组"
 			}
-		} else if d.oldAddresses.fixedHostForNode(n.kind, n.id) != "" && !n.independent {
+		} else if !inside && !n.independent && d.oldAddresses.fixedHostForNode(n.kind, n.id) != "" {
 			r.Source, r.Reason = "fixed", "旧统一入口"
 		} else if inside && rule.Host != "" {
 			r.Source, r.Rule, r.Reason = "insider", rule.ID, "内鬼管理"

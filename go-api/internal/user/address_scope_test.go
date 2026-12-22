@@ -73,6 +73,8 @@ func TestEntryScopePriorityAndFallback(t *testing.T) {
 		{"disabled", 0, false, false, false, false, "base.example", 0},
 		{"independent", 1, true, false, false, false, "base.example", 0},
 		{"specific", 1, false, true, false, false, "special.example", 0},
+		{"specific with fixed", 1, false, true, true, false, "special.example", 0},
+		{"specific preserves existing global assignment", 1, false, true, true, true, "global.example", 45},
 		{"fixed", 1, false, false, true, false, "fixed.example", 0},
 		{"global", 1, false, false, false, true, "global.example", 45},
 		{"fixed ahead of global", 1, false, false, true, true, "fixed.example", 0},

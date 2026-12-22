@@ -147,10 +147,10 @@ WHERE `+validSubscriberSQL, now)
 					switch {
 					case independentV2Node(fmt.Sprint(node["type"]), item):
 						r.Reason = "独立节点"
-					case nodes.addresses.fixedHostForNode(fmt.Sprint(node["type"]), mapInt64(node["id"])) != "":
-						r.Reason = "统一入口"
 					case inside:
 						r.Reason = "专用规则"
+					case nodes.addresses.fixedHostForNode(fmt.Sprint(node["type"]), mapInt64(node["id"])) != "":
+						r.Reason = "统一入口"
 					case direct:
 						r.Reason = "基础规则直发"
 					default:

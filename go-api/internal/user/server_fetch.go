@@ -219,7 +219,9 @@ func resolveSubscriptionNodeMatch(item map[string]any, addresses *nodeAddressSel
 	if !keep {
 		return extraRule, false, nil
 	}
-	if fixedHost := addresses.fixedHostForNode(serverType, serverID); fixedHost != "" {
+	// The fixed entrance is an address-group override. An insider match
+	// bypasses that layer, including when it retains the managed node.
+	if fixedHost := addresses.fixedHostForNode(serverType, serverID); !matched && fixedHost != "" {
 		item["host"] = AddressGroupHost(fixedHost)
 		return extraRule, true, nil
 	}

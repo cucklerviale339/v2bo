@@ -119,3 +119,61 @@ func TestFixedAddressGroupMonitoringPreservesReplacementRules(t *testing.T) {
 		t.Fatalf("incorrect fixed-address inventory: %v", entries)
 	}
 }
+
+func TestFixedGroupRespectsInsiderOwnership(t *testing.T) {
+	nodes := dispatchNodes{
+		servers: []map[string]any{{"id": int64(1), "type": "v2node", "host": "base.example"}},
+		addresses: &nodeAddressSelector{
+			bindings:   map[string]int64{"v2node-1": 2},
+			fixedHosts: map[int64]string{2: "fixed.example"},
+			rules: map[int64][]nodeAddressRule{2: {
+				{MatchUserIDs: []string{"13", "15"}, ExtraNodes: []string{"example"}, ExtraNodesPosition: "replace"},
+			}},
+		},
+		insiders: &insiderSelector{rules: []insiderRule{
+			{nodeAddressRule{ID: 1, MatchUserIDRanges: []string{"10-13"}, Host: "special.example"}},
+			{nodeAddressRule{ID: 2, MatchUserIDs: []string{"10"}, ExtraNodes: []string{"example"}, ExtraNodesPosition: "before"}},
+			{nodeAddressRule{ID: 3, MatchUserIDs: []string{"11"}, ExtraNodes: []string{"example"}, ExtraNodesPosition: "replace"}},
+		}},
+	}
+	assignments := []InvestigationAssignment{
+		{UserID: 12, GroupID: 7, OriginHost: "*", Host: "existing.example"},
+		{UserID: 14, GroupID: 8, OriginHost: "base.example", Host: "old.example"},
+	}
+	entries, err := monitoredDispatchEntries(context.Background(), nodes, assignments)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for uid, want := range map[int64]string{10: "base.example", 11: "", 12: "existing.example", 13: "special.example", 14: "fixed.example", 15: "", 16: "fixed.example"} {
+		var got []string
+		for _, e := range entries {
+			if DispatchEntryContains(e, uid) {
+				got = append(got, e.Host)
+			}
+		}
+		if (want == "" && len(got) != 0) || (want != "" && (len(got) != 1 || got[0] != want)) {
+			t.Errorf("user %d: monitored %v, want %q", uid, got, want)
+		}
+	}
+	d := routeDataset{
+		nodes:    []routeNode{{kind: "v2node", id: 1, key: "v2node-1", address: 2, host: "base.example", permissions: []int64{1}}},
+		insiders: nodes.insiders, oldAddresses: nodes.addresses,
+	}
+	for _, tc := range []struct {
+		id                   int64
+		host, source, report string
+	}{
+		{13, "special.example", "insider", "内鬼规则"},
+		{16, "fixed.example", "fixed", "统一入口"},
+	} {
+		a := serverFetchUser{ID: tc.id, GroupID: 1}
+		decisions, err := d.decideLegacy(routeAccount{serverFetchUser: a}, nil)
+		if err != nil || len(decisions) != 1 || decisions[0].Host != tc.host || decisions[0].Source != tc.source {
+			t.Errorf("legacy decision for user %d: %+v %v", tc.id, decisions, err)
+		}
+		report := addressRoutes(nodes.servers, nodes.addresses, nodes.insiders, nil, a, "", 1)
+		if len(report) != 1 || report[0].Host != tc.host || report[0].Source != tc.report {
+			t.Errorf("address report for user %d: %+v", tc.id, report)
+		}
+	}
+}

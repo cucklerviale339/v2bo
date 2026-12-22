@@ -107,10 +107,10 @@ func addressRoutes(nodes []map[string]any, selector *nodeAddressSelector, inside
 			if assignment.OriginHost == "*" {
 				r.Source = "全站分组"
 			}
-		} else if selector.fixedHostForNode(fmt.Sprint(item["type"]), mapInt64(item["id"])) != "" {
-			r.Source = "统一入口"
 		} else if inside {
 			r.Source = "内鬼规则"
+		} else if selector.fixedHostForNode(fmt.Sprint(item["type"]), mapInt64(item["id"])) != "" {
+			r.Source = "统一入口"
 		} else if _, ok := item["host"].(AddressGroupHost); ok {
 			r.Source = "直接下发"
 		}
