@@ -28,10 +28,9 @@ func TestDispatchEntriesPriorityAndDeduplicatedOwnership(t *testing.T) {
 		t.Fatal(err)
 	}
 	want := map[string][2][]string{
-		"base.example.com":   {{}, {"101-9223372036854775807"}},
-		"exact.example.com":  {{"10", "18"}, {}},
-		"inside.example.com": {{}, {"15-17", "19-25"}},
-		"range.example.com":  {{}, {"1-9", "11-14", "26-100"}},
+		"base.example.com":  {{}, {"101-9223372036854775807"}},
+		"exact.example.com": {{"10"}, {}},
+		"range.example.com": {{}, {"1-9", "11-14", "26-100"}},
 	}
 	if len(entries) != len(want) {
 		t.Fatalf("entries = %#v", entries)
@@ -41,8 +40,8 @@ func TestDispatchEntriesPriorityAndDeduplicatedOwnership(t *testing.T) {
 		if !ok || !reflect.DeepEqual(entry.UserIDs, scope[0]) || !reflect.DeepEqual(entry.UserIDRanges, scope[1]) {
 			t.Errorf("unexpected scope: %#v", entry)
 		}
-		if entry.Host == "exact.example.com" && len(entry.Sources) != 2 {
-			t.Errorf("dedup lost sources: %#v", entry)
+		if entry.Host == "exact.example.com" && !reflect.DeepEqual(entry.Sources, []string{"节点地址规则 #2"}) {
+			t.Errorf("private owner leaked into shared entrance: %#v", entry)
 		}
 	}
 }
@@ -62,11 +61,11 @@ func TestDispatchEntriesMatchExistingSelectorsAcrossOverlaps(t *testing.T) {
 		t.Fatal(err)
 	}
 	for id := int64(1); id <= 120; id++ {
-		want := "base.example"
-		if rule, ok := insiders.Resolve(id); ok {
-			want = rule.Host
+		want := []string{"base.example"}
+		if _, ok := insiders.Resolve(id); ok {
+			want = nil
 		} else if host, ok := addresses.Resolve("trojan", 1, serverFetchUser{ID: id}); ok {
-			want = host
+			want = []string{host}
 		}
 		var got []string
 		for _, entry := range entries {
@@ -74,8 +73,8 @@ func TestDispatchEntriesMatchExistingSelectorsAcrossOverlaps(t *testing.T) {
 				got = append(got, entry.Host)
 			}
 		}
-		if !reflect.DeepEqual(got, []string{want}) {
-			t.Fatalf("ID %d: %v want %s", id, got, want)
+		if !reflect.DeepEqual(got, want) {
+			t.Fatalf("ID %d: %v want %v", id, got, want)
 		}
 	}
 }

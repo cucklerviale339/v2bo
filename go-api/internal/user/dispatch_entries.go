@@ -48,27 +48,33 @@ func (s *DBService) DispatchEntries(ctx context.Context) ([]DispatchEntry, error
 	if err := s.ensureNodeAddressSchema(ctx); err != nil {
 		return nil, err
 	}
-	active, err := postgres.RoutingActive(ctx, s.db)
+	return MonitorDispatchEntriesFrom(ctx, s.db)
+}
+
+// MonitorDispatchEntriesFrom is also used when approving a one-shot check.
+// The rule and monitor reads must use the caller's transaction in that case.
+func MonitorDispatchEntriesFrom(ctx context.Context, q DispatchQueryer) ([]DispatchEntry, error) {
+	active, err := postgres.RoutingActive(ctx, q)
 	if err != nil {
 		return nil, err
 	}
 	if active {
-		entries, _, err := routeCatalog(ctx, s.db)
+		entries, _, err := routeCatalog(ctx, q)
 		return entries, err
 	}
-	nodes, err := loadDispatchNodes(ctx, s.db)
+	nodes, err := loadDispatchNodes(ctx, q)
 	if err != nil {
 		return nil, err
 	}
-	if err := projectScopedOrigins(ctx, s.db, nodes.addresses); err != nil {
+	if err := projectScopedOrigins(ctx, q, nodes.addresses); err != nil {
 		return nil, err
 	}
-	assignments, err := loadMonitorAssignments(ctx, s.db)
+	assignments, err := loadMonitorAssignments(ctx, q)
 	if err != nil {
 		return nil, err
 	}
 	if len(nodes.independent) > 0 {
-		confirmed, err := loadConfirmedInvestigationMembers(ctx, s.db, 0)
+		confirmed, err := loadConfirmedInvestigationMembers(ctx, q, 0)
 		if err != nil {
 			return nil, err
 		}
@@ -245,7 +251,9 @@ func monitoredDispatchEntries(ctx context.Context, nodes dispatchNodes, assignme
 	return dispatchOwnershipEntries(result), nil
 }
 
-func addIndependentDispatchOwnership(result map[string]*dispatchOwnership, nodes []map[string]any, insiders *insiderSelector, confirmed []int64) {
+// An override masks the ordinary selector but never creates a managed entrance.
+// Subtract recipients before merging hosts so shared addresses keep their owners.
+func insiderDispatchExclusions(insiders *insiderSelector) []dispatchSpan {
 	var rules []nodeAddressRule
 	if insiders != nil {
 		for _, rule := range insiders.rules {
@@ -253,6 +261,11 @@ func addIndependentDispatchOwnership(result map[string]*dispatchOwnership, nodes
 		}
 	}
 	_, excluded := dispatchRuleScopes(rules)
+	return excluded
+}
+
+func addIndependentDispatchOwnership(result map[string]*dispatchOwnership, nodes []map[string]any, insiders *insiderSelector, confirmed []int64) {
+	excluded := insiderDispatchExclusions(insiders)
 	for _, id := range confirmed {
 		excluded = append(excluded, dispatchSpan{id, id})
 	}
@@ -263,18 +276,11 @@ func addIndependentDispatchOwnership(result map[string]*dispatchOwnership, nodes
 }
 
 // Fixed entrances cover non-insiders whose managed nodes survive replacement.
-// Insider ownership still follows its original path through the catalog.
 func addFixedDispatchOwnership(result map[string]*dispatchOwnership, host string, group int64, addresses *nodeAddressSelector, insiders *insiderSelector) {
-	var insiderRules []nodeAddressRule
-	if insiders != nil {
-		for _, rule := range insiders.rules {
-			insiderRules = append(insiderRules, rule.nodeAddressRule)
-		}
-	}
-	_, excluded := dispatchRuleScopes(insiderRules)
+	excluded := insiderDispatchExclusions(insiders)
 	scopes, _ := dispatchRuleScopes(addresses.rules[group])
 	for _, scope := range scopes {
-		if _, keep := dispatchManagedHost(scope.rule, host, false); !keep {
+		if _, keep := dispatchManagedHost(scope.rule, host); !keep {
 			excluded = append(excluded, scope.spans...)
 		}
 	}
@@ -283,13 +289,7 @@ func addFixedDispatchOwnership(result map[string]*dispatchOwnership, host string
 }
 
 func configuredDispatchEntries(ctx context.Context, servers []map[string]any, addresses *nodeAddressSelector, insiders *insiderSelector) ([]DispatchEntry, error) {
-	insiderRules := make([]nodeAddressRule, 0)
-	if insiders != nil {
-		for _, rule := range insiders.rules {
-			insiderRules = append(insiderRules, rule.nodeAddressRule)
-		}
-	}
-	insiderScopes, insiderCovered := dispatchRuleScopes(insiderRules)
+	insiderCovered := insiderDispatchExclusions(insiders)
 	entries := make(map[string]*dispatchOwnership)
 	processed := map[int64][]dispatchSpan{}
 	for _, server := range servers {
@@ -297,18 +297,11 @@ func configuredDispatchEntries(ctx context.Context, servers []map[string]any, ad
 			return nil, err
 		}
 		base, _ := server["host"].(string)
-		for _, scope := range insiderScopes {
-			host, keep := dispatchManagedHost(scope.rule, base, true)
-			if keep {
-				addDispatchOwnership(entries, host, scope.spans, fmt.Sprintf("内鬼管理规则 #%d", scope.rule.ID))
-			}
-		}
 		var group int64
 		var nodeRules []nodeAddressRule
 		if addresses != nil {
 			group = addresses.bindings[nodeAddressServerKey(fmt.Sprint(server["type"]), mapInt64(server["id"]))]
-			// Only insider matches on a fixed group can still contribute
-			// an origin to the investigation catalog.
+			// Fixed destinations are inventoried separately, never as origins.
 			if addresses.fixedHosts[group] != "" {
 				continue
 			}
@@ -322,7 +315,7 @@ func configuredDispatchEntries(ctx context.Context, servers []map[string]any, ad
 			addressCovered = covered
 			cacheable := true
 			for _, scope := range scopes {
-				host, keep := dispatchManagedHost(scope.rule, base, false)
+				host, keep := dispatchManagedHost(scope.rule, base)
 				if keep {
 					if len(scope.rule.ExtraNodes) > 0 {
 						cacheable = false
@@ -431,14 +424,9 @@ func (index dispatchRuleIndex) resolve(id int64) (nodeAddressRule, bool) {
 
 // Extra nodes themselves are excluded. Respect whether their configured mode
 // retains a managed node so replaced nodes do not reappear as monitored hosts.
-func dispatchManagedHost(rule nodeAddressRule, base string, insider bool) (string, bool) {
+func dispatchManagedHost(rule nodeAddressRule, base string) (string, bool) {
 	if len(rule.ExtraNodes) > 0 {
-		if rule.ExtraNodesPosition != subscribelink.PositionBefore {
-			return "", false
-		}
-		if !insider {
-			return base, true
-		}
+		return base, rule.ExtraNodesPosition == subscribelink.PositionBefore
 	}
 	if rule.Host != "" {
 		return rule.Host, true

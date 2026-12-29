@@ -44,6 +44,7 @@ type AddressReport struct {
 	IDs, ValidIDs                             []int64 `json:"-"`
 	Conflicts                                 []AddressConflict
 	All                                       []AddressMember `json:"-"`
+	MaskedBound, MaskedValid                  int             `json:"-"`
 	Total, Direct, Covered, Hidden, Unmatched int
 	Hosts                                     map[string]*AddressCounts
 }
@@ -65,6 +66,9 @@ func addressRoutes(nodes []map[string]any, selector *nodeAddressSelector, inside
 		}
 	}
 	_, inside := insiders.Resolve(account.ID)
+	if inside {
+		return nil
+	}
 	extraAdded := false
 	for _, node := range nodes {
 		nodeKey := nodeAddressServerKey(fmt.Sprint(node["type"]), mapInt64(node["id"]))
@@ -85,12 +89,8 @@ func addressRoutes(nodes []map[string]any, selector *nodeAddressSelector, inside
 			extraAdded = true
 			// The subscription appends an extra rule once, irrespective of how many
 			// ordinary nodes it replaces. Only memoize the managed node below.
-			source := "额外节点"
-			if inside {
-				source = "内鬼规则"
-			}
 			for index, entry := range appendNodeAddressExtraNodes(nil, []nodeAddressRule{*extra}) {
-				add(AddressRoute{Node: fmt.Sprintf("额外节点-%d", index+1), Host: NormalizeDispatchHost(fmt.Sprint(entry["host"])), Source: source})
+				add(AddressRoute{Node: fmt.Sprintf("额外节点-%d", index+1), Host: NormalizeDispatchHost(fmt.Sprint(entry["host"])), Source: "额外节点"})
 			}
 		}
 		start := len(routes)
@@ -107,8 +107,6 @@ func addressRoutes(nodes []map[string]any, selector *nodeAddressSelector, inside
 			if assignment.OriginHost == "*" {
 				r.Source = "全站分组"
 			}
-		} else if inside {
-			r.Source = "内鬼规则"
 		} else if selector.fixedHostForNode(fmt.Sprint(item["type"]), mapInt64(item["id"])) != "" {
 			r.Source = "统一入口"
 		} else if _, ok := item["host"].(AddressGroupHost); ok {
@@ -273,6 +271,19 @@ func buildAddressReport(ctx context.Context, q DispatchQueryer, id, detail, now 
 			return nil, err
 		}
 		out.IDs = append(out.IDs, a.ID)
+		// Keep the account boundary for future-ID checks. A private override
+		// is neither a managed destination nor a missing or unmatched entry.
+		if _, inside := nodes.insiders.Resolve(a.ID); inside {
+			// Keep the underlying roster totals without exposing a private
+			// destination, rule or member in the address report.
+			if detail == -1 && bound[a.ID] != 0 {
+				out.MaskedBound++
+				if valid {
+					out.MaskedValid++
+				}
+			}
+			continue
+		}
 		if valid {
 			out.ValidIDs = append(out.ValidIDs, a.ID)
 		}
@@ -291,7 +302,7 @@ func buildAddressReport(ctx context.Context, q DispatchQueryer, id, detail, now 
 			continue
 		}
 		visible := byPermission[a.GroupID]
-		routes := addressRoutes(visible, on, nodes.insiders, byUser[a.ID], a, ua, now)
+		routes := addressRoutes(visible, on, nil, byUser[a.ID], a, ua, now)
 		if !matched && m.BoundGroup == 0 && len(visible) == 0 {
 			if detail == -1 {
 				m.Outside = true
@@ -309,7 +320,7 @@ func buildAddressReport(ctx context.Context, q DispatchQueryer, id, detail, now 
 			out.Rules[rule.ID].record(a, email, routes, detail == rule.ID)
 		}
 		if preview {
-			offRoutes := addressRoutes(visible, off, nodes.insiders, byUser[a.ID], a, ua, now)
+			offRoutes := addressRoutes(visible, off, nil, byUser[a.ID], a, ua, now)
 			old := addressSet(offRoutes)
 			next := addressSet(routes)
 			if enabled {

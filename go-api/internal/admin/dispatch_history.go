@@ -82,6 +82,13 @@ type dispatchHistoryBatch struct {
 	samples     []DispatchHistorySample
 	scopes      map[string]usersvc.DispatchEntry
 	scopesKnown bool
+	monitored   map[string]bool
+}
+
+// An old monitor ID can survive a change of ownership. Reuse the current
+// task snapshot without making optional history a prerequisite for reporting.
+func (b *dispatchHistoryBatch) retired(host string) bool {
+	return b != nil && b.monitored != nil && !b.monitored[host]
 }
 
 func (b *dispatchHistoryBatch) add(source string, probeID int64, r DNSProbeResult, now, streak int64) {
@@ -141,8 +148,8 @@ func (s *DBService) prepareDispatchHistory(ctx context.Context) *dispatchHistory
 	}
 	// Share the five-second catalog snapshot with task generation, never resolve
 	// every user's ownership separately for every target or every sample.
-	_, scopes, err := s.dispatchTaskCatalog(historyCtx)
-	return &dispatchHistoryBatch{scopes: scopes, scopesKnown: err == nil && scopes != nil}
+	hosts, scopes, err := s.dispatchTaskCatalog(historyCtx)
+	return &dispatchHistoryBatch{monitored: hosts, scopes: scopes, scopesKnown: err == nil && scopes != nil}
 }
 
 func dispatchHistoryTransition(previous *DispatchHistorySample, current *DispatchHistorySample, interval, timeout int64) string {

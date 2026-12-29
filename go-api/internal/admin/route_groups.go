@@ -54,6 +54,13 @@ func (e *routeEdit) checkHost(ctx context.Context, host string, existing int64) 
 		return errors.New("请输入有效的 IP 或域名")
 	}
 	c := e.command
+	if c.Action == "insider" {
+		// Keep reservation and sharing checks without requiring a probe.
+		if c.Insider != nil && c.Insider.ID != nil {
+			existing = -*c.Insider.ID
+		}
+		return e.checkHostReservation(ctx, host, existing)
+	}
 	health, err := e.svc.routeHealth(ctx, e.tx, host, e.pre.state.At)
 	if err != nil {
 		return err
@@ -73,16 +80,18 @@ func (e *routeEdit) checkHost(ctx context.Context, host string, existing int64) 
 	if existing > 0 && (c.Action == "return" || c.Action == "keep") {
 		return nil
 	}
-	if c.Action == "insider" && c.Insider != nil && c.Insider.ID != nil {
-		existing = -*c.Insider.ID
-	}
+	return e.checkHostReservation(ctx, host, existing)
+}
+
+func (e *routeEdit) checkHostReservation(ctx context.Context, host string, existing int64) error {
 	if e.resources == nil {
+		var err error
 		e.resources, err = scopedRouteResources(ctx, e.tx, e.pre.state.At)
 		if err != nil {
 			return err
 		}
 	}
-	e.checkReservation(host, existing, c.Action == "host" && len(c.Groups) > 1)
+	e.checkReservation(host, existing, e.command.Action == "host" && len(e.command.Groups) > 1)
 	return nil
 }
 

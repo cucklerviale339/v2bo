@@ -80,9 +80,14 @@ func exerciseAIProbes(t *testing.T, db *sql.DB, s *Service, panel *admin.DBServi
 		t.Fatal("stale page", e)
 	}
 	exec(`UPDATE v2_dispatch_monitor SET check_port=23135 WHERE id=7`)
-	if coverage := good("entry_coverage", "{}").Content; !strings.Contains(coverage, "no_fresh_sample") || !strings.Contains(coverage, "not_configured") || !strings.Contains(coverage, "disabled") {
+	if coverage := good("entry_coverage", "{}").Content; !strings.Contains(coverage, "no_fresh_sample") || !strings.Contains(coverage, "not_configured") || strings.Contains(coverage, "inside.example") {
 		t.Fatal(coverage)
 	}
+	exec(`UPDATE v2_dispatch_monitor SET enabled=false WHERE id=7`)
+	if coverage := good("entry_coverage", "{}").Content; !strings.Contains(coverage, "disabled") {
+		t.Fatal(coverage)
+	}
+	exec(`UPDATE v2_dispatch_monitor SET enabled=true WHERE id=7`)
 	if refs := good("host_references", `{"host":"base.example"}`).Content; !strings.Contains(refs, "vmess") || strings.Contains(refs, "password") {
 		t.Fatal(refs)
 	}

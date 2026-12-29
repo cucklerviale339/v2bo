@@ -210,7 +210,7 @@ func coolNonPoolEntry(ctx context.Context, tx *sql.Tx, host string) error {
 	return err
 }
 
-func addReservedEntryHosts(ctx context.Context, db *sql.DB, hosts map[string]bool) error {
+func addReservedEntryHosts(ctx context.Context, db dispatchQueryer, hosts map[string]bool) error {
 	rows, err := db.QueryContext(ctx, `SELECT host FROM v2_entry_maintenance
  UNION SELECT temporary_host FROM v2_dispatch_investigation_group WHERE active AND temporary_host<>''
  UNION SELECT host FROM v2_entry_incident WHERE closed_at=0 AND (marked_at>0 OR created_at>$1)`, time.Now().Unix()-86400)

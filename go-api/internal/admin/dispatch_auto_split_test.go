@@ -353,25 +353,25 @@ func TestPostgresDispatchAutoSplitWorkerRevalidatesAndCancels(t *testing.T) {
 	}
 }
 
-func TestPostgresDispatchAutoSplitInsiderPriorityRollback(t *testing.T) {
+func TestPostgresDispatchAutoSplitSkipsPrivateOverrideAfterTimeout(t *testing.T) {
 	for _, overlap := range []bool{false, true} {
 		t.Run(fmt.Sprint(overlap), func(t *testing.T) {
 			f := newSplitIntegration(t)
-			f.exec(`INSERT INTO v2_insider_rule(name,host,match_user_id_ranges,enabled,created_at,updated_at) VALUES('split original','inside-range.example','["10-100"]',1,1,1)`)
+			f.enable()
+			f.pool("192.0.2.131", "192.0.2.132")
+			c := f.timeout("range.example")
+			f.exec(`INSERT INTO v2_insider_rule(name,host,match_user_id_ranges,enabled,created_at,updated_at) VALUES('now private','range.example','["10-100"]',1,1,1)`)
 			if overlap {
 				f.exec(`INSERT INTO v2_insider_rule(name,host,match_user_id_ranges,enabled,created_at,updated_at) VALUES('lower priority','other.example','["40-100"]',1,1,1)`)
 			}
-			f.save("inside-range.example", f.pid)
-			f.enable()
-			f.pool("192.0.2.131", "192.0.2.132")
-			c := f.timeout("inside-range.example")
-			before := f.snapshot("v2_insider_rule", "v2_dispatch_monitor", "v2_dispatch_monitor_probe")
-			changed := f.process(c)
-			if !overlap && !changed {
-				t.Fatal("single insider range did not split", f.view())
+			f.s.invalidateDispatchCatalog()
+			if _, found := f.tasks(f.pid)["range.example"]; found {
+				t.Fatal("private override kept the old task alive")
 			}
-			if overlap && (changed || fmt.Sprint(before) != fmt.Sprint(f.snapshot("v2_insider_rule", "v2_dispatch_monitor", "v2_dispatch_monitor_probe"))) {
-				t.Fatal("priority conflict partially rewrote live addresses", f.view())
+			tables := []string{"v2_insider_rule", "v2_node_address_rule", "v2_dispatch_monitor", "v2_dispatch_monitor_probe"}
+			before := f.snapshot(tables...)
+			if f.process(c) || fmt.Sprint(before) != fmt.Sprint(f.snapshot(tables...)) {
+				t.Fatal("stale outage changed a private target", f.view())
 			}
 		})
 	}
@@ -383,12 +383,16 @@ func TestPostgresDispatchAutoSplitNodeFallback(t *testing.T) {
 	// Shared fixture inserted group #1 explicitly; advance its identity before
 	// exercising creation of a genuinely new group.
 	f.exec(`SELECT setval(pg_get_serial_sequence('v2_node_address_group','id'),(SELECT max(id) FROM v2_node_address_group))`)
-	f.save("guard.example", f.pid)
-	f.s.dispatchCacheMu.Lock()
-	f.s.dispatchCachedHosts = nil
-	f.s.dispatchCacheAt = time.Time{}
-	f.s.dispatchCacheMu.Unlock()
-	f.report(f.pid, f.tasks(f.pid)["guard.example"], 1, 1, 0)
+	f.s.invalidateDispatchCatalog()
+	if _, exists := f.tasks(f.pid)["guard.example"]; exists {
+		t.Fatal("private range unexpectedly monitored")
+	}
+	// Split evidence requires an independent, healthy ordinary destination.
+	f.exec(`INSERT INTO v2_server_vmess(id,group_id,name,host,port,server_port,rate,network,"show",created_at,updated_at)
+ VALUES(8,'[1]','control','control.example','443',443,'1','tcp',1,1,1)`)
+	f.s.invalidateDispatchCatalog()
+	f.save("control.example", f.pid)
+	f.report(f.pid, f.tasks(f.pid)["control.example"], 1, 1, 0)
 	f.enable()
 	f.pool("192.0.2.141", "192.0.2.142")
 	c := f.timeout("base.example")

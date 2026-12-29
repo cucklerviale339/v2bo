@@ -61,6 +61,19 @@ func (s *DBService) CaptureAIProbePlan(ctx context.Context, tx *sql.Tx, sel AIPr
 	if !sel.Valid() {
 		return nil, ErrDNSProbeInvalidRequest
 	}
+	// A saved monitor can outlive its last ordinary owner. Recheck the
+	// current inventory on both preview and approval, even for a known ID.
+	var allowed map[string]bool
+	if len(sel.MonitorIDs) > 0 {
+		entries, err := usersvc.MonitorDispatchEntriesFrom(ctx, tx)
+		if err != nil {
+			return nil, err
+		}
+		allowed, err = dispatchTaskHosts(ctx, tx, entries)
+		if err != nil {
+			return nil, err
+		}
+	}
 	out := make([]AIProbeTarget, 0, len(sel.MonitorIDs)+len(sel.PoolIDs))
 	seen := map[string]bool{}
 	peers := map[int64]bool{}
@@ -84,6 +97,9 @@ func (s *DBService) CaptureAIProbePlan(ctx context.Context, tx *sql.Tx, sel AIPr
 					return nil, ErrProbePlanChanged
 				}
 				return nil, err
+			}
+			if kind == "entry" && !allowed[t.Host] {
+				return nil, ErrProbePlanChanged
 			}
 			key := fmt.Sprintf("%s/%d", routeHealthHost(t.Host), t.Port)
 			if seen[key] {

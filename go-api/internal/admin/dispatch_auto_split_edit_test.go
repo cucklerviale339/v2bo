@@ -109,40 +109,28 @@ func TestPostgresDispatchSplitEditActualRulesAndRollback(t *testing.T) {
 	}
 }
 
-func TestPostgresDispatchSplitEditInsiderRules(t *testing.T) {
+func TestPostgresDispatchSplitEditRejectsPrivateOverride(t *testing.T) {
 	f := newSplitIntegration(t)
-	f.exec(`INSERT INTO v2_insider_rule(name,host,match_user_id_ranges,enabled,created_at,updated_at) VALUES('edit insider','inside-range.example','["10-100"]',1,1,1)`)
-	f.save("inside-range.example", f.pid)
 	f.enable()
 	f.pool("192.0.2.131", "192.0.2.132")
-	if !f.process(f.timeout("inside-range.example")) {
+	if !f.process(f.timeout("range.example")) {
 		t.Fatal(f.view())
 	}
 	op := f.view().Operations[0]
 	g := splitTestGroups(f)
 	a, b := splitEditValue(g[op.ChildAID]), splitEditValue(g[op.ChildBID])
+	f.exec(`INSERT INTO v2_insider_rule(name,host,match_user_id_ranges,enabled,created_at,updated_at) VALUES('private',$1,$2,1,1,1)`, a.Host, `["`+a.IDRange+`"]`)
+	tables := []string{"v2_insider_rule", "v2_node_address_rule", "v2_dispatch_auto_split_group"}
+	before := f.snapshot(tables...)
 	a.Host = "edited-insider-a.example"
 	a.IDRange = "10-10"
 	b.Host = "edited-insider-b.example"
 	b.IDRange = "11-100"
-	if err := f.s.EditDispatchSplitGroups(f.ctx, DispatchSplitEditRequest{Groups: []DispatchSplitGroupEdit{a, b}}); err != nil {
-		t.Fatal(err)
+	if err := f.s.EditDispatchSplitGroups(f.ctx, DispatchSplitEditRequest{Groups: []DispatchSplitGroupEdit{a, b}}); !errors.Is(err, ErrDNSProbeInvalidRequest) {
+		t.Fatal("private split edit not rejected", err)
 	}
-	entries, err := usersvc.DispatchEntriesFrom(f.ctx, f.db)
-	if err != nil {
-		t.Fatal(err)
-	}
-	found := false
-	for _, e := range entries {
-		if e.Host == a.Host {
-			found = true
-			if !reflect.DeepEqual(e.UserIDs, []string{"10"}) {
-				t.Fatal(e)
-			}
-		}
-	}
-	if !found {
-		t.Fatal("edited insider singleton missing")
+	if !reflect.DeepEqual(before, f.snapshot(tables...)) {
+		t.Fatal("rejected private edit changed a rule or group")
 	}
 }
 

@@ -682,8 +682,9 @@ func (s *DBService) ReportDispatchProbeResults(ctx context.Context, probeID int6
 			continue
 		}
 		var version, runID int64
-		err = tx.QueryRowContext(ctx, `SELECT m.version,b.run_id FROM v2_dispatch_monitor m JOIN v2_dispatch_monitor_probe b ON b.monitor_id=m.id WHERE m.id=$1 AND b.probe_id=$2 AND m.enabled=TRUE AND m.deleted=FALSE FOR SHARE OF m,b`, r.TargetID, probeID).Scan(&version, &runID)
-		if errors.Is(err, sql.ErrNoRows) || (err == nil && (version != r.TargetVersion || runID != r.RunID)) {
+		var host string
+		err = tx.QueryRowContext(ctx, `SELECT m.version,b.run_id,m.host FROM v2_dispatch_monitor m JOIN v2_dispatch_monitor_probe b ON b.monitor_id=m.id WHERE m.id=$1 AND b.probe_id=$2 AND m.enabled=TRUE AND m.deleted=FALSE FOR SHARE OF m,b`, r.TargetID, probeID).Scan(&version, &runID, &host)
+		if errors.Is(err, sql.ErrNoRows) || (err == nil && (version != r.TargetVersion || runID != r.RunID || history.retired(host))) {
 			summary.Skipped++
 			continue
 		}
@@ -898,22 +899,15 @@ func (s *DBService) refreshDispatchCatalog(ctx context.Context, ready chan struc
 	if err != nil {
 		return err
 	}
-	monitored, err := s.dispatchEntriesWithRecipients(ctx, entries)
+	hosts, err := dispatchTaskHosts(ctx, s.db, entries)
 	if err != nil {
 		return err
 	}
-	hosts := map[string]bool{}
 	scopes := map[string]usersvc.DispatchEntry{}
-	for _, entry := range monitored {
-		hosts[entry.Host] = true
-	}
 	// Pool/history snapshots retain configured ownership, including absent IDs.
 	// Only the continuous entry task set uses current account existence.
 	for _, entry := range entries {
 		scopes[entry.Host] = entry
-	}
-	if err = addReservedEntryHosts(ctx, s.db, hosts); err != nil {
-		return err
 	}
 	s.dispatchCacheMu.Lock()
 	// Invalidation detaches the old channel. A late reader must not put

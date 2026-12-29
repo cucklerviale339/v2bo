@@ -927,6 +927,7 @@ func (s *DBService) ListDispatchCheckTasks(ctx context.Context, pid int64) ([]DN
 	}
 	defer rows.Close()
 	tasks := []DNSProbeTask{}
+	var hasRun bool
 	for rows.Next() {
 		var x DNSProbeTask
 		var id int64
@@ -934,9 +935,35 @@ func (s *DBService) ListDispatchCheckTasks(ctx context.Context, pid int64) ([]DN
 			return nil, err
 		}
 		x.TargetID = -(dispatchCheckOffset + id)
+		hasRun = hasRun || x.Kind == "run"
 		tasks = append(tasks, x)
 	}
-	return tasks, rows.Err()
+	if err := rows.Err(); err != nil || !hasRun {
+		return tasks, err
+	}
+	// A queued one-shot check can outlive an entry. An explicitly configured
+	// pool target has its own lifecycle, independent of the entry inventory.
+	hosts, _, err := s.dispatchTaskCatalog(ctx)
+	if err != nil {
+		return nil, err
+	}
+	type endpoint struct {
+		host string
+		port int64
+	}
+	pool := map[endpoint]bool{}
+	for _, t := range tasks {
+		if t.Kind == "pool" {
+			pool[endpoint{t.CheckHost, t.CheckPort}] = true
+		}
+	}
+	kept := tasks[:0]
+	for _, t := range tasks {
+		if t.Kind == "pool" || hosts[t.CheckHost] || pool[endpoint{t.CheckHost, t.CheckPort}] {
+			kept = append(kept, t)
+		}
+	}
+	return kept, nil
 }
 
 func (s *DBService) ReportDispatchCheckResults(ctx context.Context, pid int64, req DNSProbeResultsRequest) (DNSProbeReportResult, error) {

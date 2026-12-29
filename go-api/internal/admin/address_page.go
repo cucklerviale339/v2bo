@@ -74,7 +74,7 @@ func matchesView(m u.AddressMember, filter string, health map[string]string) boo
 	}
 	for _, r := range m.Routes {
 		switch filter {
-		case "直接下发", "业务分组", "全站分组", "节点原址", "统一入口", "内鬼规则", "额外节点":
+		case "直接下发", "业务分组", "全站分组", "节点原址", "统一入口", "额外节点":
 			if r.Source == filter {
 				return true
 			}

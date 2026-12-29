@@ -77,16 +77,22 @@ func streamRouteDecisions(ctx context.Context, q DispatchQueryer, at int64, ids 
 	return ctx.Err()
 }
 
+// IsPrivateRouteSource identifies global overrides and their additional links
+// in scoped routing. They remain visible in individual delivery records.
+func IsPrivateRouteSource(source string) bool {
+	return source == "insider" || source == "extra"
+}
+
 type routeInventory struct {
-	entries               map[string]*dispatchOwnership
-	members               map[int64]InvestigationMembers
-	groupNames, ruleNames map[int64]string
-	nodeNames             map[string]string
+	entries    map[string]*dispatchOwnership
+	members    map[int64]InvestigationMembers
+	groupNames map[int64]string
+	nodeNames  map[string]string
 }
 
 func newRouteInventory() *routeInventory {
 	return &routeInventory{entries: map[string]*dispatchOwnership{}, members: map[int64]InvestigationMembers{},
-		groupNames: map[int64]string{}, ruleNames: map[int64]string{}, nodeNames: map[string]string{}}
+		groupNames: map[int64]string{}, nodeNames: map[string]string{}}
 }
 
 func (c *routeInventory) add(host, source string, id int64) {
@@ -122,6 +128,7 @@ func (c *routeInventory) observe(id int64, routes []RouteDecision) {
 		if r.Unknown || r.Host == "" {
 			continue
 		}
+		// Insider overrides and their extra links are not monitor targets.
 		switch r.Source {
 		case "group", "feedback":
 			m := c.members[r.Group]
@@ -134,17 +141,11 @@ func (c *routeInventory) observe(id int64, routes []RouteDecision) {
 				c.groupNames[r.Group] = routeMonitorGroupName(r.Group, r.Source == "feedback")
 			}
 			c.add(r.Host, c.groupNames[r.Group], id)
-		case "insider":
-			if c.ruleNames[r.Rule] == "" {
-				c.ruleNames[r.Rule] = fmt.Sprintf("内鬼管理规则 #%d", r.Rule)
-			}
-			c.add(r.Host, c.ruleNames[r.Rule], id)
 		case "default":
 			if c.nodeNames[r.Node] == "" {
 				c.nodeNames[r.Node] = "节点管理 " + r.Node
 			}
 			c.add(r.Host, c.nodeNames[r.Node], id)
-			// Extra subscription links are not managed monitor targets.
 		}
 	}
 }
@@ -219,7 +220,7 @@ func routeSubscriptionCounts(ctx context.Context, q DispatchQueryer, at int64, c
 					byGroup[r.Group][id] = true
 				}
 				if capture != nil {
-					*capture = append(*capture, EntryRoute{User: id, Address: r.Address, Group: r.Group, Round: r.Generation, Node: r.Node, Host: r.Host, Version: r.RelationVersion, Reason: r.Reason})
+					*capture = append(*capture, EntryRoute{User: id, Address: r.Address, Group: r.Group, Round: r.Generation, Node: r.Node, Host: r.Host, Version: r.RelationVersion, Reason: r.Reason, Private: IsPrivateRouteSource(r.Source)})
 				}
 			}
 			if count == 0 && omitted != nil {

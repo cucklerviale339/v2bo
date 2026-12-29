@@ -131,24 +131,15 @@ func TestPostgresRouteDeferredAssignmentChecksDestination(t *testing.T) {
 	}
 }
 
-func TestPostgresRouteGlobalReferencesWithoutSubscribers(t *testing.T) {
+func TestPostgresRouteGlobalReservationsStayOffBoard(t *testing.T) {
 	f := startRouteAdmin(t)
 	scopedFixtureEdit(t, f.splitIntegration, `INSERT INTO v2_insider_rule(id,host,match_user_ids,extra_nodes,extra_nodes_position,enabled,created_at,updated_at) VALUES
   (901,'disabled.example','["99991"]','["trojan://example@unused.example:18443#test"]','before',0,1,1),
   (902,'future.example','["99992"]','["trojan://example@added.example:18443#test"]','before',1,1,1)`)
-	expected := map[string]int64{"disabled.example": 901, "future.example": 902, "added.example": 902}
 	for _, ref := range f.board(1).References {
-		if ref.Rule != 901 && ref.Rule != 902 {
-			continue
+		if ref.Rule != 0 || ref.Host == "disabled.example" || ref.Host == "future.example" || ref.Host == "added.example" || ref.Host == "unused.example" {
+			t.Fatal("reservation was exposed as an entrance", ref)
 		}
-		if ref.Rule != expected[ref.Host] || ref.Users != 0 || ref.Actual != 0 || !ref.Configured ||
-			(ref.Source == "extra") != (ref.Host == "added.example") {
-			t.Fatal("incorrect reservation", ref)
-		}
-		delete(expected, ref.Host)
-	}
-	if len(expected) != 0 {
-		t.Fatal("missing configured references", expected)
 	}
 	for _, host := range []string{"disabled.example", "future.example", "added.example"} {
 		expectRouteDestinationBlock(t, f, RouteCommand{Action: "nodeHost", Nodes: []string{"vmess-7"}, Host: host}, "共用")

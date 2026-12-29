@@ -100,6 +100,10 @@ func routeReasons(routes []usersvc.EntryRoute) (string, string) {
 		if r.Host == "" || r.Host == "<nil>" {
 			continue
 		}
+		if r.Private {
+			types["其他规则覆盖"] = true
+			continue
+		}
 		reason := r.Reason
 		switch {
 		case r.Origin == "*":
@@ -112,7 +116,7 @@ func routeReasons(routes []usersvc.EntryRoute) (string, string) {
 		types[reason] = true
 		hosts[r.Host] = true
 	}
-	if len(hosts) == 0 {
+	if len(types) == 0 {
 		return "没有可见节点", ""
 	}
 	list := func(m map[string]bool) string {

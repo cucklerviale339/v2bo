@@ -267,8 +267,9 @@ func TestScopedInventoryExcludesHiddenAndExtraAndDeduplicates(t *testing.T) {
 		{Source: "group", Host: "hidden.example", Unknown: true, Group: 4},
 	})
 	c.observe(43, []RouteDecision{{Source: "insider", Host: "a.example", Rule: 7}})
+	c.observe(44, []RouteDecision{{Source: "insider", Host: "private.example", Rule: 8}})
 	entries := dispatchOwnershipEntries(c.entries)
-	if len(entries) != 1 || len(entries[0].UserIDRanges) != 1 || entries[0].UserIDRanges[0] != "42-43" || len(entries[0].Sources) != 4 {
+	if len(entries) != 1 || len(entries[0].UserIDRanges) != 0 || len(entries[0].UserIDs) != 1 || entries[0].UserIDs[0] != "42" || len(entries[0].Sources) != 3 {
 		t.Fatalf("invalid inventory %+v", entries)
 	}
 	if len(c.members) != 2 || !c.members[1].IDs[42] || !c.members[2].IDs[42] || c.members[1].IDs[43] {

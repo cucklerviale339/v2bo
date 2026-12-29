@@ -90,7 +90,7 @@ func (a routeResources) reserveAliases(aliases []routeAlias) {
 	}
 }
 
-// One source for reservations and the administrative lookup. A disabled
+// These are reservations only, never monitor targets. A disabled
 // explicit address remains reserved, while only active extra nodes count.
 // Only expose the parsed address and rule identifier, never a URL.
 func visitGlobalReferences(ctx context.Context, q dispatchQueryer, visit func(routeSourceKey)) error {
@@ -124,12 +124,6 @@ func visitGlobalReferences(ctx context.Context, q dispatchQueryer, visit func(ro
 			visit(routeSourceKey{host: host, source: "extra", rule: id})
 		}
 		return nil
-	})
-}
-
-func collectGlobalReferences(ctx context.Context, tx *sql.Tx, add func(routeSourceKey) *routeCount) error {
-	return visitGlobalReferences(ctx, tx, func(k routeSourceKey) {
-		add(k).configured = true
 	})
 }
 

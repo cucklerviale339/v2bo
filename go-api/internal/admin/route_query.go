@@ -15,6 +15,7 @@ type routeSourceKey struct {
 	host, source         string
 	group, address, rule int64
 }
+
 type routeCount struct {
 	configured       bool
 	people, received map[int64]bool
@@ -52,7 +53,7 @@ func routeReceipts(ctx context.Context, tx *sql.Tx, p *routeSnapshot, since, use
  SELECT host,src,grp,scope,rule,user_id,node,port,count(*),max(delivered_at) FROM facts
  GROUP BY host,src,grp,scope,rule,user_id,node,port`
 	case board:
-		query = facts + `)
+		query = facts + ` AND source NOT IN ('insider','extra'))
  SELECT host,src,grp,scope,rule,COALESCE(user_id,0),COALESCE(node,''),0,0,0 FROM facts
  GROUP BY host,src,grp,scope,rule,GROUPING SETS ((user_id),(node))`
 	default:
@@ -173,9 +174,13 @@ func (s *DBService) readRouteBoard(ctx context.Context, tx *sql.Tx, p *routeSnap
 		return b, err
 	}
 	refs := map[routeSourceKey]*routeCount{}
+	managed := map[string]bool{}
 	add := func(k routeSourceKey) *routeCount {
 		if refs[k] == nil {
 			refs[k] = &routeCount{people: map[int64]bool{}, received: map[int64]bool{}, nodes: map[string]bool{}}
+			if k.source != "unknown" {
+				managed[k.host] = true
+			}
 		}
 		return refs[k]
 	}
@@ -210,15 +215,11 @@ func (s *DBService) readRouteBoard(ctx context.Context, tx *sql.Tx, p *routeSnap
 			src.configured = true
 		}
 	}
-	if err = collectGlobalReferences(ctx, tx, add); err != nil {
-		return b, err
-	}
-	insiders := map[int64]map[int64]bool{}
 	// The request-scoped board index shares identical projections. Compute
 	// each projection's endpoint sets once, then count distinct accounts.
 	type summary struct {
-		refs            map[*routeCount]bool
-		rules, defaults map[int64]bool
+		refs     map[*routeCount]bool
+		defaults map[int64]bool
 	}
 	views := map[*u.RouteDecision]summary{}
 	for uid, lines := range p.results {
@@ -227,16 +228,13 @@ func (s *DBService) readRouteBoard(ctx context.Context, tx *sql.Tx, p *routeSnap
 		}
 		d, known := views[&lines[0]]
 		if !known {
-			d = summary{map[*routeCount]bool{}, map[int64]bool{}, map[int64]bool{}}
+			d = summary{map[*routeCount]bool{}, map[int64]bool{}}
 			for _, line := range lines {
-				if line.Unknown || line.Host == "" {
+				if line.Unknown || line.Host == "" || u.IsPrivateRouteSource(line.Source) {
 					continue
 				}
 				if line.Source == "default" && line.Address > 0 {
 					d.defaults[line.Address] = true
-				}
-				if line.Rule > 0 && (line.Source == "insider" || line.Source == "extra") {
-					d.rules[line.Rule] = true
 				}
 				c := add(routeSourceKey{u.NormalizeDispatchHost(line.Host), line.Source, line.Group, line.Address, line.Rule})
 				c.nodes[line.Node] = true
@@ -248,12 +246,6 @@ func (s *DBService) readRouteBoard(ctx context.Context, tx *sql.Tx, p *routeSnap
 		}
 		for ref := range d.refs {
 			ref.people[uid] = true
-		}
-		for rule := range d.rules {
-			if insiders[rule] == nil {
-				insiders[rule] = map[int64]bool{}
-			}
-			insiders[rule][uid] = true
 		}
 		for sid := range d.defaults {
 			if sc := p.scopes[sid]; sc != nil && p.links[routeKey{sid, uid}].group == 0 {
@@ -279,9 +271,6 @@ func (s *DBService) readRouteBoard(ctx context.Context, tx *sql.Tx, p *routeSnap
 		}
 	}); err != nil {
 		return b, err
-	}
-	for _, id := range sortedRouteKeys(insiders) {
-		b.Insiders = append(b.Insiders, RouteRuleCount{id, len(insiders[id])})
 	}
 	healthAt, err := s.routeHealthLookup(ctx, tx, p.state.At)
 	if err != nil {
@@ -346,7 +335,7 @@ func (s *DBService) readRouteBoard(ctx context.Context, tx *sql.Tx, p *routeSnap
 	// A global target with real per-scope recipients should not also
 	// appear as a second, empty unbound entry.
 	for k, c := range refs {
-		if (k.source != "insider" && k.source != "feedback") || k.address == 0 || len(c.people) == 0 {
+		if k.source != "feedback" || k.address == 0 || len(c.people) == 0 {
 			continue
 		}
 		reserved := k
@@ -356,6 +345,11 @@ func (s *DBService) readRouteBoard(ctx context.Context, tx *sql.Tx, p *routeSnap
 		}
 	}
 	for k, c := range refs {
+		// An ambiguous receipt alone cannot establish a managed entrance.
+		// Keep it on the board only when this address has a known source.
+		if k.source == "unknown" && !managed[k.host] {
+			continue
+		}
 		if query != "" && !strings.Contains(k.host, query) {
 			continue
 		}
@@ -383,6 +377,7 @@ func (s *DBService) readRouteBoard(ctx context.Context, tx *sql.Tx, p *routeSnap
 	})
 	err = scanRouteRows(ctx, tx, `WITH scoped AS (
   SELECT id,summary,marked_at,closed_at,command FROM v2_entry_change WHERE routing_epoch=$1 AND (address_id=0 OR address_id=$2 OR $2=0)
+   AND command NOT IN ('insider','insiderDelete')
  ), selected AS (SELECT id FROM scoped ORDER BY id DESC LIMIT 200)
  SELECT id,summary,marked_at,closed_at FROM scoped WHERE id IN (SELECT id FROM selected)
  OR (closed_at=0 AND (command IN ('split','temporary') OR marked_at>0)) ORDER BY id DESC`, func(rows *sql.Rows) error {
@@ -485,8 +480,16 @@ func readRouteMembers(ctx context.Context, tx *sql.Tx, p *routeSnapshot, q Route
 		if out.Total <= start || len(out.Items) >= q.Size {
 			continue
 		}
+		// Roster rows explain why a member is covered. Only an explicit
+		// individual lookup should return the override and its destination.
+		if q.User == 0 && outcome == "insider" {
+			reason = "其他规则覆盖，保留原归属"
+		}
 		m := RouteMember{Conditional: a.defaults != "", ID: id, FeedbackGroup: p.links[routeKey{0, id}].group, Email: acc.email, Group: a.group, Status: status, Valid: acc.valid, Reason: reason, Actual: actual[id], Routes: []RouteLine{}}
 		for _, r := range p.results[id] {
+			if q.User == 0 && u.IsPrivateRouteSource(r.Source) {
+				continue
+			}
 			if q.Address == 0 || q.Address == r.Address || r.Source == "extra" {
 				m.Routes = append(m.Routes, routeAsLine(r))
 			}

@@ -157,7 +157,7 @@ func TestScopedCatalogCompactsSortedIDsWithoutBridgingGaps(t *testing.T) {
 		}
 	}
 	v := c.entries["group.example"]
-	if len(v.sources) != 3 || !slices.Equal(v.spans, []dispatchSpan{{1, 124}, {126, 16000}}) {
+	if len(v.sources) != 2 || !slices.Equal(v.spans, []dispatchSpan{{1, 124}, {126, 16000}}) {
 		t.Fatalf("incorrect compact inventory: %d sources, %d spans", len(v.sources), len(v.spans))
 	}
 	if len(c.members[101].IDs) != 15999 || c.members[101].IDs[125] {

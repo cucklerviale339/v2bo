@@ -69,10 +69,13 @@ INSERT INTO v2_node_address_binding(address_group_id,server_type,server_id,creat
 INSERT INTO v2_node_address_rule(group_id,host,match_user_id_ranges,created_at,updated_at) VALUES(2,'disabled-rule.example','["1-100"]',1,1)`)
 	s := NewDBService(config.Config{}, db)
 	entries, err := s.ListDispatchMonitors(ctx)
-	if err != nil || len(entries) != 3 {
+	if err != nil || len(entries) != 2 {
 		t.Fatalf("catalog=%#v %v", entries, err)
 	}
 	for _, e := range entries {
+		if e.Host == "inside.example" {
+			t.Fatalf("insider-only host in inventory: %#v", e)
+		}
 		if e.Host == "range.example" && !reflect.DeepEqual(e.UserIDRanges, []string{"10-41", "43-100"}) {
 			t.Fatal(e)
 		}
@@ -87,6 +90,10 @@ INSERT INTO v2_node_address_rule(group_id,host,match_user_id_ranges,created_at,u
 	}
 	pid := probe.Probe.ID
 	req := DispatchMonitorSaveRequest{Host: "inside.example", CheckPort: 18443, Enabled: true, CheckIntervalSec: 10, TCPTimeoutMS: 500, ProbeIDs: []int64{pid}}
+	if err := s.SaveDispatchMonitor(ctx, req); err == nil {
+		t.Fatal("insider-only monitor creation succeeded")
+	}
+	req.Host = "range.example"
 	if err := s.SaveDispatchMonitor(ctx, req); err != nil {
 		t.Fatal(err)
 	}
@@ -217,12 +224,27 @@ INSERT INTO v2_node_address_rule(group_id,host,match_user_id_ranges,created_at,u
 	if r := report(makeResult(task, 103)); r.Accepted != 1 {
 		t.Fatal(r)
 	}
-	exec(`UPDATE v2_insider_rule SET host='new.example'`)
-	s.dispatchCacheMu.Lock()
-	s.dispatchCachedHosts = nil
-	s.dispatchCacheMu.Unlock()
+	// The saved monitor is now referenced only by an override. A rule edit
+	// must evict the old task immediately, without dropping monitor history.
+	rule := InsiderRuleSaveRequest{Name: "override", Host: req.Host, MatchUserIDRanges: []string{"10-100"}}
+	if _, err := s.SaveInsiderRule(ctx, rule); err != nil {
+		t.Fatal(err)
+	}
 	if tasks, err := s.ListDispatchProbeTasks(ctx, pid); err != nil || len(tasks) != 0 {
 		t.Fatalf("removed address still scheduled: %#v %v", tasks, err)
+	}
+	if r := report(makeResult(task, 104)); r.Skipped != 1 {
+		t.Fatalf("delayed sample for a private destination accepted: %#v", r)
+	}
+	var overrideID int64
+	if err := db.QueryRowContext(ctx, "SELECT id FROM v2_insider_rule WHERE name='override'").Scan(&overrideID); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := s.DeleteInsiderRule(ctx, overrideID); err != nil {
+		t.Fatal(err)
+	}
+	if restored := getTask(); restored.TargetID != task.TargetID || restored.TargetVersion != task.TargetVersion {
+		t.Fatalf("lost ordinary monitor on override removal: %+v", restored)
 	}
 	// Missing auxiliary table must not abort the legacy heartbeat transaction.
 	exec(`ALTER TABLE v2_dispatch_monitor_state RENAME TO broken_monitor_state`)

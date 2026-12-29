@@ -105,25 +105,20 @@ func TestPostgresRouteLargeBoardAndBulkPreview(t *testing.T) {
 		t.Fatal("counts after bulk assignment", b.Breakdown)
 	}
 	t.Log("board after change", time.Since(start))
-	// Each user gets ten receipts from the same rule. The board has one
-	// destination, not ten recipients per user. Personal history still
-	// distinguishes the ten rows.
+	// Private receipts must not recreate an entrance. The audit trail
+	// still distinguishes all ten receipts per user.
 	f.exec(`INSERT INTO v2_entry_receipt(user_id,node,address_id,rule_id,source,host,port,epoch,precise,delivered_at)
  SELECT uid,'vmess-'||node,1,$1,'insider','only.example',18443,1,true,$2
  FROM generate_series(10001,26000) uid CROSS JOIN generate_series(1001,1010) node`, v.Group, time.Now().Unix()-10)
 	start = time.Now()
 	b = f.board(1)
-	seen := 0
 	for _, ref := range b.References {
-		if ref.Host == "only.example" && ref.Source == "insider" && ref.Address == 1 {
-			seen++
-			if ref.Actual != 16000 || ref.Users != 16000 || ref.Nodes != 300 {
-				t.Fatal("double-counted receipt dimensions", ref)
-			}
+		if ref.Host == "only.example" || ref.Source == "insider" || ref.Source == "extra" {
+			t.Fatal("private address exposed by receipts", ref)
 		}
 	}
-	if seen != 1 {
-		t.Fatal("missing reference", seen)
+	if len(b.Insiders) != 0 {
+		t.Fatal("private rule counts exposed", b.Insiders)
 	}
 	t.Log("board with 160000 receipts", time.Since(start))
 	start = time.Now()

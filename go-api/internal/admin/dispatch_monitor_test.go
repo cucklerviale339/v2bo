@@ -25,7 +25,7 @@ func newDispatchTestService(t *testing.T) (*DBService, sqlmock.Sqlmock) {
 		t.Fatal(err)
 	}
 	t.Cleanup(func() { db.Close() })
-	return &DBService{db: db, dnsFailoverSchemaOK: true, dispatchSchemaOK: true, dispatchCatalog: &testDispatchCatalog{[]usersvc.DispatchEntry{{Host: "entry.example", UserIDs: []string{"42"}, UserIDRanges: []string{}, Sources: []string{"内鬼管理规则 #1"}}}}}, mock
+	return &DBService{db: db, dnsFailoverSchemaOK: true, dispatchSchemaOK: true, dispatchCatalog: &testDispatchCatalog{[]usersvc.DispatchEntry{{Host: "entry.example", UserIDs: []string{"42"}, UserIDRanges: []string{}, Sources: []string{"节点地址规则 #1"}}}}}, mock
 }
 
 func TestDispatchMonitorSaveCustomPortAndBindingValidation(t *testing.T) {
@@ -88,7 +88,7 @@ func TestDispatchReportsRejectOldConfigAndDoNotEnqueueDNSChanges(t *testing.T) {
 	mock.ExpectBegin()
 	mock.ExpectQuery(`SELECT enabled,last_heartbeat_at FROM v2_dns_probe WHERE id=\$1 FOR UPDATE`).WithArgs(int64(7)).WillReturnRows(sqlmock.NewRows([]string{"enabled", "heartbeat"}).AddRow(1, time.Now().Unix()))
 	for i := 0; i < 3; i++ {
-		mock.ExpectQuery(`SELECT m.version,b.run_id FROM v2_dispatch_monitor`).WithArgs(int64(3), int64(7)).WillReturnRows(sqlmock.NewRows([]string{"version", "run"}).AddRow(2, 1))
+		mock.ExpectQuery(`SELECT m.version,b.run_id,m.host FROM v2_dispatch_monitor`).WithArgs(int64(3), int64(7)).WillReturnRows(sqlmock.NewRows([]string{"version", "run", "host"}).AddRow(2, 1, "entry.example"))
 		if i > 0 {
 			mock.ExpectExec(`INSERT INTO v2_dispatch_monitor_state.*WHERE v2_dispatch_monitor_state.version<>EXCLUDED.version OR v2_dispatch_monitor_state.sequence<EXCLUDED.sequence`).WithArgs(int64(3), int64(7), int64(2), int64(101), true, int64(12), "", "192.0.2.1", sqlmock.AnyArg()).WillReturnResult(sqlmock.NewResult(0, int64(2-i)))
 		}

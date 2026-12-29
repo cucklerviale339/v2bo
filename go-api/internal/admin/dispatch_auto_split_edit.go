@@ -354,10 +354,7 @@ func editDispatchSplitRules(ctx context.Context, tx *sql.Tx, before []usersvc.Di
 		}
 		rawRange, _ := json.Marshal([]string{v.IDRange})
 		for _, source := range e.Sources {
-			table, prefix := "v2_node_address_rule", "节点地址规则 #"
-			if strings.HasPrefix(source, "内鬼管理规则 #") {
-				table, prefix = "v2_insider_rule", "内鬼管理规则 #"
-			}
+			const prefix = "节点地址规则 #"
 			if !strings.HasPrefix(source, prefix) {
 				return splitEditInvalid("仅支持编辑二分生成的单范围地址规则")
 			}
@@ -370,7 +367,7 @@ func editDispatchSplitRules(ctx context.Context, tx *sql.Tx, before []usersvc.Di
 				return splitEditInvalid("规则编号无效")
 			}
 			var host, ids, ranges, extras string
-			if err = tx.QueryRowContext(ctx, `SELECT host,match_user_ids,match_user_id_ranges,extra_nodes FROM `+table+` WHERE id=$1 AND enabled=1`, id).Scan(&host, &ids, &ranges, &extras); err != nil {
+			if err = tx.QueryRowContext(ctx, `SELECT host,match_user_ids,match_user_id_ranges,extra_nodes FROM v2_node_address_rule WHERE id=$1 AND enabled=1`, id).Scan(&host, &ids, &ranges, &extras); err != nil {
 				return err
 			}
 			var ri, rr, re []string
@@ -381,7 +378,7 @@ func editDispatchSplitRules(ctx context.Context, tx *sql.Tx, before []usersvc.Di
 			if !valid || lo != oldA || hi != oldB {
 				return splitEditInvalid("来源范围与分组记录不一致")
 			}
-			if _, err = tx.ExecContext(ctx, `UPDATE `+table+` SET host=$2,match_user_id_ranges=$3,updated_at=$4 WHERE id=$1`, id, v.Host, string(rawRange), now); err != nil {
+			if _, err = tx.ExecContext(ctx, `UPDATE v2_node_address_rule SET host=$2,match_user_id_ranges=$3,updated_at=$4 WHERE id=$1`, id, v.Host, string(rawRange), now); err != nil {
 				return err
 			}
 		}

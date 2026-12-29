@@ -32,7 +32,7 @@ func dispatchSplitScope(host string, a, b int64) usersvc.DispatchEntry {
 	return e
 }
 
-// All writes stay in the existing three address layers. Re-project the complete
+// Split only ordinary nodes and node-address rules. Re-project the complete
 // catalog before committing so overlapping rules cannot steal either half.
 func applyDispatchSplitRules(ctx context.Context, tx *sql.Tx, before []usersvc.DispatchEntry, entry usersvc.DispatchEntry, ipA, ipB string, now int64) error {
 	a, b, ok := dispatchSplitRange(entry)
@@ -47,19 +47,13 @@ func applyDispatchSplitRules(ctx context.Context, tx *sql.Tx, before []usersvc.D
 	}
 	for _, source := range entry.Sources {
 		switch {
-		case strings.HasPrefix(source, "内鬼管理规则 #"), strings.HasPrefix(source, "节点地址规则 #"):
-			insider := strings.HasPrefix(source, "内鬼管理规则 #")
-			prefix, table := "节点地址规则 #", "v2_node_address_rule"
-			if insider {
-				prefix, table = "内鬼管理规则 #", "v2_insider_rule"
-			}
-			id, err := strconv.ParseInt(strings.TrimPrefix(source, prefix), 10, 64)
+		case strings.HasPrefix(source, "节点地址规则 #"):
+			id, err := strconv.ParseInt(strings.TrimPrefix(source, "节点地址规则 #"), 10, 64)
 			if err != nil || id <= 0 {
 				return fmt.Errorf("地址来源无效")
 			}
 			var host, ids, ranges, extras string
-			var group int64
-			query := `SELECT host,match_user_ids,match_user_id_ranges,extra_nodes FROM ` + table + ` WHERE id=$1 AND enabled=1`
+			query := `SELECT host,match_user_ids,match_user_id_ranges,extra_nodes FROM v2_node_address_rule WHERE id=$1 AND enabled=1`
 			if err = tx.QueryRowContext(ctx, query, id).Scan(&host, &ids, &ranges, &extras); err != nil {
 				return err
 			}
@@ -71,21 +65,15 @@ func applyDispatchSplitRules(ctx context.Context, tx *sql.Tx, before []usersvc.D
 			if !valid || lo != a || hi != b {
 				return fmt.Errorf("来源规则范围与有效下发范围不同，跳过自动修改")
 			}
-			if _, err = tx.ExecContext(ctx, `UPDATE `+table+` SET host=$2,match_user_id_ranges=$3,name=left(name,230)||' / A',updated_at=$4 WHERE id=$1`, id, ipA, string(rangeA), now); err != nil {
+			var group int64
+			if err = tx.QueryRowContext(ctx, `UPDATE v2_node_address_rule SET host=$2,match_user_id_ranges=$3,name=left(name,230)||' / A',updated_at=$4 WHERE id=$1 RETURNING group_id`, id, ipA, string(rangeA), now).Scan(&group); err != nil {
 				return err
 			}
-			if insider {
-				_, err = tx.ExecContext(ctx, `INSERT INTO v2_insider_rule(name,host,match_user_id_ranges,enabled,created_at,updated_at) VALUES($1,$2,$3,1,$4,$4)`, fmt.Sprintf("自动二分 #%d / B", id), ipB, string(rangeB), now)
-			} else {
-				if err = tx.QueryRowContext(ctx, `SELECT group_id FROM v2_node_address_rule WHERE id=$1`, id).Scan(&group); err != nil {
-					return err
-				}
-				// Reserve the next priority slot immediately after A, including ties.
-				if _, err = tx.ExecContext(ctx, `WITH ordered AS (SELECT id,row_number() OVER(ORDER BY sort NULLS LAST,id)*2 AS n FROM v2_node_address_rule WHERE group_id=$1) UPDATE v2_node_address_rule r SET sort=o.n FROM ordered o WHERE r.id=o.id`, group); err != nil {
-					return err
-				}
-				_, err = tx.ExecContext(ctx, `INSERT INTO v2_node_address_rule(group_id,name,host,match_user_id_ranges,enabled,sort,created_at,updated_at) SELECT group_id,$2,$3,$4,1,sort+1,$5,$5 FROM v2_node_address_rule WHERE id=$1`, id, fmt.Sprintf("自动二分 #%d / B", id), ipB, string(rangeB), now)
+			// Reserve the next priority slot immediately after A, including ties.
+			if _, err = tx.ExecContext(ctx, `WITH ordered AS (SELECT id,row_number() OVER(ORDER BY sort NULLS LAST,id)*2 AS n FROM v2_node_address_rule WHERE group_id=$1) UPDATE v2_node_address_rule r SET sort=o.n FROM ordered o WHERE r.id=o.id`, group); err != nil {
+				return err
 			}
+			_, err = tx.ExecContext(ctx, `INSERT INTO v2_node_address_rule(group_id,name,host,match_user_id_ranges,enabled,sort,created_at,updated_at) SELECT group_id,$2,$3,$4,1,sort+1,$5,$5 FROM v2_node_address_rule WHERE id=$1`, id, fmt.Sprintf("自动二分 #%d / B", id), ipB, string(rangeB), now)
 			if err != nil {
 				return err
 			}

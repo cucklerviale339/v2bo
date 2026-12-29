@@ -196,10 +196,13 @@ func TestPostgresAIUpgradeAndOperationalFlow(t *testing.T) {
 		return out
 	}
 	health := call("entry_health", `{}`)
-	for _, host := range []string{"base.example", "range.example", "inside.example"} {
+	for _, host := range []string{"base.example", "range.example"} {
 		if !strings.Contains(health.Content, host) {
 			t.Fatal("missing actual entry", health.Content)
 		}
+	}
+	if strings.Contains(health.Content, "inside.example") {
+		t.Fatal("private rule appeared in entry health", health.Content)
 	}
 	exec(`UPDATE v2_server_vmess SET "show"=0 WHERE id=7`)
 	health = call("entry_health", `{}`)

@@ -144,7 +144,7 @@ func TestFixedGroupRespectsInsiderOwnership(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	for uid, want := range map[int64]string{10: "base.example", 11: "", 12: "existing.example", 13: "special.example", 14: "fixed.example", 15: "", 16: "fixed.example"} {
+	for uid, want := range map[int64]string{10: "", 11: "", 12: "", 13: "", 14: "fixed.example", 15: "", 16: "fixed.example"} {
 		var got []string
 		for _, e := range entries {
 			if DispatchEntryContains(e, uid) {
@@ -163,7 +163,7 @@ func TestFixedGroupRespectsInsiderOwnership(t *testing.T) {
 		id                   int64
 		host, source, report string
 	}{
-		{13, "special.example", "insider", "内鬼规则"},
+		{13, "special.example", "insider", ""},
 		{16, "fixed.example", "fixed", "统一入口"},
 	} {
 		a := serverFetchUser{ID: tc.id, GroupID: 1}
@@ -172,6 +172,9 @@ func TestFixedGroupRespectsInsiderOwnership(t *testing.T) {
 			t.Errorf("legacy decision for user %d: %+v %v", tc.id, decisions, err)
 		}
 		report := addressRoutes(nodes.servers, nodes.addresses, nodes.insiders, nil, a, "", 1)
+		if tc.report == "" && len(report) == 0 {
+			continue
+		}
 		if len(report) != 1 || report[0].Host != tc.host || report[0].Source != tc.report {
 			t.Errorf("address report for user %d: %+v", tc.id, report)
 		}

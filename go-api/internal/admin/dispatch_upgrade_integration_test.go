@@ -151,8 +151,8 @@ to_regclass('v2_dispatch_risk_history_issue') IS NOT NULL`).Scan(&versionedEvent
 	if _, err := upgraded.ListDispatchMonitors(ctx); err != nil {
 		t.Fatal(err)
 	}
-	if err := upgraded.SaveDispatchMonitor(ctx, DispatchMonitorSaveRequest{Host: "inside.example", CheckPort: 18443, Enabled: true, CheckIntervalSec: 30, TCPTimeoutMS: 3000, ProbeIDs: []int64{probe.Probe.ID}}); err != nil {
-		t.Fatal(err)
+	if err := upgraded.SaveDispatchMonitor(ctx, DispatchMonitorSaveRequest{Host: "inside.example", CheckPort: 18443, Enabled: true, CheckIntervalSec: 30, TCPTimeoutMS: 3000, ProbeIDs: []int64{probe.Probe.ID}}); err == nil {
+		t.Fatal("private destination could be saved as a monitor")
 	}
 	if _, err := upgraded.SaveDispatchPool(ctx, []DispatchPoolSave{{IP: "192.0.2.123", Port: 24443, Enabled: true, CheckIntervalSec: 30, TCPTimeoutMS: 3000}}); err != nil {
 		t.Fatal(err)
@@ -232,21 +232,21 @@ to_regclass('v2_dispatch_risk_history_issue') IS NOT NULL`).Scan(&versionedEvent
 	}
 	for _, table := range []string{"v2_node_address_group", "v2_node_address_rule"} {
 		exec("UPDATE " + table + " SET enabled=0")
-		checkHosts([]string{"base.example", "inside.example"}, 15, "base.example")
+		checkHosts([]string{"base.example"}, 15, "base.example")
 		exec("UPDATE " + table + " SET enabled=1")
-		checkHosts([]string{"base.example", "inside.example", "range.example"}, 15, "range.example")
+		checkHosts([]string{"base.example", "range.example"}, 15, "range.example")
 	}
 	// Unbound groups do not contribute addresses, even when enabled.
 	exec(`INSERT INTO v2_node_address_group(id,name,created_at,updated_at) VALUES(2,'unbound',1,1);
 INSERT INTO v2_node_address_rule(group_id,host,match_user_id_ranges,created_at,updated_at) VALUES(2,'unbound.example','["1-100"]',1,1)`)
-	checkHosts([]string{"base.example", "inside.example", "range.example"}, 15, "range.example")
+	checkHosts([]string{"base.example", "range.example"}, 42, "inside.example")
 	// An enabled managed host fully overridden by higher priority rules is not
 	// part of the dispatch chain and must disappear from inventory and tasks.
 	if err := upgraded.SaveDispatchMonitor(ctx, DispatchMonitorSaveRequest{Host: "base.example", CheckPort: 34443, Enabled: true, CheckIntervalSec: 30, TCPTimeoutMS: 3000, ProbeIDs: []int64{probe.Probe.ID}}); err != nil {
 		t.Fatal(err)
 	}
 	exec(`UPDATE v2_node_address_rule SET match_user_id_ranges='["1-9223372036854775807"]' WHERE group_id=1`)
-	checkHosts([]string{"inside.example", "range.example"}, 5, "range.example")
+	checkHosts([]string{"range.example"}, 5, "range.example")
 	exec(`UPDATE v2_server_vmess SET "show"=0 WHERE id=7`)
 	checkHosts([]string{}, 15, "")
 }

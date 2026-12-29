@@ -162,10 +162,12 @@ func (e *routeEdit) validateDestinations(ctx context.Context, next *routeSnapsho
 		before := routeProjection(e.pre.results[uid])
 		var candidates map[string][]string
 		for _, line := range next.results[uid] {
-			if line.Source == "extra" {
+			if u.IsPrivateRouteSource(line.Source) {
 				continue
 			}
 			old, ok := before[line.Node]
+			// A return to a managed entrance needs evidence even on the same IP.
+			ok = ok && !u.IsPrivateRouteSource(old.Source)
 			a, b := e.pre.nodes[line.Node], next.nodes[line.Node]
 			// Removing an override exposes every reachable client branch, even
 			// when the last sampled client still sees exactly its old address.

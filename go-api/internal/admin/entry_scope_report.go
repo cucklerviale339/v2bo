@@ -41,7 +41,9 @@ func loadAddressScopeSummary(ctx context.Context, tx *sql.Tx, id int64, out *Add
 	if err != nil {
 		return err
 	}
-	var summary addressScopeSummary
+	summary := addressScopeSummary{
+		Bound: out.MaskedBound, Valid: out.MaskedValid, Overridden: out.MaskedValid,
+	}
 	if err = json.Unmarshal(raw, &summary.Migration); err != nil {
 		return err
 	}

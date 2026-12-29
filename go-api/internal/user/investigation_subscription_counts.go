@@ -23,6 +23,7 @@ type EntryRoute struct {
 	Node, Origin, Host                          string
 	Version                                     int64  `json:",omitempty"`
 	Reason                                      string `json:",omitempty"`
+	Private                                     bool   `json:"-"`
 }
 
 func EntryRoutes(ctx context.Context, q DispatchQueryer, now int64) ([]EntryRoute, error) {
@@ -127,7 +128,7 @@ WHERE `+validSubscriberSQL, now)
 					for i, n := range appendNodeAddressExtraNodes(nil, []nodeAddressRule{*extra}) {
 						host := NormalizeDispatchHost(fmt.Sprint(n["host"]))
 						if host != "" && host != "<nil>" {
-							*capture = append(*capture, EntryRoute{User: subscriber.ID, Address: address, Host: host, Reason: "规则附加节点", Node: fmt.Sprintf("extra/%s/%d", key, i+1)})
+							*capture = append(*capture, EntryRoute{User: subscriber.ID, Address: address, Host: host, Reason: "规则附加节点", Node: fmt.Sprintf("extra/%s/%d", key, i+1), Private: extra.ExtraNodeSource == "insider"})
 						}
 					}
 				}
@@ -148,7 +149,7 @@ WHERE `+validSubscriberSQL, now)
 					case independentV2Node(fmt.Sprint(node["type"]), item):
 						r.Reason = "独立节点"
 					case inside:
-						r.Reason = "专用规则"
+						r.Reason, r.Private = "专用规则", true
 					case nodes.addresses.fixedHostForNode(fmt.Sprint(node["type"]), mapInt64(node["id"])) != "":
 						r.Reason = "统一入口"
 					case direct:

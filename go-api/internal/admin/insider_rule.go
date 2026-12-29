@@ -78,6 +78,8 @@ func (s *DBService) SaveInsiderRule(ctx context.Context, req InsiderRuleSaveRequ
 	if err != nil {
 		return false, fmt.Errorf("save insider rule: %w", err)
 	}
+	s.invalidateDispatchCatalog()
+	s.addressCache.clear()
 	return true, nil
 }
 
@@ -161,6 +163,8 @@ func (s *DBService) DeleteInsiderRule(ctx context.Context, id int64) (bool, erro
 	if affected == 0 {
 		return false, errors.New("内鬼规则不存在")
 	}
+	s.invalidateDispatchCatalog()
+	s.addressCache.clear()
 	return true, nil
 }
 

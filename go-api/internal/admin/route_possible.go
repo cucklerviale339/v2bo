@@ -10,15 +10,12 @@ import (
 // The same shared permissions and condition parser serve real downloads.
 func (p *routeSnapshot) possibleAddresses(id int64, n *RouteNode, override u.RouteOverride) []string {
 	a, ok := p.users[id]
-	if !ok || n == nil || !n.Visible || override.Replacement || n.Independent && (a.restricted || override.ExcludeIndependent) || !n.Independent && !n.permissions.Allows(a.groupID) {
+	if !ok || n == nil || !n.Visible || override.Replacement || override.Host != "" || n.Independent && (a.restricted || override.ExcludeIndependent) || !n.Independent && !n.permissions.Allows(a.groupID) {
 		return nil
 	}
 	candidates := u.PossibleRouteDefaultHostsAt(n.Host, id, a.planID, a.createdAt, p.state.At)
 	if len(candidates) == 0 {
 		return nil
-	}
-	if override.Host != "" {
-		return []string{override.Host}
 	}
 	if !n.Independent {
 		if g := p.groups[p.links[routeKey{0, id}].group]; g != nil {

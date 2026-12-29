@@ -17,10 +17,25 @@ func (s *DBService) dispatchMonitorEntries(ctx context.Context) ([]usersvc.Dispa
 	if err != nil {
 		return entries, err
 	}
-	return s.dispatchEntriesWithRecipients(ctx, entries)
+	return dispatchEntriesWithRecipients(ctx, s.db, entries)
 }
 
-func (s *DBService) dispatchEntriesWithRecipients(ctx context.Context, entries []usersvc.DispatchEntry) ([]usersvc.DispatchEntry, error) {
+func dispatchTaskHosts(ctx context.Context, q dispatchQueryer, entries []usersvc.DispatchEntry) (map[string]bool, error) {
+	monitored, err := dispatchEntriesWithRecipients(ctx, q, entries)
+	if err != nil {
+		return nil, err
+	}
+	hosts := make(map[string]bool, len(monitored))
+	for _, entry := range monitored {
+		hosts[entry.Host] = true
+	}
+	if err = addReservedEntryHosts(ctx, q, hosts); err != nil {
+		return nil, err
+	}
+	return hosts, nil
+}
+
+func dispatchEntriesWithRecipients(ctx context.Context, q dispatchQueryer, entries []usersvc.DispatchEntry) ([]usersvc.DispatchEntry, error) {
 	if len(entries) == 0 {
 		return entries, nil
 	}
@@ -47,7 +62,7 @@ func (s *DBService) dispatchEntriesWithRecipients(ctx context.Context, entries [
 	if err != nil {
 		return nil, err
 	}
-	rows, err := s.db.QueryContext(ctx, `SELECT DISTINCT scope.host FROM jsonb_to_recordset($1::jsonb) scope(host text,spans jsonb)
+	rows, err := q.QueryContext(ctx, `SELECT DISTINCT scope.host FROM jsonb_to_recordset($1::jsonb) scope(host text,spans jsonb)
 WHERE EXISTS(SELECT 1 FROM jsonb_to_recordset(scope.spans) s(a bigint,b bigint)
  JOIN v2_user u ON u.id BETWEEN s.a AND s.b)
 UNION SELECT h.host FROM v2_dispatch_investigation_group g

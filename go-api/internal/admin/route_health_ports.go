@@ -186,10 +186,11 @@ func extraPortHealth(states []DispatchMonitorState) string {
 // The probe itself is already locked by ReportDispatchProbeResults.
 func reportAdditionalPort(ctx context.Context, tx *sql.Tx, probeID int64, r DNSProbeResult, sequence, now int64, summary *DNSProbeReportResult, hist *dispatchHistoryBatch) error {
 	var version, session, monitor int64
-	err := tx.QueryRowContext(ctx, `SELECT m.version,b.run_id,m.id FROM v2_dispatch_monitor_port t
+	var host string
+	err := tx.QueryRowContext(ctx, `SELECT m.version,b.run_id,m.id,m.host FROM v2_dispatch_monitor_port t
      JOIN v2_dispatch_monitor m ON m.id=t.monitor_id JOIN v2_dispatch_monitor_probe b ON b.monitor_id=m.id
-     WHERE t.id=$1 AND b.probe_id=$2 AND m.enabled AND NOT m.deleted FOR SHARE OF m,b,t`, r.TargetID, probeID).Scan(&version, &session, &monitor)
-	if errors.Is(err, sql.ErrNoRows) || (err == nil && (version != r.TargetVersion || session != r.RunID)) {
+     WHERE t.id=$1 AND b.probe_id=$2 AND m.enabled AND NOT m.deleted FOR SHARE OF m,b,t`, r.TargetID, probeID).Scan(&version, &session, &monitor, &host)
+	if errors.Is(err, sql.ErrNoRows) || (err == nil && (version != r.TargetVersion || session != r.RunID || hist.retired(host))) {
 		summary.Skipped++
 		return nil
 	}
