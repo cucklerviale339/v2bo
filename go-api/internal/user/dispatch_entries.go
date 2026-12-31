@@ -27,6 +27,7 @@ type DispatchEntry struct {
 	// Non-nil only in the internal, pre-investigation catalog. Distinguish
 	// ownership on attached and unrelated nodes with equal defaults.
 	paths        map[int64][]dispatchSpan
+	registration *registrationOrigin
 	Host         string   `json:"host"`
 	UserIDs      []string `json:"user_ids"`
 	UserIDRanges []string `json:"user_id_ranges"`
@@ -131,7 +132,18 @@ func legacyEntriesBeforeInvestigation(ctx context.Context, q DispatchQueryer) ([
 	if err := projectScopedOrigins(ctx, q, nodes.addresses); err != nil {
 		return nil, err
 	}
-	return configuredDispatchEntries(ctx, nodes.servers, nodes.addresses, nodes.insiders)
+	entries, err := configuredDispatchEntries(ctx, nodes.servers, nodes.addresses, nodes.insiders)
+	if err != nil {
+		return nil, err
+	}
+	origins, err := registrationOrigins(ctx, q, nodes)
+	if err != nil {
+		return nil, err
+	}
+	for i := range entries {
+		entries[i].registration = origins[entries[i].Host]
+	}
+	return entries, nil
 }
 
 type dispatchNodes struct {

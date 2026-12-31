@@ -12,7 +12,7 @@ import (
 // InvestigationSubscriptionCounts checks each eligible subscriber against the
 // same node permissions, selectors and group overrides used by Servers.
 func InvestigationSubscriptionCounts(ctx context.Context, q DispatchQueryer, now int64) (int, map[int64]map[int64]bool, error) {
-	return investigationSubscriptions(ctx, q, now, nil, nil, nil)
+	return investigationSubscriptions(ctx, q, now, nil, nil, nil, false)
 }
 
 // Skip unrelated accounts in a focused roster. Keep every competing selector
@@ -22,7 +22,7 @@ func InvestigationRosterCounts(ctx context.Context, q DispatchQueryer, now int64
 	for _, id := range users {
 		selected[id] = true
 	}
-	return investigationSubscriptions(ctx, q, now, nil, nil, selected)
+	return investigationSubscriptions(ctx, q, now, nil, nil, selected, false)
 }
 
 // EntryRoute keeps the exact selector that won for this ordinary node. The
@@ -40,10 +40,17 @@ func EntryRoutes(ctx context.Context, q DispatchQueryer, now int64) ([]EntryRout
 	return EntryRoutesWithReasons(ctx, q, now, nil)
 }
 
+// RegistrationRoutes is for origin-level membership checks. Equivalent
+// nodes share permission, address group, expression and published bindings.
+// Keep one representative instead of expanding every user into every node.
+func RegistrationRoutes(ctx context.Context, q DispatchQueryer, now int64) ([]EntryRoute, error) {
+	return entryRoutes(ctx, q, now, nil, nil, true)
+}
+
 // Populate omission reasons in the same resolution pass. A missing permission
 // is different from a permitted node hidden by a selector or a replacement.
 func EntryRoutesWithReasons(ctx context.Context, q DispatchQueryer, now int64, omitted map[int64]string) ([]EntryRoute, error) {
-	return entryRoutes(ctx, q, now, omitted, nil)
+	return entryRoutes(ctx, q, now, omitted, nil, false)
 }
 
 // EntryRoutesForUsers is for inspecting a legacy allocation. Empty even
@@ -56,12 +63,12 @@ func EntryRoutesForUsers(ctx context.Context, q DispatchQueryer, now int64, omit
 	for _, id := range ids {
 		selected[id] = true
 	}
-	return entryRoutes(ctx, q, now, omitted, selected)
+	return entryRoutes(ctx, q, now, omitted, selected, false)
 }
 
-func entryRoutes(ctx context.Context, q DispatchQueryer, now int64, omitted map[int64]string, selected map[int64]bool) ([]EntryRoute, error) {
+func entryRoutes(ctx context.Context, q DispatchQueryer, now int64, omitted map[int64]string, selected map[int64]bool, compact bool) ([]EntryRoute, error) {
 	var routes []EntryRoute
-	_, _, err := investigationSubscriptions(ctx, q, now, &routes, omitted, selected)
+	_, _, err := investigationSubscriptions(ctx, q, now, &routes, omitted, selected, compact)
 	if err != nil {
 		return nil, err
 	}
@@ -116,7 +123,7 @@ func subscriptionNodesByPermission(nodes dispatchNodes) (map[int64][]subscriptio
 	return result, useClient
 }
 
-func investigationSubscriptions(ctx context.Context, q DispatchQueryer, now int64, capture *[]EntryRoute, omitted map[int64]string, selected map[int64]bool) (int, map[int64]map[int64]bool, error) {
+func investigationSubscriptions(ctx context.Context, q DispatchQueryer, now int64, capture *[]EntryRoute, omitted map[int64]string, selected map[int64]bool, compact bool) (int, map[int64]map[int64]bool, error) {
 	active, err := postgres.RoutingActive(ctx, q)
 	if err != nil {
 		return 0, nil, err
@@ -134,6 +141,13 @@ func investigationSubscriptions(ctx context.Context, q DispatchQueryer, now int6
 		nodes.addresses.indexes[id] = indexDispatchRules(rules)
 	}
 	byPermission, useClient := subscriptionNodesByPermission(nodes)
+	if compact {
+		for _, sets := range byPermission {
+			for i := range sets {
+				sets[i].keys = sets[i].keys[:1]
+			}
+		}
+	}
 	client := lastSubscriptionClient(useClient)
 	where, args := validSubscriberSQL, []any{now}
 	// Roster counters also need the site total. A detail route projection

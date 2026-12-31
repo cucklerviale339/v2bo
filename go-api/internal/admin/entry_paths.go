@@ -424,6 +424,14 @@ func enrolBusinessMembers(ctx context.Context, tx *sql.Tx, root, group int64, or
 	if conflict {
 		return splitEditInvalid("待接收成员已在手动反馈名单中，请重新核对")
 	}
+	if err := insertBusinessMembers(ctx, tx, root, group, origin, ids); err != nil {
+		return err
+	}
+	return bindAdmittedMembers(ctx, tx, root, origin, ids)
+}
+
+// A node's direct monitoring roster must never claim a separate address rule.
+func insertBusinessMembers(ctx context.Context, tx *sql.Tx, root, group int64, origin string, ids []int64) error {
 	if err := admitEntrySource(ctx, tx, origin); err != nil {
 		return err
 	}
@@ -431,5 +439,5 @@ func enrolBusinessMembers(ctx context.Context, tx *sql.Tx, root, group int64, or
  SELECT $1,$2,uid,$3,(SELECT id FROM v2_entry_source WHERE origin=$2) FROM unnest($4::bigint[]) AS x(uid)`, root, origin, group, ids); err != nil {
 		return err
 	}
-	return bindAdmittedMembers(ctx, tx, root, origin, ids)
+	return nil
 }

@@ -7,6 +7,7 @@ import (
 	"errors"
 	"fmt"
 	"sort"
+	"strings"
 	"time"
 
 	usersvc "forest/go-api/internal/user"
@@ -475,6 +476,10 @@ func (s *DBService) processInvestigationRequest(ctx context.Context, action Inve
 		return finish("不在当前生效范围，保留分组和地址，暂停自动处理")
 	}
 	feedback := editableFeedbackRoster(g)
+	// A node's direct roster exists only to correlate probes and actual
+	// deliveries. Even a manual trigger must pass the full failure checks.
+	direct := registrationRoot(g, members[g.ID])
+	verifyFailure := !immediate || direct
 	if feedback {
 		if _, reason, e := feedbackMonitor(ctx, tx, g); e != nil {
 			return e
@@ -483,7 +488,7 @@ func (s *DBService) processInvestigationRequest(ctx context.Context, action Inve
 		}
 	}
 	correctionPending := ""
-	if !immediate && settings.LifecycleEnabled && !feedback {
+	if !immediate && settings.LifecycleEnabled && !feedback && !direct {
 		stage = "纠正历史阶段晋级"
 		// Waiting for a correction IP must not skip monitor reconciliation,
 		// healthy observation or fault handling. A completed correction commits
@@ -509,6 +514,9 @@ func (s *DBService) processInvestigationRequest(ctx context.Context, action Inve
 		g.ConfigKey = key
 	}
 	if g.ConfigKey != key {
+		if immediate && direct {
+			return finish("节点直发监控配置已变化，等待重新确认")
+		}
 		if immediate {
 			// Human execution preserves receipt ownership even if monitoring changed.
 			if _, err = tx.ExecContext(ctx, `UPDATE v2_dispatch_investigation_group SET config_key=$2 WHERE id=$1`, id, key); err != nil {
@@ -537,7 +545,7 @@ func (s *DBService) processInvestigationRequest(ctx context.Context, action Inve
 			}
 		}
 	}
-	if !immediate && !fresh {
+	if verifyFailure && !fresh {
 		// Retain the round while startup awaits fresh reports. A reporting gap
 		// still fails continuity checks and cannot turn into timeout evidence.
 		return finish("监控未启用、探针离线或数据过期")
@@ -546,7 +554,10 @@ func (s *DBService) processInvestigationRequest(ctx context.Context, action Inve
 	for _, p := range probes {
 		allSuccess = allSuccess && p.Success
 	}
-	repair := g.ObservationRepairPending && g.Policy == "smart" && g.LifecycleRole == "ordinary" && g.RouteScope == "business"
+	repair := !direct && g.ObservationRepairPending && g.Policy == "smart" && g.LifecycleRole == "ordinary" && g.RouteScope == "business"
+	if immediate && direct && allSuccess {
+		return finish("节点直发入口正常，仅确认故障后允许细分")
+	}
 	if !immediate && allSuccess && !repair {
 		stage = "更新正常入口观察状态"
 		for _, p := range probes {
@@ -593,6 +604,9 @@ func (s *DBService) processInvestigationRequest(ctx context.Context, action Inve
 		if feedback {
 			return finish("入口正常，保留故障细分，名单由人工维护")
 		}
+		if direct {
+			return finish("节点原址直发，确认故障后才细分")
+		}
 		if err = s.advanceNormalObservation(ctx, tx, &g, settings, probes); err != nil {
 			return err
 		}
@@ -619,16 +633,16 @@ func (s *DBService) processInvestigationRequest(ctx context.Context, action Inve
 	if !immediate && g.LifecycleRole != "ordinary" && !settings.LifecycleEnabled {
 		return finish("老实人自动处理已关闭")
 	}
-	if !immediate && !repair && g.ReadyAt == 0 {
+	if verifyFailure && !repair && g.ReadyAt == 0 {
 		return finish("新入口尚未确认正常，不按本轮失败筛选")
 	}
 	duration := int64(600)
-	if immediate {
+	if !verifyFailure {
 		duration = 0
 	}
 	var evidence investigationEvidence
 	var reason string
-	if !immediate && !repair && fresh {
+	if verifyFailure && !repair && fresh {
 		shared, e := s.relatedEntryFailure(ctx, tx, g.MonitorID, probes)
 		if e != nil {
 			return e
@@ -648,7 +662,7 @@ func (s *DBService) processInvestigationRequest(ctx context.Context, action Inve
 		// Complete a proven historical non-recipient partition, not a new
 		// failure diagnosis. Never fabricate a successful baseline or a cutoff.
 		evidence = investigationEvidence{Mode: "observation_repair", CutoffSource: "original_unpulled_partition", Controls: map[int64][]string{}, Warnings: []string{"补完历史未拉取观察分支的健康入口分配，不按当前拉取记录重新筛人"}}
-	} else if immediate {
+	} else if !verifyFailure {
 		evidence, err = s.manualInvestigationEvidence(ctx, tx, g, probes)
 		evidence.feedbackPreview = action.FeedbackPreview
 	} else {
@@ -658,16 +672,19 @@ func (s *DBService) processInvestigationRequest(ctx context.Context, action Inve
 		return err
 	}
 	if reason != "" {
+		if direct {
+			reason = strings.TrimSuffix(reason, "，可人工立即触发")
+		}
 		return finish(reason)
 	}
-	if !immediate && !repair && evidence.First < max(g.ReadyAt, settings.ArmedAt) {
+	if verifyFailure && !repair && evidence.First < max(g.ReadyAt, settings.ArmedAt) {
 		return finish("故障起点早于有效观察期")
 	}
 	if err = clearNormalObservation(ctx, tx, g.ID); err != nil {
 		return err
 	}
 	// Share limits across the whole immutable family and the previous splitter.
-	if !immediate {
+	if verifyFailure {
 		var last, count int64
 		if err = tx.QueryRowContext(ctx, `SELECT COALESCE(max(created_at),0) FROM v2_dispatch_investigation_event WHERE root_id=$1 AND kind IN('filtered','bisected','no_pulls','recovered','observation_repaired','whitelist_failed_over','whitelist_bisected')`, g.RootID).Scan(&last); err != nil {
 			return err

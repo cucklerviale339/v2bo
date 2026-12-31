@@ -740,8 +740,14 @@ func investigationBatch(ctx context.Context, ids []int64, cursor int64, process 
 }
 
 func (s *DBService) bootstrapInvestigation(ctx context.Context) error {
+	directCtx, stop := context.WithTimeout(ctx, investigationActionBudget)
+	err := s.syncRegistrationMonitors(directCtx)
+	stop()
+	if err != nil {
+		return fmt.Errorf("同步节点直发监控: %w", err)
+	}
 	discoveryCtx, cancel := context.WithTimeout(ctx, investigationActionBudget)
-	err := s.discoverInvestigationGroups(discoveryCtx)
+	err = s.discoverInvestigationGroups(discoveryCtx)
 	cancel()
 	if err != nil {
 		return fmt.Errorf("初始化入口分组: %w", err)
@@ -858,20 +864,24 @@ func (s *DBService) discoverInvestigationGroups(ctx context.Context) error {
 	now := time.Now().Unix()
 	refreshRisk := false
 	accountScopes := make(map[string][]int64)
+	var registration registrationAccounts
 	created := 0
 	for _, o := range originals {
 		if settings.Scope == "multi_range" && !eligibleHosts[o.host] {
 			continue
 		}
 		entry, ok := byHost[o.host]
-		if !ok {
+		if !ok || entry.DirectUntilFailure() {
 			continue
 		}
 		scopeKey := strings.Join(entry.UserIDs, ",") + "|" + strings.Join(entry.UserIDRanges, ",")
+		if entry.RegistrationBranch() {
+			scopeKey = entry.Host
+		}
 		ids, known := accountScopes[scopeKey]
 		if !known {
 			var e error
-			ids, e = usersvc.DispatchAccountIDs(ctx, tx, entry)
+			ids, e = registration.admissionIDs(ctx, tx, entry, now)
 			if e != nil {
 				return e
 			}

@@ -126,6 +126,17 @@ func (s *DBService) applyInvestigation(ctx context.Context, tx *sql.Tx, g Invest
 	feedback := editableFeedbackRoster(g)
 	all := investigationGroupIDs(g)
 	catalog := all
+	accounts := newInvestigationDispatchAccounts(tx)
+	direct := registrationRoot(g, members[g.ID])
+	if direct {
+		active, err := accounts.directUsers(ctx, g.Host, g.ID)
+		if err != nil {
+			return err
+		}
+		if !reflect.DeepEqual(active, all) {
+			return finish("节点直发名单已变化，等待同步后重新确认")
+		}
+	}
 	if feedback {
 		all, err = feedbackRecipients(ctx, tx, g)
 		if err != nil {
@@ -145,7 +156,16 @@ func (s *DBService) applyInvestigation(ctx context.Context, tx *sql.Tx, g Invest
 	}
 	yes, no := investigationPullPartition(all, pulled)
 	recentIDs, olderIDs := investigationPullPartition(yes, recent)
-	accounts := newInvestigationDispatchAccounts(tx)
+	if direct && !evidence.ReceiptsIncomplete {
+		gap, err := registrationReceiptGap(ctx, tx, g, no, evidence.First)
+		if err != nil {
+			return err
+		}
+		if gap {
+			evidence.ReceiptsIncomplete = true
+			evidence.Warnings = append(evidence.Warnings, "直发回执早于名单同步，本轮仅整组切换")
+		}
+	}
 	proof, err := s.investigationConfirmation(ctx, tx, g, evidence, before, pulled, accounts)
 	if err != nil {
 		return err
@@ -471,6 +491,11 @@ func (s *DBService) applyInvestigation(ctx context.Context, tx *sql.Tx, g Invest
 		}
 		if e = verifyInvestigationMove(before, after, g.Host, moves); e != nil {
 			return e
+		}
+		if direct {
+			if e = verifyRegistrationMove(ctx, tx, g.Host, all, moves); e != nil {
+				return e
+			}
 		}
 		if e = checkDispatchCapacity(ctx, tx); e != nil {
 			return e

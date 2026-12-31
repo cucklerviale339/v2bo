@@ -541,8 +541,8 @@ func parseServerHostByCondition(hostConfig string, user serverFetchUser, ua stri
 	return host, ok
 }
 
-// Use the exact same first-matching predicate and last plain default as
-// before. A branch identity is independent of its output address.
+// A node can put its ID ranges before D30. New registrations still use D30,
+// with the original slot so that published group bindings remain valid.
 func selectServerHostBranch(hostConfig string, user serverFetchUser, ua string, now int64) (string, int, bool) {
 	hostConfig = strings.TrimSpace(hostConfig)
 	if hostConfig == "" {
@@ -553,8 +553,13 @@ func selectServerHostBranch(hostConfig string, user serverFetchUser, ua string, 
 	defaultHost, fallback := "", -1
 	hasConditional := false
 	registrationDays := int64(-1)
-	if user.CreatedAt > 0 && now > user.CreatedAt {
+	if user.CreatedAt > 0 && now >= user.CreatedAt {
 		registrationDays = (now - user.CreatedAt) / 86400
+		if registrationDays <= 30 && strings.Contains(hostConfig, "(D") {
+			if branch, ok := registrationBranches(hosts); ok {
+				return branch.host, branch.young, true
+			}
+		}
 	}
 
 	for slot, rawHost := range hosts {

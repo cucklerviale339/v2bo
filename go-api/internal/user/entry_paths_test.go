@@ -23,6 +23,11 @@ func TestEntryPathParserAndDayBoundary(t *testing.T) {
 		{"a.test(D<=30),else.test", "", 30, 1, "a.test"},
 		{"a.test(D30),else.test", "", 30, 1, "a.test"},
 		{"a.test(D30),else.test", "", 31, 2, "else.test"},
+		{"old.test(1-30),young.test(D30),else.test", "", 0, 2, "young.test"},
+		{"old.test(1-30),young.test(D<=30),else.test", "", 30, 2, "young.test"},
+		{"old.test(1-30),young.test(D30),else.test", "", 31, 1, "old.test"},
+		{"old.test(1-24),young.test(D30),else.test", "", 31, 3, "else.test"},
+		{"old.test(1-30),app.test(Uclash),young.test(D30),else.test", "Clash", 1, 1, "old.test"},
 		{"a.test(20-28),else.test", "", 31, 1, "a.test"},
 		{" a.test , , ELSE.test. ", "", 31, 3, "else.test"},
 		{"a.test(50-80)", "", 3, 0, ""},
@@ -45,6 +50,27 @@ func TestEntryPathParserAndDayBoundary(t *testing.T) {
 		}
 		if !matched {
 			t.Fatalf("planner disagrees with parser for %s: %v", tc.expr, defs)
+		}
+	}
+}
+
+func TestRegistrationDayUsesWholeDaysAndNodeDefault(t *testing.T) {
+	const created = int64(1800000000)
+	for _, tc := range []struct {
+		id, registered, at int64
+		want               string
+	}{
+		{1, created, created, "new.example"},
+		{5, created, created + 31*86400 - 1, "new.example"},
+		{5, created, created + 31*86400, "range.example"},
+		{6, created, created + 31*86400, "node.example"},
+		{6, 0, created, "node.example"},
+		{6, created + 1, created, "node.example"},
+	} {
+		u := serverFetchUser{ID: tc.id, CreatedAt: tc.registered}
+		got, ok := parseServerHostByCondition("other.example,range.example(1-5),new.example(D30),node.example", u, "", tc.at)
+		if !ok || got != tc.want {
+			t.Fatalf("%+v got %q", tc, got)
 		}
 	}
 }

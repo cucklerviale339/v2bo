@@ -59,8 +59,9 @@ func (a InvestigationAssignment) hostForAddressGroup(id int64) string {
 }
 
 type InvestigationMembers struct {
-	Host string
-	IDs  map[int64]bool
+	Host               string
+	IDs                map[int64]bool
+	DirectUntilFailure bool
 }
 
 func NormalizeDispatchHost(host string) string {
@@ -385,6 +386,7 @@ func investigationCatalogForAssignments(entries []DispatchEntry, assignments []I
 	// Compile once per projection: a fragmented host can have thousands of
 	// selectors and tens of thousands of assignments on a single probe poll.
 	byHost := make(map[string]*userselector.Matcher, len(entries))
+	registration := map[string]*registrationOrigin{}
 	bySource := map[int64][]dispatchSpan{}
 	published := false
 	for _, e := range entries {
@@ -393,6 +395,9 @@ func investigationCatalogForAssignments(entries []DispatchEntry, assignments []I
 			return nil, nil, fmt.Errorf("index dispatch ownership for %q: %w", e.Host, err)
 		}
 		byHost[e.Host] = matcher
+		if e.registration != nil {
+			registration[e.Host] = e.registration
+		}
 		if e.paths != nil {
 			published = true
 		}
@@ -438,10 +443,14 @@ func investigationCatalogForAssignments(entries []DispatchEntry, assignments []I
 			}
 			masks[a.OriginHost] = append(masks[a.OriginHost], dispatchSpan{a.UserID, a.UserID})
 		}
-		if members[a.GroupID].IDs == nil {
-			members[a.GroupID] = InvestigationMembers{Host: a.Host, IDs: map[int64]bool{}}
+		group := members[a.GroupID]
+		if group.IDs == nil {
+			origin := registration[a.Host]
+			group = InvestigationMembers{Host: a.Host, IDs: map[int64]bool{}, DirectUntilFailure: origin != nil && origin.direct}
 		}
-		members[a.GroupID].IDs[a.UserID] = true
+		group.DirectUntilFailure = group.DirectUntilFailure && a.Host == a.OriginHost
+		group.IDs[a.UserID] = true
+		members[a.GroupID] = group
 		addDispatchOwnership(result, a.Host, []dispatchSpan{{a.UserID, a.UserID}}, fmt.Sprintf("谁是卧底 #%d", a.GroupID))
 	}
 	for _, e := range entries {
@@ -469,7 +478,7 @@ func investigationCatalogForAssignments(entries []DispatchEntry, assignments []I
 	}
 	out := []DispatchEntry{}
 	for host, v := range result {
-		e := DispatchEntry{Host: host, UserIDs: []string{}, UserIDRanges: []string{}, Sources: []string{}}
+		e := DispatchEntry{Host: host, UserIDs: []string{}, UserIDRanges: []string{}, Sources: []string{}, registration: registration[host]}
 		for _, span := range mergeDispatchSpans(v.spans) {
 			if span.start == span.end {
 				e.UserIDs = append(e.UserIDs, strconv.FormatInt(span.start, 10))

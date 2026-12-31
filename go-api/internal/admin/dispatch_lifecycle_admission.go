@@ -69,6 +69,7 @@ ORDER BY (g.id <= $1),g.id LIMIT $2`, cursor, investigationAdmissionBatchSize)
 	}
 	eligibleHosts := investigationMultiRangeHosts(base)
 	now := time.Now().Unix()
+	var registration registrationAccounts
 	defer func() {
 		s.dispatchAutoSplitMu.Lock()
 		s.investigationAdmissionCursor = cursor
@@ -81,7 +82,7 @@ ORDER BY (g.id <= $1),g.id LIMIT $2`, cursor, investigationAdmissionBatchSize)
 		root, origin := candidate.InvestigationGroup, candidate.origin
 		cursor = root.ID
 		entry, ok := byHost[origin]
-		if !ok {
+		if !ok || entry.DirectUntilFailure() {
 			continue
 		}
 		entry, ok = entry.ForMemberSource(candidate.source)
@@ -97,7 +98,7 @@ ORDER BY (g.id <= $1),g.id LIMIT $2`, cursor, investigationAdmissionBatchSize)
 				continue
 			}
 		}
-		all, e := usersvc.DispatchAccountIDs(ctx, tx, entry)
+		all, e := registration.admissionIDs(ctx, tx, entry, now)
 		if e != nil {
 			return e
 		}

@@ -170,7 +170,7 @@ func (e DispatchEntry) ForMemberSource(source int64) (DispatchEntry, bool) {
 	if source <= 0 || len(spans) == 0 {
 		return DispatchEntry{}, false
 	}
-	out := DispatchEntry{Host: e.Host, Sources: e.Sources}
+	out := DispatchEntry{Host: e.Host, Sources: e.Sources, registration: e.registration}
 	for _, span := range spans {
 		if span.start == span.end {
 			out.UserIDs = append(out.UserIDs, strconv.FormatInt(span.start, 10))
