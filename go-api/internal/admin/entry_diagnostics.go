@@ -17,6 +17,13 @@ type EntryCoverage struct {
 }
 type entryFilter struct{}
 type entryEventsOnly struct{}
+type entryDetailOnly struct{}
+
+// WithEntryDetail restricts all totals to the requested allocation.
+// Existing board callers still receive the site totals.
+func WithEntryDetail(ctx context.Context) context.Context {
+	return context.WithValue(ctx, entryDetailOnly{}, true)
+}
 
 func WithEventsOnly(ctx context.Context) context.Context {
 	return context.WithValue(ctx, entryEventsOnly{}, true)
@@ -37,10 +44,12 @@ func entryHealthDetail(m DispatchMonitor) string {
 		switch {
 		case !s.Online:
 			offline++
-		case s.ReportedAt == nil || s.Success == nil:
+		case s.ReportedAt == nil || *s.ReportedAt <= 0:
 			missing++
 		case s.Stale:
 			stale++
+		case s.Success == nil:
+			missing++
 		}
 	}
 	var labels []string
@@ -215,4 +224,60 @@ func entryLastUse(ctx context.Context, tx *sql.Tx) (map[int64]int64, error) {
 		seen[g] = at
 	}
 	return seen, rows.Err()
+}
+
+// A fixed address can equal a group's host. Attribute a user only when a
+// node actually chose that fixed address, never from matching host text alone.
+func describeFixedEntryUses(ctx context.Context, tx *sql.Tx, groups map[int64]*EntryAllocation, roster, effective map[int64]map[int64]bool, routes []usersvc.EntryRoute, only int64) error {
+	byHost := map[string][]int64{}
+	for id, g := range groups {
+		if (only == 0 || only == id) && len(effective[id]) == 0 && len(roster[id]) > 0 {
+			h := routeHealthHost(g.Host)
+			if h != "" {
+				byHost[h] = append(byHost[h], id)
+			}
+		}
+	}
+	if len(byHost) == 0 {
+		return nil
+	}
+	type key struct{ group, address, user int64 }
+	seen := map[key]bool{}
+	counts := map[int64]map[int64]int{}
+	for _, r := range routes {
+		if r.Private || r.Group != 0 || r.Address <= 0 || r.Reason != "统一入口" {
+			continue
+		}
+		for _, id := range byHost[routeHealthHost(r.Host)] {
+			k := key{id, r.Address, r.User}
+			if !roster[id][r.User] || seen[k] {
+				continue
+			}
+			seen[k] = true
+			if counts[r.Address] == nil {
+				counts[r.Address] = map[int64]int{}
+			}
+			counts[r.Address][id]++
+		}
+	}
+	if len(counts) == 0 {
+		return nil
+	}
+	rows, err := tx.QueryContext(ctx, `SELECT id,name FROM v2_node_address_group WHERE enabled=1 AND fixed_host<>'' ORDER BY id`)
+	if err != nil {
+		return err
+	}
+	defer rows.Close()
+	for rows.Next() {
+		var address int64
+		var name string
+		if err = rows.Scan(&address, &name); err != nil {
+			return err
+		}
+		for group, n := range counts[address] {
+			g := groups[group]
+			g.Fixed = append(g.Fixed, EntryFixedUse{Address: address, Name: name, Count: n})
+		}
+	}
+	return rows.Err()
 }

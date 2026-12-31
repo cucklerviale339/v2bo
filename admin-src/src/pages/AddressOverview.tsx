@@ -6,6 +6,7 @@ import {
   Empty,
   Input,
   Select,
+  Segmented,
   Space,
   Spin,
   Tag,
@@ -18,7 +19,7 @@ import {
 import { apiPost } from '../lib/api';
 import { useReport, link, fmt, colors, opts, type Group, type Report, type State } from './AddressShared';
 import { Members, type Scope } from './AddressMembers';
-import { checkCategory, healthText } from './AddressModel';
+import { checkCategory, healthText, filterEntrances } from './AddressModel';
 import { Overlaps } from './AddressChange';
 
 type Owner = { Group: number; Rule: number; Kind: string; Enabled: boolean; Name: string };
@@ -38,6 +39,25 @@ type All = { Hosts: Entry[]; Issues: Issue[]; At: number; Snapshot: number; Grou
 type Carrier = { ID: number; Name: string; Carrier: string };
 type Sample = { ok: boolean; at: number; port: number; seq: number };
 type Day = { Day: number; Hits: number; Directs: number };
+export function entryNumberSources(row: Entry, needle: string) {
+  if (!/^#[1-9]\d*$/.test(needle)) return [];
+  const n = Number(needle.slice(1));
+  if (!Number.isSafeInteger(n)) return [];
+  const sources: string[] = [];
+  if (row.Groups?.includes(n) || row.Owners?.some(x => x.Group === n) || row.Origins?.some(x => x.Group === n))
+    sources.push('地址组 ' + needle);
+  if (row.Owners?.some(x => x.Rule === n)) sources.push('规则 ' + needle);
+  const allocations = row.Links?.filter(x => x.Group === n) ?? [];
+  if (allocations.length) {
+    const kinds = [...new Set(allocations.map(x => x.Kind).filter(Boolean))];
+    sources.push('分配 ' + needle + (kinds.length ? '（' + kinds.join('、') + '）' : ''));
+  }
+  if (row.Links?.some(x => x.Root === n && x.Group !== n)) sources.push('原始组 ' + needle);
+  return sources;
+}
+export function matchesEntryNumber(row: Entry, needle: string) {
+  return entryNumberSources(row, needle).length > 0;
+}
 function Samples({ id, host, probe }: { id: number; host: string; probe: number }) {
   const { data, busy, error } = useReport<Sample[]>({ mode: 'samples', id, host, probe });
   if (error) return <Alert type="error" message={error} />;
@@ -213,11 +233,11 @@ function IssueDetails({ issue, groups, close }: { issue: Issue; groups: Group[];
               关联分组
               {Array.from(
                 new Set([
-                  ...(d.Recovery[issue.Host] || []),
+                  ...(d.RuleRecovery ? d.RuleRecovery[issue.Rule] || [] : d.Recovery[issue.Host] || []),
                   ...Object.keys(d.Rules[issue.Rule]?.Dependencies || {}).map(Number),
                 ]),
               ).map((id) => (
-                <Tag key={id}>{link(id, d.Roles[id])}</Tag>
+                <Tag key={id}>{link(id, d.Roles[id], issue.Group)}</Tag>
               ))}
             </div>
           )}
@@ -259,21 +279,26 @@ export function Overview({
   const [view, switchTo] = useState(initial),
     [filter, select] = useState('全部'),
     [query, search] = useState(initialQuery);
+  const [coverage, setCoverage] = useState('live');
   const [issue, open] = useState<Issue>(),
     [entry, choose] = useState<Entry>();
   const [refresh, update] = useState(0);
   const { data: d, error, busy } = useReport<All>({ mode: 'overview', id: 0 }, refresh);
   const needle = query.trim().toLowerCase();
+  const byNumber = /^#[1-9]\d*$/.test(needle);
   const section = view === 'issues' ? '下发异常' : view === 'monitor' ? '监控缺失' : '配置检查';
   const issues = (d?.Issues || [])
     .filter((x) => checkCategory(x.Kind) === section)
-    .filter((x) => !needle || [x.Host, x.Label, x.Kind].join(' ').toLowerCase().includes(needle));
+    .filter((x) => byNumber
+      ? x.Group === Number(needle.slice(1)) || x.Rule === Number(needle.slice(1))
+      : !needle || [x.Host, x.Label, x.Kind, groups.find(g => g.id === x.Group)?.name].join(' ').toLowerCase().includes(needle));
   const entries = (d?.Hosts || []).filter(
-    (x) =>
+    (x) => byNumber ? matchesEntryNumber(x, needle) :
       !needle ||
       [
         x.Host,
-        ...(x.Owners || []).map((o) => o.Name + ' #' + o.Rule),
+        ...(x.Groups || []).map((id) => '#' + id + ' ' + (groups.find((g) => g.id === id)?.name || '')),
+        ...(x.Owners || []).map((o) => o.Name + ' #' + o.Group + (o.Rule ? ' #' + o.Rule : '')),
         ...(x.Origins || []).map((o) =>
           [groups.find((g) => g.id === o.Group)?.name, '#' + o.Group, '节点原址', o.Nodes.join(' ')].join(' '),
         ),
@@ -283,6 +308,7 @@ export function Overview({
         .toLowerCase()
         .includes(needle),
   );
+  const shown = filterEntrances(entries, coverage, needle);
   const categories = Array.from(new Set(issues.map((x) => x.Kind)));
   const list = issues.filter((x) => filter === '全部' || x.Kind === filter);
   const ruleNames = (r: Entry) =>
@@ -314,7 +340,7 @@ export function Overview({
     (r.Links || []).map((l, i) => (
       <div key={i}>
         {l.Kind} {l.Root > 0 && l.Root !== l.Group && <>#{l.Root} → </>}
-        {link(l.Group)} · 名册 {l.Members} 人
+        {link(l.Group, undefined, r.Groups?.length === 1 ? r.Groups[0] : 0)} · 可见在册 {l.Members} 人
       </div>
     ));
   return (
@@ -346,7 +372,7 @@ export function Overview({
               select('全部');
             }}
             items={[
-              { key: 'hosts', label: '入口关联 · ' + (d.Hosts || []).length },
+              { key: 'hosts', label: '跨组入口' },
               ...['下发异常', '监控缺失', '配置检查'].map((k, i) => ({
                 key: ['issues', 'monitor', 'config'][i],
                 label: k + ' · ' + (d.Issues || []).filter((x) => checkCategory(x.Kind) === k).length,
@@ -364,6 +390,17 @@ export function Overview({
               }}
               style={{ width: 288 }}
             />
+            {view === 'hosts' && !needle && (
+              <Segmented
+                aria-label="按预计下发人数筛选入口"
+                value={coverage}
+                onChange={(key) => setCoverage(String(key))}
+                options={[
+                  { label: '当前下发 ' + shown.live, value: 'live' },
+                  { label: '暂无下发 ' + shown.reserve, value: 'reserve' },
+                ]}
+              />
+            )}
             {view !== 'hosts' ? (
               <Select
                 aria-label="问题类型"
@@ -383,14 +420,18 @@ export function Overview({
           {view === 'hosts' ? (
             <>
               <p className="ar-muted">
-                汇总地址规则、节点原址、统一入口及活跃分组。节点原址包含绑定普通节点的条件配置。预计人数只统计启用组当前有效订阅，0
-                人仍可能有配置或恢复依赖。
+                {needle
+                  ? '已搜索全部入口，含暂无下发的配置。人数按整个地址跨组去重。编号只筛选关联入口。'
+                  : coverage === 'live'
+                    ? '按启用地址组的有效订阅统计，同一入口跨组去重。搜索可查保留配置。'
+                    : '当前没有有效订阅预计收到这些地址。保留配置可能用于续订、条件选址和故障恢复。'}
               </p>
               <Table
                 size="small"
+                key={coverage + '/' + needle}
                 rowKey="Host"
                 scroll={{ x: 940 }}
-                dataSource={entries}
+                dataSource={shown.selected}
                 pagination={{ pageSize: 12, showSizeChanger: false }}
                 columns={[
                   {
@@ -399,6 +440,7 @@ export function Overview({
                     render: (_, r) => (
                       <>
                         <b>{r.Host}</b>
+                        {byNumber && <div className="ar-muted">{entryNumberSources(r, needle).join(' · ')}</div>}
                         <div>
                           <Tag color={colors[r.Health]}>{r.Health === '已删除' ? '监控已删除' : r.Health}</Tag>
                           {r.Port ? '端口 ' + r.Port : ''}
@@ -422,15 +464,15 @@ export function Overview({
                     title: '关联分组',
                     render: (_, r) => (r.Links?.length ? new Set(r.Links.map((l) => l.Group)).size + ' 组' : '—'),
                   },
-                  { title: '预计人数', width: 105, dataIndex: 'Users', sorter: (a, b) => a.Users - b.Users },
-                  { title: '直发', width: 70, dataIndex: 'Direct' },
+                  { title: '入口预计人数', width: 130, dataIndex: 'Users', sorter: (a, b) => a.Users - b.Users },
+                  { title: '规则直发', width: 94, dataIndex: 'Direct' },
                   {
                     title: '核查',
                     width: 130,
                     render: (_, r) => (
-                      <Button size="small" type="link" onClick={() => choose(r)}>
+                      <Button size="small" type="link" aria-label={r.Host + (r.Users ? ' 查看入口用户' : ' 查看关联配置')} onClick={() => choose(r)}>
                         {r.Users
-                          ? '查看用户'
+                          ? '查看入口用户'
                           : r.Owners?.length || r.Links?.length || r.Origins?.length
                             ? '依赖详情'
                             : '检查配置'}
@@ -451,6 +493,7 @@ export function Overview({
               </p>
               <Table
                 size="small"
+                key={JSON.stringify([view, filter, needle])}
                 rowKey={(r) => JSON.stringify([r.Group, r.Rule, r.Host, r.Kind])}
                 scroll={{ x: 770 }}
                 dataSource={list}
@@ -498,7 +541,7 @@ export function Overview({
         <Drawer open width="80%" onClose={() => choose(undefined)} title={entry.Host + ' · 关联信息'}>
           <Alert
             type="info"
-            message={'启用组预计下发 ' + entry.Users + ' 人 · 规则直发 ' + entry.Direct + ' 人'}
+            message={'整个入口预计下发 ' + entry.Users.toLocaleString() + ' 人 · 规则直发 ' + entry.Direct.toLocaleString() + ' 人'}
             description={
               entry.Origins?.length
                 ? '原址是节点自身的配置。地址规则、分组或客户端条件可能改变最终入口，不能只凭当前人数删除。'
@@ -506,6 +549,10 @@ export function Overview({
             }
           />
           <div className="ar-history">
+            {(entry.Groups?.length ?? 0) > 1 && (
+              <p>入口总人数跨地址组去重。下方分组分别统计，同一人可能在多组出现。</p>
+            )}
+            {byNumber && <p>编号匹配了{entryNumberSources(entry, needle).join('、')}。下方列出此入口的全部关联。{!!entry.Links?.length && '点击分配编号可单独核对该组。'}</p>}
             {ruleNames(entry)}
             {originNames(entry, true)}
             {groupNames(entry)}

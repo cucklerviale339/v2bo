@@ -48,12 +48,12 @@ func projectScopedOrigins(ctx context.Context, q DispatchQueryer, sel *nodeAddre
 			seen[id] = true
 		}
 	}
-	rows, err := q.QueryContext(ctx, `SELECT s.address_id,m.origin_host,string_agg(s.user_id::text,',' ORDER BY s.user_id)
+	rows, err := q.QueryContext(ctx, `SELECT s.address_id,m.origin_host,coalesce(m.source_id,0),string_agg(s.user_id::text,',' ORDER BY s.user_id)
  FROM v2_dispatch_investigation_group g
  JOIN v2_dispatch_investigation_member m ON m.group_id=g.id
  JOIN v2_entry_scope_member s ON s.user_id=m.user_id AND s.link_id=m.link_id
  WHERE g.active AND g.route_scope='business' AND s.address_id=ANY($1::bigint[])
- GROUP BY s.address_id,m.origin_host ORDER BY 1,2`, ids)
+ GROUP BY s.address_id,m.origin_host,m.source_id ORDER BY 1,2`, ids)
 	if err != nil {
 		return fmt.Errorf("read scoped inventory: %w", err)
 	}
@@ -61,10 +61,11 @@ func projectScopedOrigins(ctx context.Context, q DispatchQueryer, sel *nodeAddre
 	for rows.Next() {
 		var id int64
 		var origin, ids string
-		if err := rows.Scan(&id, &origin, &ids); err != nil {
+		var source int64
+		if err := rows.Scan(&id, &origin, &source, &ids); err != nil {
 			return err
 		}
-		r := nodeAddressRule{ID: -id, GroupID: id, Host: origin, MatchUserIDs: strings.Split(ids, ",")}
+		r := nodeAddressRule{sourceID: source, ID: -id, GroupID: id, Host: origin, MatchUserIDs: strings.Split(ids, ",")}
 		sel.rules[id] = append([]nodeAddressRule{r}, sel.rules[id]...)
 	}
 	return rows.Err()

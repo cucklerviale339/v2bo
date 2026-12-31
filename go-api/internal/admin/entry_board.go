@@ -12,9 +12,26 @@ import (
 	usersvc "forest/go-api/internal/user"
 )
 
+type EntryFixedUse struct {
+	Address int64
+	Name    string
+	Count   int
+}
+type EntryNodeUse struct {
+	Node  string
+	Count int
+}
 type EntryAllocation struct {
+	Feedback                                                        bool            `json:",omitempty"`
+	Nodes                                                           []EntryNodeUse  `json:",omitempty"`
+	Removable                                                       bool            `json:",omitempty"`
+	RemovalBlock                                                    string          `json:",omitempty"`
+	Empty                                                           bool            `json:",omitempty"`
+	DeleteBlock                                                     string          `json:",omitempty"`
+	Fixed                                                           []EntryFixedUse `json:",omitempty"`
 	Usual, Temporary, OriginalHealth, HealthDetail                  string
 	ReadyToReturn, Dormant                                          bool
+	Protected                                                       bool `json:",omitempty"`
 	Conflict                                                        int
 	Coverage                                                        []EntryCoverage
 	ID, Root, Port, ReviewAt, Event                                 int64
@@ -54,7 +71,7 @@ func entryOriginCounts(st entryState, address int64) map[int64]EntryOriginCount 
 	out := map[int64]EntryOriginCount{}
 	for _, r := range st.Routes {
 		g, ok := st.Groups[r.Group]
-		if !ok || address > 0 && r.Address != address {
+		if !ok || address > 0 && r.Address != address || st.Accounts != nil && !st.Accounts[r.User] {
 			continue
 		}
 		if k := (person{r.Root, r.User}); k.root > 0 && r.Origin != "*" && !sources[k] {
@@ -109,20 +126,47 @@ func (s *DBService) EntryBoard(ctx context.Context, address, group, before int64
 		}
 		return b, tx.Commit()
 	}
-	st, err := currentEntryState(ctx, tx, b.At)
+	var detail int64
+	if ctx.Value(entryDetailOnly{}) == true {
+		if group <= 0 {
+			return b, splitEditInvalid("请选择要查看的分配")
+		}
+		routed, err := routeLifecycleActive(ctx, tx)
+		if err != nil {
+			return b, err
+		}
+		if !routed {
+			detail = group
+		}
+	}
+	st, err := readEntryState(ctx, tx, b.At, detail)
 	if err != nil {
 		return b, err
 	}
+	// Keep private assignments in the write-side checks, but do not turn
+	// them into visible recipients, failed deliveries, or empty rosters.
+	excluded, err := usersvc.AddressExclusions(ctx, tx)
+	if err != nil {
+		return b, err
+	}
+	visible := st
+	visible.Accounts = make(map[int64]bool, len(st.Accounts))
+	for uid, valid := range st.Accounts {
+		if !excluded(uid) {
+			visible.Accounts[uid] = valid
+		}
+	}
 	if group == 0 {
-		b.Origins = entryOriginCounts(st, address)
+		b.Origins = entryOriginCounts(visible, address)
 	}
 	groups := map[int64]*EntryAllocation{}
 	hosts := map[string]bool{}
 	roster := map[int64]map[int64]bool{}
 	byUser := map[int64][]usersvc.EntryRoute{}
-	overlaps := entryOverlaps(st)
+	overlaps := entryOverlaps(visible)
 	current := map[int64]map[int64]bool{}
 	effective := map[int64]map[int64]bool{}
+	standalone := map[int64]map[string]map[int64]bool{}
 	source := map[int64]map[int64]map[int64]bool{}
 	for id, g := range st.Groups {
 		host := g.Host
@@ -130,7 +174,11 @@ func (s *DBService) EntryBoard(ctx context.Context, address, group, before int64
 			host = g.Ordinary
 		}
 		hosts[host] = true
+		if detail != 0 && id != detail {
+			continue
+		}
 		groups[id] = &EntryAllocation{ID: id, Root: g.Root, Port: g.Port, Host: host, Name: g.Name, Scope: g.Scope, Role: g.Role, Policy: g.Policy, Ordinary: g.Ordinary != "", Roots: map[int64]int{}}
+		groups[id].Feedback = feedbackAllocation(g)
 		roster[id] = map[int64]bool{}
 		current[id] = map[int64]bool{}
 		effective[id] = map[int64]bool{}
@@ -138,21 +186,81 @@ func (s *DBService) EntryBoard(ctx context.Context, address, group, before int64
 	}
 	for _, m := range st.Relations {
 		if valid, exists := st.Accounts[m.User]; exists && roster[m.Group] != nil {
+			if _, ok := visible.Accounts[m.User]; !ok {
+				groups[m.Group].Protected = true
+				continue
+			}
 			roster[m.Group][m.User] = valid
 		}
 	}
-	for _, r := range st.Routes {
-		byUser[r.User] = append(byUser[r.User], r)
+	for _, r := range visible.Routes {
+		if _, ok := visible.Accounts[r.User]; !ok {
+			continue
+		}
 		if groups[r.Group] == nil {
 			continue
 		}
 		effective[r.Group][r.User] = true
+		if r.Address == 0 && r.Node != "" && r.Origin != "*" {
+			if standalone[r.Group] == nil {
+				standalone[r.Group] = map[string]map[int64]bool{}
+			}
+			if standalone[r.Group][r.Node] == nil {
+				standalone[r.Group][r.Node] = map[int64]bool{}
+			}
+			standalone[r.Group][r.Node][r.User] = true
+		}
 		if address == 0 || r.Address == address {
 			current[r.Group][r.User] = true
 			if source[r.Group][r.Root] == nil {
 				source[r.Group][r.Root] = map[int64]bool{}
 			}
 			source[r.Group][r.Root][r.User] = true
+		}
+	}
+	empty, err := emptyEntryReview(ctx, tx, st, group)
+	if err != nil {
+		return b, err
+	}
+	for id, reason := range empty {
+		if g := groups[id]; g != nil {
+			g.Empty = true
+			g.DeleteBlock = reason
+		}
+	}
+	unused, err := entryDeletionReview(ctx, tx, st, group, true)
+	if err != nil {
+		return b, err
+	}
+	if _, _, err = reviewDownloadable(ctx, tx, st, unused, b.At); err != nil {
+		return b, err
+	}
+	for id, g := range groups {
+		if reason, ok := unused[id]; ok {
+			g.Removable, g.RemovalBlock = reason == "", reason
+		} else if len(effective[id]) == 0 && (group == 0 || group == id) {
+			g.RemovalBlock = "仍有实际下发，不能删除"
+		}
+	}
+	if err = describeFixedEntryUses(ctx, tx, groups, roster, effective, st.Routes, group); err != nil {
+		return b, err
+	}
+	// Only covered members need complete alternate route summaries. Avoid
+	// copying every node on the site into a second per-account index.
+	needRoutes := map[int64]bool{}
+	for gid, rosterRows := range roster {
+		if group != 0 && gid != group {
+			continue
+		}
+		for uid, valid := range rosterRows {
+			if valid && !effective[gid][uid] {
+				needRoutes[uid] = true
+			}
+		}
+	}
+	for _, r := range st.Routes {
+		if needRoutes[r.User] {
+			byUser[r.User] = append(byUser[r.User], r)
 		}
 	}
 	rows, err := tx.QueryContext(ctx, `SELECT g.id,g.reason,COALESCE(h.host,''),g.host,g.temporary_host,COALESCE(h.source_event,0),COALESCE(h.review_at,0),COALESCE(h.note,'')
@@ -211,6 +319,9 @@ func (s *DBService) EntryBoard(ctx context.Context, address, group, before int64
 	for id, g := range groups {
 		g.Roster = len(roster[id])
 		g.Effective = len(effective[id])
+		for _, node := range sortedRouteKeys(standalone[id]) {
+			g.Nodes = append(g.Nodes, EntryNodeUse{node, len(standalone[id][node])})
+		}
 		g.Current = len(current[id])
 		g.Health = entryHealth(labels[g.Host])
 		g.HealthDetail = details[g.Host]
@@ -223,7 +334,7 @@ func (s *DBService) EntryBoard(ctx context.Context, address, group, before int64
 				unknown[user] = true
 			}
 		}
-		g.Dormant = g.Roster == 0 && g.Effective == 0 && !g.Maintained && lastUse[id] > 0 && b.At-lastUse[id] >= 30*86400
+		g.Dormant = g.Empty && g.DeleteBlock == "" && !g.Maintained && lastUse[id] > 0 && b.At-lastUse[id] >= 30*86400
 		if g.Original != "" {
 			g.OriginalHealth = entryHealth(labels[g.Original])
 		}
@@ -299,16 +410,8 @@ func (s *DBService) EntryBoard(ctx context.Context, address, group, before int64
 		if g.Conflict > 0 {
 			b.Issues = append(b.Issues, EntryIssue{g.ID, g.Event, g.Host, "同一成员的同一来源存在多个归属", g.Conflict})
 		}
-		if g.Effective == 0 && !g.Maintained {
-			title := "零下发，核对覆盖与订阅状态"
-			if g.Roster == 0 {
-				title = "零下发，无在册成员"
-			}
-			if g.Dormant {
-				title = "无在册成员，近 30 天未见写出记录"
-			}
-			b.Issues = append(b.Issues, EntryIssue{g.ID, g.Event, g.Host, title, g.Covered})
-		}
+		// An unused allocation is a roster state, not an outage. Keep it
+		// available under the zero-delivery filter without masking real alerts.
 		if g.Effective > 0 && entryUnknown(g.Health) && !g.Maintained {
 			label := g.HealthDetail
 			if label == "" {
@@ -319,7 +422,7 @@ func (s *DBService) EntryBoard(ctx context.Context, address, group, before int64
 		if g.Maintained && g.Health != "正常" {
 			reason += " · 当前入口" + g.Health
 		}
-		if reason != "" {
+		if reason != "" && (g.Effective > 0 || g.Maintained || g.Related) {
 			b.Issues = append(b.Issues, EntryIssue{g.ID, g.Event, g.Host, reason, g.Effective})
 		}
 	}
@@ -360,7 +463,8 @@ func (s *DBService) EntryBoard(ctx context.Context, address, group, before int64
 // Never let an unrelated, newer operation hide an unresolved discrepancy.
 func entryRecentChecks(ctx context.Context, tx *sql.Tx, group int64, st entryState, labels map[string]string) ([]EntryCheck, error) {
 	rows, err := tx.QueryContext(ctx, `WITH recent AS (
- SELECT id FROM v2_entry_change WHERE $1::bigint=0 OR group_id=$1 OR (summary->>'Destination')::bigint=$1 ORDER BY id DESC LIMIT 12
+ SELECT id FROM v2_entry_change WHERE $1::bigint=0 OR group_id=$1 OR (summary->>'Destination')::bigint=$1
+ OR (command='deleteUnused' AND summary->'Removal'->'Groups' @> jsonb_build_array($1::bigint)) ORDER BY id DESC LIMIT 12
 )
 SELECT c.id,c.summary,COALESCE(c.summary->>'Tracked','')='' AND jsonb_typeof(c.detail->'Expected')='array'
 FROM v2_entry_change c WHERE (c.id IN (SELECT id FROM recent)

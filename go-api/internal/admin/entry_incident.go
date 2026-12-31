@@ -45,6 +45,9 @@ func captureEntryIncident(ctx context.Context, tx *sql.Tx, g InvestigationGroup,
 	if len(entryIDs(t.Relations)) != len(users) {
 		return t, splitEditInvalid("故障前的精确关系不完整")
 	}
+	if editableFeedbackRoster(g) {
+		t.FeedbackResidual = feedbackResidual(rel, t.Relations)
+	}
 	now, _ := addressClock()
 	routes, err := usersvc.EntryRoutes(ctx, tx, now)
 	if err != nil {
@@ -244,7 +247,7 @@ func (s *DBService) planEntryIncident(ctx context.Context, tx *sql.Tx, p *entryP
 		if _, ok := st.Groups[t.Group.ID]; !ok {
 			return p.block("整组切换后又发生细分，请先处理后续事件")
 		}
-		if entryDigest(st.groupRows(t.Group.ID)) != entryDigest(t.After) {
+		if !sourceMatchesIncident(st.groupRows(t.Group.ID), t) {
 			return p.block("整组切换后名单变化，不能覆盖后加入的成员")
 		}
 	} else if len(inc.Restored) == 0 {

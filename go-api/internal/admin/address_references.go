@@ -53,6 +53,12 @@ func addressConflicts(ctx context.Context, tx *sql.Tx, g NodeAddressGroupRecord)
 	if err != nil {
 		return nil, err
 	}
+	excluded, err := u.AddressExclusions(ctx, tx)
+	if err != nil {
+		return nil, err
+	}
+	ids = slices.DeleteFunc(ids, excluded)
+	valid = slices.DeleteFunc(valid, excluded)
 	rules := activeRules(g)
 	return u.NewAddressLayout(rules).Conflicts(rules, ids, valid), nil
 }
@@ -79,11 +85,89 @@ func addressAccounts(ctx context.Context, tx *sql.Tx) ([]int64, []int64, error) 
 	return ids, valid, rows.Err()
 }
 
+// Identify recovery ownership by selector and user, never by an equal host
+// alone. Both the report and the mutation guard use the same mapping. Read
+// dormant selectors only when no live selector already preserves the origin.
+func walkAddressReferences(ctx context.Context, tx *sql.Tx, g NodeAddressGroupRecord, visit func(rule, group, root, uid int64, origin string)) error {
+	hosts := map[string]bool{}
+	inactive := map[string][]NodeAddressRuleRecord{}
+	for _, r := range g.Rules {
+		if r.Host == "" || len(r.ExtraNodes) > 0 {
+			continue
+		}
+		h := u.NormalizeDispatchHost(r.Host)
+		hosts[h] = true
+		if r.Enabled == 0 {
+			inactive[h] = append(inactive[h], r)
+		}
+	}
+	if len(hosts) == 0 {
+		return nil
+	}
+	current := u.NewAddressLayout(activeRules(g))
+	attached, err := addressRulePaths(ctx, tx, g)
+	if err != nil {
+		return err
+	}
+	rows, err := tx.QueryContext(ctx, `SELECT m.group_id,m.root_id,m.user_id,m.origin_host
+ FROM v2_dispatch_investigation_member m JOIN v2_dispatch_investigation_group g ON g.id=m.group_id
+ WHERE g.active AND g.route_scope='business'
+ AND (g.ordinary_address_group_id=0 OR g.ordinary_address_group_id=$1 OR g.ordinary_host='')
+ AND NOT EXISTS(SELECT 1 FROM v2_entry_scope_member b WHERE b.address_id=$1 AND b.user_id=m.user_id)
+ ORDER BY m.group_id,m.user_id,m.root_id`, g.ID)
+	if err != nil {
+		return err
+	}
+	defer rows.Close()
+	for rows.Next() {
+		var group, root, uid int64
+		var origin string
+		if err = rows.Scan(&group, &root, &uid, &origin); err != nil {
+			return err
+		}
+		h := u.NormalizeDispatchHost(origin)
+		if !hosts[h] {
+			continue
+		}
+		winner := current.Winner(uid)
+		if winner.ID > 0 && (attached == nil || attached[winner.ID] == h) && len(winner.ExtraNodes) == 0 && u.NormalizeDispatchHost(winner.Host) == h {
+			visit(winner.ID, group, root, uid, h)
+			continue
+		}
+		for _, r := range inactive[h] {
+			if attached != nil && attached[r.ID] != h {
+				continue
+			}
+			if u.DispatchEntryContains(u.DispatchEntry{UserIDs: r.MatchUserIDs, UserIDRanges: r.MatchUserIDRanges}, uid) {
+				visit(r.ID, group, root, uid, h)
+			}
+		}
+	}
+	return rows.Err()
+}
+
+func loadAddressRecovery(ctx context.Context, tx *sql.Tx, g NodeAddressGroupRecord, out *AddressReport) error {
+	out.Recovery = map[string][]int64{}
+	out.RuleRecovery = map[int64][]int64{}
+	rules := ruleMap(g)
+	appendUnique := func(ids []int64, id int64) []int64 {
+		if len(ids) == 0 || ids[len(ids)-1] != id {
+			return append(ids, id)
+		}
+		return ids
+	}
+	return walkAddressReferences(ctx, tx, g, func(rule, group, root, uid int64, origin string) {
+		out.RuleRecovery[rule] = appendUnique(out.RuleRecovery[rule], group)
+		host := rules[rule].Host
+		out.Recovery[host] = appendUnique(out.Recovery[host], group)
+	})
+}
+
 // Check stored original-entry references, including frozen and expired accounts.
 // This is a configuration consistency check. It never asks for an alternate
 // subscription, nor uses any live delivery or probe endpoint.
 func checkAddressReferences(ctx context.Context, tx *sql.Tx, old, next NodeAddressGroupRecord, p *AddressPlan) error {
-	bound, err := checkScopeChange(ctx, tx, old, next, p)
+	_, err := checkScopeChange(ctx, tx, old, next, p)
 	if err != nil {
 		return err
 	}
@@ -91,84 +175,60 @@ func checkAddressReferences(ctx context.Context, tx *sql.Tx, old, next NodeAddre
 		rule, group, root int64
 		origin            string
 	}
-	current := u.NewAddressLayout(activeRules(old))
-	pending := u.NewAddressLayout(activeRules(next))
-	prior, future := ruleMap(old), ruleMap(next)
-	hosts := map[string][]int64{}
-	for _, r := range old.Rules {
-		if r.Host != "" {
-			h := u.NormalizeDispatchHost(r.Host)
-			hosts[h] = append(hosts[h], r.ID)
-		}
-	}
-	rows, err := tx.QueryContext(ctx, `SELECT g.id,COALESCE(m.root_id,g.root_id),g.ordinary_address_group_id,COALESCE(m.origin_host,''),COALESCE(m.user_id,0)
- FROM v2_dispatch_investigation_group g LEFT JOIN v2_dispatch_investigation_member m ON m.group_id=g.id
- WHERE g.active AND g.route_scope='business' ORDER BY g.id,m.user_id`)
+	attached, err := addressRulePaths(ctx, tx, next)
 	if err != nil {
 		return err
 	}
-	defer rows.Close()
+	pending := u.NewAddressLayout(activeRules(next))
+	prior, future := ruleMap(old), ruleMap(next)
 	refs := map[key]AddressReference{}
-	linked := map[int64]bool{}
-	for rows.Next() {
-		var gid, root, ordinary, uid int64
-		var h string
-		if err := rows.Scan(&gid, &root, &ordinary, &h, &uid); err != nil {
-			return err
-		}
-		if ordinary == old.ID && ordinary > 0 {
-			linked[gid] = true
-		}
-		h = u.NormalizeDispatchHost(h)
-		if uid == 0 || bound[uid] != 0 || len(hosts[h]) == 0 {
-			continue
-		}
-		winner := current.Winner(uid)
-		if winner.ID <= 0 || u.NormalizeDispatchHost(winner.Host) != h || len(winner.ExtraNodes) > 0 {
-			// An inactive rule can be the only surviving record of a recovery host.
-			if next.ID == 0 {
-				p.Blocked = append(p.Blocked, fmt.Sprintf("仍有原入口 %s 的恢复依赖", h))
-				return nil
+	err = walkAddressReferences(ctx, tx, old, func(rule, gid, root, uid int64, h string) {
+		lost := false
+		if prior[rule].Enabled == 0 {
+			if p.Rule > 0 && p.Rule != rule {
+				return
 			}
-			for _, id := range hosts[h] {
-				if (p.Rule > 0 && p.Rule != id) || prior[id].Enabled != 0 {
-					continue
-				}
-				if n, exists := future[id]; exists && u.NormalizeDispatchHost(n.Host) == h {
-					continue
-				}
-				if u.DispatchEntryContains(u.DispatchEntry{UserIDs: prior[id].MatchUserIDs, UserIDRanges: prior[id].MatchUserIDRanges}, uid) {
-					k := key{id, gid, root, h}
-					v := refs[k]
-					v.Rule = id
-					v.Group = gid
-					v.Root = root
-					v.Origin = h
-					v.Users++
-					v.Lost++
-					refs[k] = v
-				}
+			n, ok := future[rule]
+			// Editing dormant rules may remove the user while keeping the host.
+			if ok && (attached == nil || attached[n.ID] == h) && len(n.ExtraNodes) == 0 && u.NormalizeDispatchHost(n.Host) == h &&
+				u.DispatchEntryContains(u.DispatchEntry{UserIDs: n.MatchUserIDs, UserIDRanges: n.MatchUserIDRanges}, uid) {
+				return
 			}
-			continue
+			lost = true
+		} else {
+			n := pending.Winner(uid)
+			lost = n.ID == 0 || (attached != nil && attached[n.ID] != h) || len(n.ExtraNodes) > 0 || u.NormalizeDispatchHost(n.Host) != h
+			if p.Rule > 0 && p.Rule != rule && !lost && p.Rule != n.ID {
+				return
+			}
 		}
-		n := pending.Winner(uid)
-		lost := n.ID == 0 || len(n.ExtraNodes) > 0 || u.NormalizeDispatchHost(n.Host) != h
-		if p.Rule > 0 && p.Rule != winner.ID && !lost && p.Rule != n.ID {
-			continue
-		}
-		k := key{winner.ID, gid, root, h}
+		k := key{rule, gid, root, h}
 		v := refs[k]
-		v.Rule = winner.ID
-		v.Group = gid
-		v.Root = root
-		v.Origin = h
+		v.Rule, v.Group, v.Root, v.Origin = rule, gid, root, h
 		v.Users++
 		if lost {
 			v.Lost++
 		}
 		refs[k] = v
+	})
+	if err != nil {
+		return err
 	}
-	if err := rows.Err(); err != nil {
+	rows, err := tx.QueryContext(ctx, `SELECT id FROM v2_dispatch_investigation_group
+ WHERE active AND route_scope='business' AND ordinary_address_group_id=$1`, old.ID)
+	if err != nil {
+		return err
+	}
+	defer rows.Close()
+	var linked []int64
+	for rows.Next() {
+		var gid int64
+		if err = rows.Scan(&gid); err != nil {
+			return err
+		}
+		linked = append(linked, gid)
+	}
+	if err = rows.Err(); err != nil {
 		return err
 	}
 	lost := 0
@@ -176,14 +236,17 @@ func checkAddressReferences(ctx context.Context, tx *sql.Tx, old, next NodeAddre
 		p.References = append(p.References, v)
 		lost += v.Lost
 	}
-	for gid := range linked {
+	for _, gid := range linked {
 		p.References = append(p.References, AddressReference{Group: gid, Ordinary: true})
 	}
 	slices.SortFunc(p.References, func(a, b AddressReference) int {
 		if a.Group != b.Group {
 			return int(a.Group - b.Group)
 		}
-		return int(a.Rule - b.Rule)
+		if a.Rule != b.Rule {
+			return int(a.Rule - b.Rule)
+		}
+		return int(a.Root - b.Root)
 	})
 	if next.ID == 0 && len(linked) > 0 {
 		p.Blocked = append(p.Blocked, "仍存在普通节点的业务分组依赖")

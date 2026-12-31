@@ -2,6 +2,7 @@ package admin
 
 import (
 	"context"
+	"database/sql"
 	"encoding/json"
 	"fmt"
 	u "forest/go-api/internal/user"
@@ -14,12 +15,13 @@ import (
 )
 
 type AddressQuery struct {
-	From, To                   int64
-	Page                       int
-	Rule, User, Probe          int64
-	RuleIDs                    map[int64]bool
-	Mode, Filter, Host, Search string
-	Preview, Fresh             bool
+	From, To                      int64
+	Page                          int
+	Rule, User, Probe, Allocation int64
+	Revision                      string
+	RuleIDs                       map[int64]bool
+	Mode, Filter, Host, Search    string
+	Preview, Fresh                bool
 }
 type cachedAddress struct {
 	at     time.Time
@@ -55,7 +57,16 @@ func matchesView(m u.AddressMember, filter string, health map[string]string) boo
 		}
 		return true
 	case "未命中":
-		return m.Valid && m.Rule == 0 && m.BoundGroup == 0
+		return m.Unmatched()
+	case "按条件下发":
+		if m.Valid {
+			for _, r := range m.Routes {
+				if r.ByBranch {
+					return true
+				}
+			}
+		}
+		return false
 	case "已绑定成员":
 		return m.BoundGroup > 0
 	case "按成员下发":
@@ -76,6 +87,10 @@ func matchesView(m u.AddressMember, filter string, health map[string]string) boo
 		switch filter {
 		case "直接下发", "业务分组", "全站分组", "节点原址", "统一入口", "额外节点":
 			if r.Source == filter {
+				return true
+			}
+		case "近24小时分组回执":
+			if r.GroupID > 0 && r.ReceivedAt > 0 {
 				return true
 			}
 		case "直发":
@@ -106,11 +121,12 @@ func matchMember(m u.AddressMember, q AddressQuery, health map[string]string) bo
 	if q.RuleIDs != nil && !q.RuleIDs[m.Rule] {
 		return false
 	}
-	if q.Host != "" {
-		// Restrict both the status and the host to the same destination.
+	if q.Host != "" || q.Allocation > 0 {
+		// Group, status and host must match one route, not a rule number,
+		// underlying membership or the root of another node.
 		var selected []u.AddressRoute
 		for _, r := range m.Routes {
-			if r.Host == q.Host {
+			if (q.Host == "" || r.Host == q.Host) && (q.Allocation == 0 || r.GroupID == q.Allocation) {
 				selected = append(selected, r)
 			}
 		}
@@ -122,7 +138,6 @@ func matchMember(m u.AddressMember, q AddressQuery, health map[string]string) bo
 	if q.Rule > 0 && q.Rule != m.Rule || !matchesView(m, q.Filter, health) {
 		return false
 	}
-	host := q.Host == ""
 	needle := strings.ToLower(strings.TrimSpace(q.Search))
 	if n, err := strconv.ParseInt(needle, 10, 64); err == nil {
 		return m.ID == n
@@ -145,15 +160,17 @@ func matchMember(m u.AddressMember, q AddressQuery, health map[string]string) bo
 	}
 	found := strings.Contains(strings.ToLower(fmt.Sprintf("%d %s #%d %s", m.ID, m.Email, m.Rule, m.Config)), needle)
 	for _, r := range m.Routes {
-		host = host || r.Host == q.Host
 		if !found {
 			found = strings.Contains(strings.ToLower(fmt.Sprintf("%s %s #%d #%d", r.Host, r.Source, r.GroupID, r.Root)), needle)
 		}
 	}
 
-	return host && found
+	return found
 }
 func (s *DBService) AddressPage(ctx context.Context, id int64, q AddressQuery) (any, error) {
+	if s.db == nil {
+		return nil, ErrUnavailable
+	}
 	if q.Mode == "overview" {
 		return s.addressOverview(ctx)
 	}
@@ -169,8 +186,16 @@ func (s *DBService) AddressPage(ctx context.Context, id int64, q AddressQuery) (
 	if q.Mode == "versions" {
 		return s.addressVersions(ctx, id, q.Rule, q.Page)
 	}
-	if q.Mode == "history" || q.Mode == "audit" || q.Mode == "samples" {
-		return s.addressHistory(ctx, id, q)
+	if q.Mode == "history" {
+		tx, err := s.addressMemberSnapshot(ctx, q.User)
+		if err != nil {
+			return nil, err
+		}
+		defer tx.Rollback()
+		return addressHistory(ctx, tx, id, q)
+	}
+	if q.Mode == "audit" || q.Mode == "samples" {
+		return addressHistory(ctx, s.db, id, q)
 	}
 	c := &s.addressCache
 	if q.Preview && !addressPreviewAllowed() {
@@ -214,9 +239,13 @@ func (s *DBService) AddressPage(ctx context.Context, id int64, q AddressQuery) (
 	if q.Mode != "members" && q.Rule == 0 {
 		return out, nil
 	}
-	start := (max(1, min(10000000, q.Page)) - 1) * 20
+	if q.Revision != "" && q.Revision != out.Revision {
+		return nil, splitEditInvalid("地址组配置已变更，请刷新入口列表后重新查看")
+	}
+	page := max(1, min(10000000, q.Page))
+	start := (page - 1) * 20
 	total := 0
-	members := []u.AddressMember{}
+	members := make([]u.AddressMember, 0, 20)
 	candidates := out.All
 	if target, err := strconv.ParseInt(strings.TrimSpace(q.Search), 10, 64); err == nil {
 		pos := sort.Search(len(candidates), func(i int) bool { return candidates[i].ID >= target })
@@ -230,20 +259,61 @@ func (s *DBService) AddressPage(ctx context.Context, id int64, q AddressQuery) (
 		if !matchMember(m, q, out.Health) {
 			continue
 		}
-		if total >= start && len(members) < 20 {
+		// Keep the last nonempty page if memberships shrink while paging.
+		if total <= start && total%20 == 0 {
+			members = members[:0]
+		}
+		if total < start+20 {
 			members = append(members, m)
 		}
 		total++
 	}
-	return map[string]any{"Rows": members, "Total": total, "At": out.At}, nil
+	page = min(page, max(1, (total+19)/20))
+	health := map[string]string{}
+	for _, m := range members {
+		for _, r := range m.Routes {
+			health[r.Host] = out.Health[r.Host]
+		}
+	}
+	return map[string]any{"Rows": members, "Page": page, "Total": total, "At": out.At, "Generated": out.Generated, "Health": health, "Revision": out.Revision}, nil
 }
-func (s *DBService) addressHistory(ctx context.Context, id int64, q AddressQuery) (any, error) {
+
+// Visibility and detail reads share a single snapshot. A bookmarked profile
+// must stop returning data when the member leaves the public address list.
+func (s *DBService) addressMemberSnapshot(ctx context.Context, uid int64) (*sql.Tx, error) {
+	if uid < 1 {
+		return nil, splitEditInvalid("请选择用户")
+	}
+	tx, err := s.db.BeginTx(ctx, &sql.TxOptions{ReadOnly: true, Isolation: sql.LevelRepeatableRead})
+	if err != nil {
+		return nil, err
+	}
+	excluded, err := u.AddressExclusions(ctx, tx)
+	if err != nil {
+		tx.Rollback()
+		return nil, err
+	}
+	var visible bool
+	if err = tx.QueryRowContext(ctx, "SELECT EXISTS(SELECT FROM v2_user WHERE id=$1)", uid).Scan(&visible); err != nil {
+		tx.Rollback()
+		return nil, err
+	}
+	if !visible || excluded(uid) {
+		tx.Rollback()
+		return nil, splitEditInvalid("该账号不在入口管理的可见范围内")
+	}
+	return tx, nil
+}
+func addressHistory(ctx context.Context, db dispatchQueryer, id int64, q AddressQuery) (any, error) {
 	var query string
 	args := []any{id}
 	switch q.Mode {
 	case "history":
 		if q.User <= 0 {
 			return nil, splitEditInvalid("请选择用户")
+		}
+		if q.From < 0 || q.To < 0 || q.To > 0 && q.To < q.From {
+			return nil, splitEditInvalid("请选择有效时间范围")
 		}
 		args = []any{q.User, q.From, q.To}
 		query = `SELECT json_build_object('at',at,'hosts',hosts,'evidence',evidence) FROM v2_address_delivery WHERE user_id=$1 AND ($2::bigint=0 OR at>=$2) AND ($3::bigint=0 OR at<=$3) ORDER BY id DESC LIMIT 20`
@@ -258,7 +328,7 @@ JOIN v2_dispatch_history h ON h.target_id=m.id AND h.version=m.version AND h.por
 WHERE m.host=$1 AND b.probe_id=$2 AND NOT m.deleted AND h.source='entry' AND h.kind='sample'
 ORDER BY h.sequence DESC,h.id DESC LIMIT 100`
 	}
-	rows, err := s.db.QueryContext(ctx, query, args...)
+	rows, err := db.QueryContext(ctx, query, args...)
 	if err != nil {
 		return nil, err
 	}
@@ -286,7 +356,7 @@ var addressStampSQL = func() string {
 		"v2_server_tuic", "v2_server_hysteria", "v2_server_anytls", "v2_plan", "v2_user",
 		"v2_dispatch_monitor", "v2_dispatch_monitor_probe", "v2_dispatch_monitor_state", "v2_dns_probe",
 		"v2_address_rule_daily", "v2_address_probe_carrier",
-		"v2_entry_scope", "v2_entry_scope_member",
+		"v2_entry_scope", "v2_entry_scope_member", "v2_entry_branch", "v2_entry_migrations", "v2_entry_maintenance",
 	} {
 		parts = append(parts, "(SELECT count(*)::text||':'||COALESCE(sum(xmin::text::bigint),0)::text FROM "+table+")")
 	}

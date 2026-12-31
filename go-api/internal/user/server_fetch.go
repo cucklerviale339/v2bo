@@ -17,7 +17,6 @@ import (
 	"sort"
 	"strconv"
 	"strings"
-	"time"
 
 	"forest/go-api/internal/subscribelink"
 )
@@ -62,39 +61,35 @@ var (
 	serverFetchUserRangePattern   = regexp.MustCompile(`^(.+?)\((\d+)-(\d+)\)$`)
 )
 
-func (s *DBService) legacyServers(ctx context.Context, userID int64, ua string) ([]map[string]any, error) {
-	if s.db == nil {
-		return nil, ErrUnavailable
-	}
-
-	userRow, err := s.loadServerFetchUser(ctx, userID)
+func (s *DBService) legacyServers(ctx context.Context, tx *sql.Tx, userID int64, ua string, now int64) ([]map[string]any, error) {
+	userRow, err := loadServerFetchUserFrom(ctx, tx, userID, nil)
 	if err != nil {
 		return nil, err
 	}
-	now := time.Now().Unix()
 	if !knowledgeUserAvailable(userRow.Banned, userRow.TransferEnable, userRow.ExpiredAt, now) {
 		return []map[string]any{}, nil
 	}
 
-	addressSelector, err := s.loadNodeAddressSelector(ctx)
+	addressSelector, err := loadNodeAddressSelectorFrom(ctx, tx)
 	if err != nil {
 		return nil, err
 	}
-	insiderRules, err := s.loadInsiderSelector(ctx)
+	insiderRules, err := loadInsiderSelectorFrom(ctx, tx)
 	if err != nil {
 		return nil, err
 	}
-	assignments, err := LoadInvestigationAssignments(ctx, s.db, userID)
+	assignments, err := loadInvestigationAssignments(ctx, tx, userID, nil, 0)
 	if err != nil {
 		return nil, err
 	}
 
-	servers := make([]map[string]any, 0)
+	var visible []routeServerRow
+	var checkKeys []string
 	_, excludeIndependent := insiderRules.Resolve(userID)
 	inside := excludeIndependent
 	checkedIndependent := excludeIndependent
 	for _, table := range serverFetchTables {
-		rows, err := s.queryServerFetchRows(ctx, table)
+		rows, err := queryServerFetchRows(ctx, tx, table)
 		if err != nil {
 			return nil, err
 		}
@@ -107,7 +102,7 @@ func (s *DBService) legacyServers(ctx context.Context, userID int64, ua string) 
 		for _, row := range rows {
 			independent := independentV2Node(table.serverType, row)
 			if independent && !checkedIndependent {
-				confirmed, err := loadConfirmedInvestigationMembers(ctx, s.db, userID)
+				confirmed, err := loadConfirmedInvestigationMembers(ctx, tx, userID)
 				if err != nil {
 					return nil, err
 				}
@@ -120,13 +115,27 @@ func (s *DBService) legacyServers(ctx context.Context, userID int64, ua string) 
 			if !independent && !serverGroupAllowed(parseIDString(fmt.Sprint(row["group_id"])), userRow.GroupID) {
 				continue
 			}
-			item, err := s.normalizeServerFetchRow(ctx, table, row, byID)
-			if err != nil {
-				return nil, err
+			visible = append(visible, routeServerRow{table, row, byID})
+			id := mapInt64(row["parent_id"])
+			if id <= 0 {
+				id = mapInt64(row["id"])
 			}
-			if NormalizeRoutePort(item) == 0 {
-				continue
-			}
+			checkKeys = append(checkKeys, table.lastCheckKeyPrefix+strconv.FormatInt(id, 10))
+		}
+	}
+	// Avoid an extra pool connection (and one query per node) while a
+	// repeatable-read transaction owns the request's connection.
+	checks, err := loadServerChecks(ctx, tx, checkKeys, now)
+	if err != nil {
+		return nil, err
+	}
+	servers := make([]map[string]any, 0, len(visible))
+	for _, v := range visible {
+		item, err := s.normalizeServerWithChecks(ctx, v.table, v.row, v.byID, checks)
+		if err != nil {
+			return nil, err
+		}
+		if NormalizeRoutePort(item) != 0 {
 			servers = append(servers, item)
 		}
 	}
@@ -192,13 +201,25 @@ func resolveSubscriptionNodeMatch(item map[string]any, addresses *nodeAddressSel
 		extra, keep := applyNodeAddressSelection(item, nil, user, ua, now)
 		return extra, keep, nil
 	}
+	key := nodeAddressServerKey(serverType, serverID)
+	var addr, source int64
+	var paths entryBranches
+	if addresses != nil {
+		addr = addresses.bindings[key]
+		paths = addresses.paths
+	}
 	extraRule, keep, matched := applyInsiderSelection(item, insiders, user.ID)
+	// A specified global host is final. Neither a wildcard feedback group
+	// nor an origin equal to this host may take it over or claim a receipt.
+	// An append-only rule without a host keeps its previous behavior.
+	if _, specified := item["host"].(AddressGroupHost); matched && specified {
+		return extraRule, keep, nil
+	}
 	if !matched {
 		// Account permissions and independent nodes were resolved by the caller.
 		// A migrated member follows the same relation through moves and IP changes.
 		// Fixed entry and global overrides retain their original precedence.
 		if addresses != nil {
-			addr := addresses.bindings[nodeAddressServerKey(serverType, serverID)]
 			for i := range assignments {
 				a := &assignments[i]
 				if a.UserID != user.ID || !a.isBound(addr) {
@@ -214,7 +235,10 @@ func resolveSubscriptionNodeMatch(item map[string]any, addresses *nodeAddressSel
 				}
 			}
 		}
-		extraRule, keep = applyNodeAddressSelection(item, addresses, user, ua, now)
+		extraRule, keep, source = applyNodeAddressBranch(item, addresses, user, ua, now, key)
+	} else if keep && paths != nil {
+		original, _ := item["host"].(string)
+		source = paths.source(key, 0, original)
 	}
 	if !keep {
 		return extraRule, false, nil
@@ -225,30 +249,45 @@ func resolveSubscriptionNodeMatch(item map[string]any, addresses *nodeAddressSel
 		item["host"] = AddressGroupHost(fixedHost)
 		return extraRule, true, nil
 	}
-	assignment := applyInvestigationAssignment(item, assignments, addresses.bindings[nodeAddressServerKey(serverType, serverID)])
+	if paths != nil {
+		return extraRule, true, applyEntrySource(item, assignments, user.ID, addr, source)
+	}
+	// Legacy reader only until a complete path manifest is published.
+	assignment := applyInvestigationAssignment(item, assignments, addr)
 	return extraRule, true, assignment
 }
 
 func applyNodeAddressSelection(item map[string]any, selector *nodeAddressSelector, user serverFetchUser, ua string, now int64) (*nodeAddressRule, bool) {
+	extra, keep, _ := applyNodeAddressBranch(item, selector, user, ua, now, nodeAddressServerKey(fmt.Sprint(item["type"]), mapInt64(item["id"])))
+	return extra, keep
+}
+
+func applyNodeAddressBranch(item map[string]any, selector *nodeAddressSelector, user serverFetchUser, ua string, now int64, key string) (*nodeAddressRule, bool, int64) {
 	hostValue, ok := item["host"].(string)
 	if !ok {
-		return nil, true
+		return nil, true, 0
 	}
-
+	var paths entryBranches
+	if selector != nil {
+		paths = selector.paths
+	}
 	if rule, matched := selector.ResolveRule(fmt.Sprint(item["type"]), mapInt64(item["id"]), user); matched {
 		if len(rule.ExtraNodes) > 0 {
-			return &rule, rule.ExtraNodesPosition == subscribelink.PositionBefore
+			return &rule, rule.ExtraNodesPosition == subscribelink.PositionBefore, paths.source(key, 0, hostValue)
 		}
 		item["host"] = AddressGroupHost(rule.Host)
-		return nil, true
+		var source int64
+		if paths != nil {
+			source = paths.source(rulePath(rule.ID), 0, rule.Host)
+		}
+		return nil, true, source
 	}
-
-	host, hostOK := parseServerHostByCondition(hostValue, user, ua, now)
+	host, slot, hostOK := selectServerHostBranch(hostValue, user, ua, now)
 	if !hostOK {
-		return nil, false
+		return nil, false, 0
 	}
 	item["host"] = host
-	return nil, true
+	return nil, true, paths.source(key, slot+1, hostValue)
 }
 
 func appendNodeAddressExtraNodes(servers []map[string]any, rules []nodeAddressRule) []map[string]any {
@@ -384,8 +423,8 @@ LIMIT 1`, userID).Scan(fields...)
 	return row, nil
 }
 
-func (s *DBService) queryServerFetchRows(ctx context.Context, table serverFetchTable) ([]map[string]any, error) {
-	rows, err := s.queryRowsAsMaps(ctx, `SELECT *
+func queryServerFetchRows(ctx context.Context, q DispatchQueryer, table serverFetchTable) ([]map[string]any, error) {
+	rows, err := queryRowsAsMapsFrom(ctx, q, `SELECT *
 FROM `+table.table+`
 WHERE "show" = 1
 ORDER BY sort ASC NULLS LAST, id ASC`)
@@ -498,32 +537,45 @@ func (s *DBService) serverFetchLastCheckAt(ctx context.Context, prefix string, s
 }
 
 func parseServerHostByCondition(hostConfig string, user serverFetchUser, ua string, now int64) (string, bool) {
+	host, _, ok := selectServerHostBranch(hostConfig, user, ua, now)
+	return host, ok
+}
+
+// Use the exact same first-matching predicate and last plain default as
+// before. A branch identity is independent of its output address.
+func selectServerHostBranch(hostConfig string, user serverFetchUser, ua string, now int64) (string, int, bool) {
 	hostConfig = strings.TrimSpace(hostConfig)
 	if hostConfig == "" {
-		return "", false
+		return "", -1, false
 	}
 
 	hosts := strings.Split(hostConfig, ",")
-	defaultHost := ""
+	defaultHost, fallback := "", -1
 	hasConditional := false
 	registrationDays := int64(-1)
 	if user.CreatedAt > 0 && now > user.CreatedAt {
 		registrationDays = (now - user.CreatedAt) / 86400
 	}
 
-	for _, rawHost := range hosts {
+	for slot, rawHost := range hosts {
 		host := strings.TrimSpace(rawHost)
 		if host == "" {
 			continue
 		}
 
+		// Plain defaults are last-wins. All supported conditions require
+		// parentheses, so avoid matching every pattern against plain hosts.
+		if !strings.Contains(host, "(") || !strings.HasSuffix(host, ")") {
+			defaultHost, fallback = host, slot
+			continue
+		}
 		if matches := serverFetchUAWithRangePattern.FindStringSubmatch(host); len(matches) == 5 {
 			hasConditional = true
 			if serverFetchUAHit(matches[2], ua) {
 				minID, _ := strconv.ParseInt(matches[3], 10, 64)
 				maxID, _ := strconv.ParseInt(matches[4], 10, 64)
 				if user.ID >= minID && user.ID <= maxID {
-					return strings.TrimSpace(matches[1]), true
+					return strings.TrimSpace(matches[1]), slot, true
 				}
 			}
 			continue
@@ -532,7 +584,7 @@ func parseServerHostByCondition(hostConfig string, user serverFetchUser, ua stri
 		if matches := serverFetchUAPattern.FindStringSubmatch(host); len(matches) == 3 {
 			hasConditional = true
 			if serverFetchUAHit(matches[2], ua) {
-				return strings.TrimSpace(matches[1]), true
+				return strings.TrimSpace(matches[1]), slot, true
 			}
 			continue
 		}
@@ -542,7 +594,7 @@ func parseServerHostByCondition(hostConfig string, user serverFetchUser, ua stri
 			minPlan, _ := strconv.ParseInt(matches[2], 10, 64)
 			maxPlan, _ := strconv.ParseInt(matches[3], 10, 64)
 			if user.PlanID >= minPlan && user.PlanID <= maxPlan {
-				return strings.TrimSpace(matches[1]), true
+				return strings.TrimSpace(matches[1]), slot, true
 			}
 			continue
 		}
@@ -553,7 +605,7 @@ func parseServerHostByCondition(hostConfig string, user serverFetchUser, ua stri
 				minDays, _ := strconv.ParseInt(matches[2], 10, 64)
 				maxDays, _ := strconv.ParseInt(matches[3], 10, 64)
 				if registrationDays >= minDays && registrationDays <= maxDays {
-					return strings.TrimSpace(matches[1]), true
+					return strings.TrimSpace(matches[1]), slot, true
 				}
 			}
 			continue
@@ -564,7 +616,7 @@ func parseServerHostByCondition(hostConfig string, user serverFetchUser, ua stri
 			if registrationDays >= 0 {
 				minDays, _ := strconv.ParseInt(matches[2], 10, 64)
 				if registrationDays > minDays {
-					return strings.TrimSpace(matches[1]), true
+					return strings.TrimSpace(matches[1]), slot, true
 				}
 			}
 			continue
@@ -575,7 +627,7 @@ func parseServerHostByCondition(hostConfig string, user serverFetchUser, ua stri
 			if registrationDays >= 0 {
 				maxDays, _ := strconv.ParseInt(matches[2], 10, 64)
 				if registrationDays <= maxDays {
-					return strings.TrimSpace(matches[1]), true
+					return strings.TrimSpace(matches[1]), slot, true
 				}
 			}
 			continue
@@ -586,7 +638,7 @@ func parseServerHostByCondition(hostConfig string, user serverFetchUser, ua stri
 			if registrationDays >= 0 {
 				maxDays, _ := strconv.ParseInt(matches[2], 10, 64)
 				if registrationDays <= maxDays {
-					return strings.TrimSpace(matches[1]), true
+					return strings.TrimSpace(matches[1]), slot, true
 				}
 			}
 			continue
@@ -597,22 +649,22 @@ func parseServerHostByCondition(hostConfig string, user serverFetchUser, ua stri
 			startID, _ := strconv.ParseInt(matches[2], 10, 64)
 			endID, _ := strconv.ParseInt(matches[3], 10, 64)
 			if user.ID >= startID && user.ID <= endID {
-				return strings.TrimSpace(matches[1]), true
+				return strings.TrimSpace(matches[1]), slot, true
 			}
 			continue
 		}
 
-		defaultHost = host
+		defaultHost, fallback = host, slot
 	}
 
 	if hasConditional && strings.TrimSpace(defaultHost) == "" {
-		return "", false
+		return "", -1, false
 	}
 	defaultHost = strings.TrimSpace(defaultHost)
 	if defaultHost == "" {
-		return "", false
+		return "", -1, false
 	}
-	return defaultHost, true
+	return defaultHost, fallback, true
 }
 
 func serverFetchUAHit(rawKeywords, ua string) bool {

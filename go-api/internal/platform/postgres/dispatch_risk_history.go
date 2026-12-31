@@ -26,7 +26,15 @@ func dispatchRiskTransitionFields(kind string) string {
 	}
 }
 
-func decodeDispatchRiskPayload(kind string, raw json.RawMessage) (dispatchRiskPayload, error) {
+// Automatic discovery often creates several groups from the same roster.
+// Keep at most one validated, read-only roster per replay. Do not cache any
+// other data: the same users can have different sources and host history.
+type dispatchRiskDecoder struct {
+	roster json.RawMessage
+	users  []int64
+}
+
+func (d *dispatchRiskDecoder) decode(kind string, raw json.RawMessage) (dispatchRiskPayload, error) {
 	var payload dispatchRiskPayload
 	fields := dispatchRiskTransitionFields(kind)
 	if fields == "" {
@@ -61,12 +69,17 @@ func decodeDispatchRiskPayload(kind string, raw json.RawMessage) (dispatchRiskPa
 			return payload, errors.New("unsupported risk event schema version")
 		}
 	}
-	// A newly discovered group without a source cannot move a watched
-	// member. Validate its roster, but keep it out of the second JSON pass.
-	if kind == "started" && envelope["source_group_ids"] == nil && envelope["merged_group_ids"] == nil {
+	// Parse the roster separately even for canonical events with null source
+	// fields. Reuse requires byte equality, never just length or group ID.
+	if kind == "started" {
 		if ids := envelope["user_ids"]; ids != nil {
-			if err := json.Unmarshal(ids, &payload.Users); err != nil {
-				return payload, err
+			if bytes.Equal(d.roster, ids) {
+				payload.Users = d.users
+			} else {
+				if err := json.Unmarshal(ids, &payload.Users); err != nil {
+					return payload, err
+				}
+				d.roster, d.users = ids, payload.Users
 			}
 			delete(envelope, "user_ids")
 		}
@@ -101,7 +114,8 @@ func EncodeDispatchRiskTransition(kind string, raw json.RawMessage) (string, err
 	if dispatchRiskTransitionFields(kind) == "" {
 		return "", nil
 	}
-	payload, err := decodeDispatchRiskPayload(kind, raw)
+	var decoder dispatchRiskDecoder
+	payload, err := decoder.decode(kind, raw)
 	if err != nil {
 		return "", err
 	}

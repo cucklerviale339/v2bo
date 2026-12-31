@@ -88,8 +88,9 @@ func (s *DBService) previewAddressChange(ctx context.Context, tx *sql.Tx, old, n
 		return nil, splitEditInvalid("当前未开放此预览")
 	}
 	at, _ := addressClock()
+	reader := u.NewAddressReportReader(tx, at)
 	load := func(g NodeAddressGroupRecord) (*u.AddressReport, error) {
-		return u.AddressDraftReport(ctx, tx, g.ID, at, u.AddressDraft{Rules: activeRules(g), Fixed: g.FixedHost})
+		return reader.Read(ctx, g.ID, -1, true, false, &u.AddressDraft{Rules: activeRules(g), Fixed: g.FixedHost})
 	}
 	before, err := load(old)
 	if err != nil {

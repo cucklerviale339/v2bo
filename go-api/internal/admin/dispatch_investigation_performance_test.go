@@ -14,7 +14,21 @@ import (
 )
 
 func TestPostgresInvestigationBootstrapReplaysRiskOnceForNewGroups(t *testing.T) {
+	checkInvestigationBootstrapBatch(t, false)
+}
+
+func TestPostgresEntryPathBootstrapReplaysRiskOnceForNewGroups(t *testing.T) {
+	checkInvestigationBootstrapBatch(t, true)
+}
+
+func checkInvestigationBootstrapBatch(t *testing.T, paths bool) {
+	t.Helper()
 	f := newInvestigationIntegration(t)
+	if paths {
+		if report, err := UpgradeEntryRouting(f.ctx, f.db); err != nil || !report.Committed {
+			t.Fatal("path publication", report, err)
+		}
+	}
 	f.exec(`INSERT INTO v2_user(id,email,password,uuid,token,group_id,plan_id,transfer_enable,created_at,updated_at)
 SELECT id,'discovery-'||id||'@example.test','hash',lpad(id::text,36,'0'),lpad(id::text,32,'0'),1,1,1000000,1,1
 FROM generate_series(1000,16999) id;
@@ -38,8 +52,10 @@ FOR EACH STATEMENT EXECUTE FUNCTION count_risk_refresh();`)
 	start := time.Now()
 	for i := 0; i < 16/investigationDiscoveryBatchSize; i++ {
 		ctx, cancel := context.WithTimeout(f.ctx, investigationActionBudget)
+		tick := time.Now()
 		err := f.s.bootstrapInvestigation(ctx)
 		cancel()
+		t.Logf("discovery pass %d: %s", i+1, time.Since(tick))
 		if err != nil {
 			t.Fatalf("discovery pass %d: %v", i+1, err)
 		}
@@ -53,6 +69,13 @@ FOR EACH STATEMENT EXECUTE FUNCTION count_risk_refresh();`)
 (SELECT count(*) FROM risk_refreshes),
 (SELECT count(*) FROM v2_user)`).Scan(&groups, &members, &events, &replays, &accounts); err != nil {
 		t.Fatal(err)
+	}
+	if paths {
+		var unlinked, branches int
+		if err := f.db.QueryRow(`SELECT (SELECT count(*) FROM v2_dispatch_investigation_member WHERE source_id IS NULL),
+ (SELECT count(*) FROM v2_entry_branch WHERE slot>0 AND definition LIKE 'discovery-%.example')`).Scan(&unlinked, &branches); err != nil || unlinked != 0 || branches != 16 {
+			t.Fatal("incorrect member sources", unlinked, branches, err)
+		}
 	}
 	if groups != 16 || members != 16*accounts || events != 16 || replays != 16/investigationDiscoveryBatchSize {
 		t.Fatalf("groups=%d members=%d events=%d risk replays=%d", groups, members, events, replays)

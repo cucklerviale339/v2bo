@@ -52,6 +52,11 @@ func (p *entryPlan) reviewRevision(ctx context.Context, tx *sql.Tx) (string, err
 	// invalidate this preflight. Apply still compares the full before/after.
 	affected := map[int64]bool{}
 	hosts := map[string]bool{p.group.Host: true, p.To: true}
+	if p.Removal != nil {
+		for _, g := range groups {
+			hosts[g.Host] = true
+		}
+	}
 	for _, rs := range [][]entryRelation{roster, p.moves, p.original.Relations} {
 		for _, m := range rs {
 			affected[m.User] = true
@@ -93,6 +98,8 @@ func (p *entryPlan) reviewRevision(ctx context.Context, tx *sql.Tx) (string, err
  UNION ALL SELECT 'b',md5(to_jsonb(b)::text) FROM v2_node_address_binding b WHERE b.address_group_id IN(SELECT id FROM scope)
  UNION ALL SELECT 'm',md5(to_jsonb(s)::text) FROM v2_entry_scope_member s
  JOIN v2_dispatch_investigation_member m USING(user_id,link_id) WHERE m.group_id=ANY($3::bigint[])
+ UNION ALL SELECT 'p',md5(to_jsonb(p)::text) FROM v2_entry_branch p
+ UNION ALL SELECT 'v',name FROM v2_entry_migrations WHERE name='member_paths_v1'
  UNION ALL SELECT 'i',md5(to_jsonb(i)::text) FROM v2_insider_rule i)
  SELECT COALESCE(string_agg(kind||v,'' ORDER BY kind,v),'') FROM config`, addressIDs, names, ids).Scan(&selectors)
 	if err != nil {

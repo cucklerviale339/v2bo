@@ -20,6 +20,13 @@ const addr = (host: string, port: number) => `${host.includes(':') ? `[${host}]`
 const errorText = (e: any) => e?.message || '操作失败，请重试';
 const successTag = (value: boolean | null) => value == null ? <Tag>等待结果</Tag> : <Tag color={value ? 'success' : 'error'}>{value ? '成功' : '失败'}</Tag>;
 
+function GlobalCompatibility() {
+ return <Form.Item name="global_compatible" label="全站兼容" valuePropName="checked"
+  extra="仅为适用于全站普通节点的 IP 开启。手动反馈细分只使用同检测端口、健康且空闲的兼容 IP。">
+  <Switch aria-label="全站兼容" />
+ </Form.Item>;
+}
+
 export function DispatchPoolPanel({ active }: { active: boolean }) {
  const [historyHost, setHistoryHost] = useState<string>();
  const [items, setItems] = useState<Pool[]>([]);
@@ -104,12 +111,12 @@ export function DispatchPoolPanel({ active }: { active: boolean }) {
   { title: '最近上报', render: (_, s) => stamp(s.reported_at) },
   { title: '错误', render: (_, s) => !s.stale ? s.error || '—' : '—' },
  ]} locale={{ emptyText: '暂无启用探针，请先部署探针' }} />;
- const visible = items.filter(p => `${p.ip} ${p.name} ${p.port} ${dispatchScopeText(p.ownership)} ${p.references.join(' ')}`.toLowerCase().includes(search.trim().toLowerCase()));
+ const visible = items.filter(p => `${p.ip} ${p.name} ${p.port} ${p.global_compatible ? '全站兼容' : ''} ${dispatchScopeText(p.ownership)} ${p.references.join(' ')}`.toLowerCase().includes(search.trim().toLowerCase()));
  return <div style={{ padding: 16 }}>
   {historyHost && <MonitoringHistoryModal host={historyHost} source="pool" onClose={() => setHistoryHost(undefined)} />}
   <Space wrap style={{ margin: '14px 0' }}>
    <Tag>共 {items.length}</Tag><Tag color="success">可用 {items.filter(p => p.available).length}</Tag><Tag color="blue">有引用 {items.filter(p => p.used).length}</Tag>
-   <Button type="primary" icon={<PlusOutlined />} disabled={busy} onClick={() => { batchForm.setFieldsValue({ port: getMonitorPort('pool'), check_interval_sec: 30, tcp_timeout_ms: 3000 }); setBatch(true); }}>批量添加</Button>
+   <Button type="primary" icon={<PlusOutlined />} disabled={busy} onClick={() => { batchForm.setFieldsValue({ global_compatible: false, port: getMonitorPort('pool'), check_interval_sec: 30, tcp_timeout_ms: 3000 }); setBatch(true); }}>批量添加</Button>
    <Button icon={<ReloadOutlined />} loading={loading} onClick={() => void load()}>刷新</Button>
    <Button icon={<CopyOutlined />} disabled={!items.some(p => p.available)} onClick={() => void copyAvailable()}>复制可用 IP</Button>
    <Button disabled={!selected.length || busy || selected.some(id => !items.find(p => p.id === id)?.enabled)} onClick={() => action(() => apiJsonPost(`${POOL}/refresh`, { ids: selected }), '已清除旧状态，等待重新测活')}>重新测活所选</Button>
@@ -123,7 +130,7 @@ export function DispatchPoolPanel({ active }: { active: boolean }) {
    <Typography.Paragraph>当前下发 ID / 范围：{dispatchScopeText(p.ownership)}</Typography.Paragraph>
    <Typography.Paragraph type="secondary">当前下发来源：{p.ownership.sources?.join('；') || '无'}</Typography.Paragraph>{states(p)}
   </> }} columns={[
-   { title: '名称 / 地址', width: 250, render: (_, p) => <><strong>{p.name}</strong><div><Typography.Text copyable>{addr(p.ip, p.port)}</Typography.Text></div></> },
+   { title: '名称 / 地址', width: 250, render: (_, p) => <><strong>{p.name}</strong> {p.global_compatible && <Tag color="blue">全站兼容</Tag>}<div><Typography.Text copyable>{addr(p.ip, p.port)}</Typography.Text></div></> },
    { title: '状态', width: 150, render: (_, p) => <Tag color={p.available ? 'success' : p.status === 'unhealthy' ? 'error' : 'default'}>{statusLabels[p.status] || p.status}</Tag> },
    { title: '在线 / 启用探针', width: 135, render: (_, p) => `${p.states.filter(s => s.online).length} / ${p.states.length}` },
    { title: '下发 ID / ID 范围', render: (_, p) => <Typography.Paragraph ellipsis={{ rows: 2, expandable: true }} style={{ maxWidth: 400, margin: 0 }}>{dispatchScopeText(p.ownership)}</Typography.Paragraph> },
@@ -132,10 +139,14 @@ export function DispatchPoolPanel({ active }: { active: boolean }) {
    { title: '操作', fixed: 'right', width: 230, render: (_, p) => <Space><Button type="link" onClick={() => setHistoryHost(p.ip)}>历史</Button><Button type="link" disabled={busy} onClick={() => { form.setFieldsValue(p); setEditing(p); }}>编辑</Button><Button type="link" disabled={busy || !p.enabled} onClick={() => action(() => apiJsonPost(`${POOL}/refresh`, { ids: [p.id] }), '已提交重新测活')}>重新测活</Button></Space> },
   ]} locale={{ emptyText: '暂无备用资源，点击批量添加' }} />
   <Modal open={batch} title="批量添加备用 IP" confirmLoading={busy} closable={!busy} maskClosable={!busy} onCancel={() => setBatch(false)} onOk={saveBatch} okText="添加">
-   <Form form={batchForm} layout="vertical"><Form.Item name="lines" label="每行：IP [端口] [名称]" rules={[{ required: true, message: '请输入备用 IP' }]} extra="支持 IPv4、IPv6、IPv4:port 和 [IPv6]:port；省略端口时使用下方默认值。重复 IP＋port 会使整批添加取消。"><Input.TextArea rows={7} placeholder={'192.0.2.10 443 备用一\n[2001:db8::10]:8443 备用二'} /></Form.Item><Form.Item name="port" label="默认 port" rules={[{ required: true }]}><InputNumber min={1} max={65535} precision={0} onChange={value => rememberMonitorPort('pool', value)} /></Form.Item><Form.Item name="check_interval_sec" label="检测间隔（秒）" rules={[{ required: true }]}><InputNumber min={5} max={3600} precision={0} /></Form.Item><Form.Item name="tcp_timeout_ms" label="TCP 超时（毫秒）" rules={[{ required: true }]}><InputNumber min={100} max={60000} precision={0} /></Form.Item></Form>
+   <Form form={batchForm} layout="vertical"><Form.Item name="lines" label="每行：IP [端口] [名称]" rules={[{ required: true, message: '请输入备用 IP' }]} extra="支持 IPv4、IPv6、IPv4:port 和 [IPv6]:port；省略端口时使用下方默认值。重复 IP＋port 会使整批添加取消。"><Input.TextArea rows={7} placeholder={'192.0.2.10 443 备用一\n[2001:db8::10]:8443 备用二'} /></Form.Item><Form.Item name="port" label="默认 port" rules={[{ required: true }]}><InputNumber min={1} max={65535} precision={0} onChange={value => rememberMonitorPort('pool', value)} /></Form.Item>
+    <GlobalCompatibility />
+    <Form.Item name="check_interval_sec" label="检测间隔（秒）" rules={[{ required: true }]}><InputNumber min={5} max={3600} precision={0} /></Form.Item><Form.Item name="tcp_timeout_ms" label="TCP 超时（毫秒）" rules={[{ required: true }]}><InputNumber min={100} max={60000} precision={0} /></Form.Item></Form>
   </Modal>
   <Modal open={!!editing} title={`编辑备用资源 · ${editing ? addr(editing.ip, editing.port) : ''}`} confirmLoading={busy} closable={!busy} maskClosable={!busy} onCancel={() => setEditing(null)} onOk={saveEdit}>
-   <Form form={form} layout="vertical"><Form.Item name="name" label="名称" rules={[{ required: true }, { max: 255 }]}><Input /></Form.Item><Form.Item name="port" label="探测 port" rules={[{ required: true }]}><InputNumber min={1} max={65535} precision={0} /></Form.Item><Form.Item name="enabled" label="启用测活" valuePropName="checked"><Switch /></Form.Item><Form.Item name="check_interval_sec" label="检测间隔（秒）" rules={[{ required: true }]}><InputNumber min={5} max={3600} precision={0} /></Form.Item><Form.Item name="tcp_timeout_ms" label="TCP 超时（毫秒）" rules={[{ required: true }]}><InputNumber min={100} max={60000} precision={0} /></Form.Item><Form.Item name="sort" label="排序（越小越靠前）" rules={[{ required: true }]}><InputNumber min={0} max={2147483647} precision={0} /></Form.Item></Form>
+   <Form form={form} layout="vertical"><Form.Item name="name" label="名称" rules={[{ required: true }, { max: 255 }]}><Input /></Form.Item><Form.Item name="port" label="探测 port" rules={[{ required: true }]}><InputNumber min={1} max={65535} precision={0} /></Form.Item><Form.Item name="enabled" label="启用测活" valuePropName="checked"><Switch /></Form.Item>
+    <GlobalCompatibility />
+    <Form.Item name="check_interval_sec" label="检测间隔（秒）" rules={[{ required: true }]}><InputNumber min={5} max={3600} precision={0} /></Form.Item><Form.Item name="tcp_timeout_ms" label="TCP 超时（毫秒）" rules={[{ required: true }]}><InputNumber min={100} max={60000} precision={0} /></Form.Item><Form.Item name="sort" label="排序（越小越靠前）" rules={[{ required: true }]}><InputNumber min={0} max={2147483647} precision={0} /></Form.Item></Form>
   </Modal>
  </div>;
 }

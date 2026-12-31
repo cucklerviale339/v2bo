@@ -37,12 +37,17 @@ import './EntryOperations.css';
 
 const endpoint = '/server/address/operations';
 type Allocation = {
+  Feedback?: boolean;
   Usual: string;
   Temporary: string;
   OriginalHealth: string;
   HealthDetail: string;
   ReadyToReturn: boolean;
   Dormant: boolean;
+  Empty?: boolean;
+  Removable?: boolean;
+  RemovalBlock?: string;
+  Fixed?: { Address: number; Name: string; Count: number }[];
   Conflict: number;
   Coverage?: { Reason: string; Destination: string; Count: number }[];
   ID: number;
@@ -60,8 +65,10 @@ type Allocation = {
   Reason: string;
   Note: string;
   Roster: number;
+  Protected?: boolean;
   Effective: number;
   Current: number;
+  Nodes?: { Node: string; Count: number }[];
   Hidden: number;
   Inactive: number;
   Covered: number;
@@ -85,6 +92,7 @@ type Incident = {
   Complete: boolean;
 };
 type Plan = {
+  Removal?: { Groups: number[]; Links: number; Roots: number; Protected: boolean; Repair?: number[] };
   Linked?: number[];
   MonitorBefore?: number;
   MonitorAfter?: number;
@@ -138,9 +146,11 @@ type Board = {
   Pool: { id: number; ip: string; port: number }[];
   More: boolean;
 };
-type Intent = { action: string; group: number; event?: number };
+type Intent = { action: string; group: number; event?: number; targets?: number[] };
 type Common = { address: number; changed: () => void };
 const titles: Record<string, string> = {
+  deleteEmpty: '删除空组',
+  deleteUnused: '删除零下发组',
   batch: '只换当前这批',
   whole: '更换整组地址',
   maintain: '开始维护',
@@ -172,7 +182,7 @@ function useBoard(address: number, group = 0, before = 0, refresh = 0, search = 
     fail('');
     apiGet(
       endpoint,
-      { address, group, before, search, events_only: eventsOnly ? 1 : 0 },
+      { address, group, before, search, events_only: eventsOnly ? 1 : 0, detail_only: group ? 1 : 0 },
       { signal: request.signal, cache: 'no-store' },
     )
       .then((res) => {
@@ -216,12 +226,13 @@ export function entryCommand(
   return {
     Action: action,
     Group: group,
-    Event: event || 0,
+    ...(action === 'deleteUnused' ? { Targets: intent.targets || [] } : {}),
+    Event: action === 'deleteUnused' ? 0 : event || 0,
     Address: action === 'batch' ? address : 0,
     Root: action === 'batch' ? root : 0,
     Pool: ['batch', 'whole', 'maintain'].includes(action) ? pool : 0,
     Hours: action === 'maintain' ? hours : 0,
-    Note: note.trim(),
+    Note: action === 'deleteUnused' ? '' : note.trim(),
     Partial: action === 'restore' && partial,
     ...(action === 'mark' && chain ? { Chain: true } : {}),
     ...(action === 'return' && rebind ? { Rebind: true } : {}),
@@ -250,48 +261,61 @@ function EntryConfirmation({
     [error, fail] = useState(''),
     [plan, review] = useState<Plan>();
   const token = useRef('');
+  const pending = useRef(false);
+  const deleting = action === 'deleteUnused';
   const switching = action === 'batch' || action === 'whole';
   const maintenance = action === 'maintain';
   const marking = action === 'mark' || action === 'dismiss';
   const cmd = entryCommand({ ...intent, action }, address, pool, root, hours, note, partial, chain, rebind);
-  const ready = !!plan?.Revision && !plan.Blocked;
+  const ready = !!plan?.Revision && !plan.Blocked && (!deleting || matchesRemoval(intent.targets, plan));
   const reset = () => {
     review(undefined);
     fail('');
     token.current = '';
   };
-  const submit = async () => {
-    if (busy) return;
+  const submit = async (confirmed = false) => {
+    if (pending.current || !data.Write) return;
+    const applying = confirmed && ready;
+    pending.current = true;
     try {
       wait(true);
       fail('');
       const result = unwrapData(
         await apiJsonPost(endpoint, {
           ...cmd,
-          Mode: ready ? 'apply' : 'preview',
-          Revision: ready ? plan?.Revision : '',
-          Request: ready ? token.current : '',
+          Mode: applying ? 'apply' : 'preview',
+          Revision: applying ? plan?.Revision : '',
+          Request: applying ? token.current : '',
         }),
       ) as Plan;
-      if (ready) {
+      if (applying) {
         if (!result.Committed) throw new Error('保存结果待核对，请刷新变更记录');
-        message.success('已保存并核对预计下发 · 变更 #' + result.ID);
+        if (deleting && !matchesRemoval(intent.targets, result)) throw new Error('请刷新变更核对，确认已删除的组号');
+        message.success((deleting ? '已删除 ' + result.Removal!.Groups.length + ' 个零下发组' : '已保存并核对预计下发') + ' · 变更 #' + result.ID);
         changed();
       } else {
+        if (deleting && !result.Blocked && !matchesRemoval(intent.targets, result)) throw new Error('组号已变化，请重新核对');
         token.current = requestID();
         review(result);
       }
     } catch (e: any) {
+      if (deleting) reset();
       fail(e.message || '核对失败，请重试');
     } finally {
+      pending.current = false;
       wait(false);
     }
   };
-  const empty = switching && (!pool || (action === 'batch' && !allocation?.Current));
-  const disabled = empty || ((maintenance || marking || rebind) && !note.trim()) || (ready && !data.Write);
+  // Preview on open. Only an explicit click on the reviewed, exact set can write.
+  useEffect(() => {
+    if (intent.action === 'deleteUnused' && data.Write) void submit();
+  }, [intent]);
+  const empty = switching && (!pool || (action === 'batch' && (!address || !allocation?.Current)));
+  const disabled = empty || ((maintenance || marking || rebind) && !note.trim()) || !data.Write;
   return (
     <Modal
       open
+      zIndex={1500}
       title={switching ? '更换入口' : titles[action]}
       width={520}
       onCancel={close}
@@ -300,21 +324,45 @@ function EntryConfirmation({
       keyboard={!busy}
       footer={
         <Space>
-          <Button disabled={busy} onClick={ready ? reset : close}>
-            {ready ? '返回修改' : '取消'}
+          <Button disabled={busy} onClick={ready && !deleting ? reset : close}>
+            {ready && !deleting ? '返回修改' : '取消'}
           </Button>
-          <Button type="primary" loading={busy} disabled={disabled} onClick={submit}>
-            {ready ? '确认' + titles[action] : '核对影响'}
+          <Button type="primary" danger={deleting && ready} loading={busy} disabled={disabled} onClick={() => void submit(ready)}>
+            {deleting ? (ready ? '确认删除 ' + plan!.Removal!.Groups.length + ' 组' : busy ? '核对中' : '重新核对') :
+              ready ? '确认' + titles[action] : '核对影响'}
           </Button>
         </Space>
       }
     >
       <div className="eo-form">
-        <div className="eo-caption">
-          {intent.event ? '事件 #' + intent.event + ' · ' : ''}分配 #{intent.group}
-          {allocation ? ' · ' + allocation.Host : ''}
-        </div>
-        {!ready && (
+        {deleting ? (
+          <div className="eo-form">
+            <div className="eo-caption">
+              {intent.targets?.length === 1 ? '删除分组' : '本次删除范围（含所有分页）'} · {intent.targets?.map(id => '#' + id).join('、')}
+            </div>
+            {plan?.Blocked && <Alert type="warning" showIcon message={plan.Blocked} />}
+            {!plan && busy && <span>正在核对全站下发和分组依赖…</span>}
+            {ready && plan?.Removal && (
+              <>
+                <Alert type="warning" showIcon message="全站有效下发为 0，删除后无法撤销"
+                  description={<>将一并解除 {nfmt(plan.Relationships)} 条分组关系和 {nfmt(plan.Removal.Links)} 条地址组成员绑定。
+                    {!!plan.Removal.Roots && <span>涉及 {plan.Removal.Roots} 个原始组，删除后不再接收新成员。</span>}
+                    {!!plan.Removal.Repair?.length && <span>同时取消 {plan.Removal.Repair.map(id => '#' + id).join('、')} 的待补发标记。</span>}
+                  </>} />
+                <div>保留其他分组、统一入口、节点、监控和解析。续费或解除限制后，按剩余分配和默认地址下发。</div>
+                <div className="eo-caption">
+                  {plan.Removal.Protected && '受保护的规则保持不变。'}同一监控配置不会自动重建已删组，修改监控后可重新发现。
+                </div>
+              </>
+            )}
+          </div>
+        ) : (
+          <div className="eo-caption">
+            {intent.event ? '事件 #' + intent.event + ' · ' : ''}分配 #{intent.group}
+            {allocation ? ' · ' + allocation.Host : ''}
+          </div>
+        )}
+        {!ready && !deleting && (
           <fieldset disabled={busy}>
             {switching && (
               <Segmented
@@ -331,12 +379,14 @@ function EntryConfirmation({
             )}
             {action === 'batch' && allocation && (
               <>
-                {allocation.Current ? (
-                  <p>当前地址组命中 {nfmt(allocation.Current)} 人，迁移后单独固定名单。新成员仍按原有规则分配。</p>
+                {!address ? (
+                  <Alert type="warning" message="此处涉及多个地址组。要单独迁移，请从具体地址组的下发入口打开。" />
+                ) : allocation.Current ? (
+                  <p>地址组 #{address} 命中 {nfmt(allocation.Current)} 人，迁移后单独固定名单。新成员仍按原有规则分配。</p>
                 ) : (
                   <Alert type="warning" message="当前地址组没有可单独迁移的有效成员。" />
                 )}
-                {allocation.Scope === 'business' && Object.keys(allocation.Roots).length > 1 && (
+                {!!address && allocation.Scope === 'business' && Object.keys(allocation.Roots).length > 1 && (
                   <label>
                     业务来源
                     <Select
@@ -464,7 +514,7 @@ function EntryConfirmation({
             )}
           </fieldset>
         )}
-        {plan && (
+        {plan && !deleting && (
           <div className="eo-impact">
             {plan.Blocked && <Alert type="warning" showIcon message={plan.Blocked} />}
             {ready && (
@@ -556,7 +606,12 @@ export function Checks({ items }: { items: Check[] | null }) {
           <div>
             {c.To || c.From} {c.Health && ' · ' + c.Health}
           </div>
-          {c.Expected > 0 ? (
+          {c.Removal ? (
+            <div className="eo-caption">
+              已删除 {c.Removal.Groups.length} 组 · {c.Removal.Groups.map(id => '#' + id).join('、')}
+              <div>解除 {nfmt(c.Relationships)} 条分组关系和 {nfmt(c.Removal.Links)} 条地址组成员绑定，全站有效下发不变。</div>
+            </div>
+          ) : c.Expected > 0 ? (
             <div className="eo-counts">
               <span>
                 预计一致 {c.Match}/{c.Expected}
@@ -604,6 +659,7 @@ export function AllocationDrawer({
     <Drawer
       open
       width="min(580px,100vw)"
+      zIndex={1300}
       title={'分配详情 #' + group}
       onClose={close}
       extra={<Button aria-label="刷新分配" type="text" icon={<ReloadOutlined />} onClick={reload} />}
@@ -633,14 +689,14 @@ export function AllocationDrawer({
             </Tag>
           </div>
           <div className="eo-caption">
-            {g.Scope === 'global' ? '全站分配' : '业务分配'} · {role(g.Role)} · {g.Name}
+            {g.Feedback ? '人工名单' : g.Scope === 'global' ? '全站分配' : '业务分配'} · {!g.Feedback && role(g.Role) + ' · '}{g.Name}
           </div>
           {g.HealthDetail && <div className="eo-caption">{g.HealthDetail}</div>}
           <div className="eo-numbers">
             {[
-              ['当前地址组', g.Current],
+              ...(address ? [['地址组 #' + address, g.Current]] : []),
               ['全站有效下发', g.Effective],
-              ['在册成员', g.Roster],
+              ['可见在册', g.Roster],
             ].map(([label, n]) => (
               <div key={label}>
                 {label}
@@ -648,12 +704,26 @@ export function AllocationDrawer({
               </div>
             ))}
           </div>
+          {g.Nodes?.map(x => (
+            <div className="eo-caption" key={x.Node}>节点 {x.Node} · {nfmt(x.Count)} 人按节点条件下发，未绑定地址组</div>
+          ))}
+          {!address && !g.Feedback && <p>当前查看全站分配。要只迁移某个地址组，请从该组的下发列表打开。</p>}
+          {g.Effective === 0 && (
+            <Alert type="info" message={allocationStatus(g)}
+              description={<>
+                {g.RemovalBlock && <div>暂不能删除 · {g.RemovalBlock}</div>}
+                {g.Fixed?.map(x => (
+                  <div key={x.Address}>可见在册中有 {nfmt(x.Count)} 人通过 {x.Name} #{x.Address} 的统一入口收到同一地址。</div>
+                ))}
+              </>} />
+          )}
+          {g.Protected && <p>另有受保护的归属。这里仅统计可见成员，整组操作仍会核查全部归属。</p>}
           {!!g.Hidden && (
             <p>
-              未下发 {nfmt(g.Hidden)} 人
+              未由本分配下发 {nfmt(g.Hidden)} 人
               {g.Inactive != null && (
                 <>
-                  ，其中订阅无效 {nfmt(g.Inactive)} 人，有效但未命中 {nfmt(g.Covered)} 人
+                  ，其中订阅无效 {nfmt(g.Inactive)} 人，有效但未命中本分配 {nfmt(g.Covered)} 人
                 </>
               )}
               。
@@ -661,7 +731,7 @@ export function AllocationDrawer({
           )}
           {!!g.Coverage?.length && (
             <details open={g.Effective === 0 || undefined}>
-              <summary>有效未命中的去向 · {nfmt(g.Covered)} 人</summary>
+              <summary>有效成员的其他去向 · {nfmt(g.Covered)} 人</summary>
               {g.Coverage.map((v) => (
                 <div className="eo-route-row" key={v.Reason + '/' + v.Destination}>
                   <div>
@@ -705,7 +775,8 @@ export function AllocationDrawer({
               }
             />
           )}
-          {!data.Write && <Alert type="info" message="当前环境仅提供分配核对" />}
+          {g.Feedback && !g.Maintained && <DispatchInvestigationPanel key={g.ID} allocation={g.ID} changed={changed} />}
+          {!data.Write && <Alert type="info" message={g.Feedback ? '当前未开放换址、维护和删除。' : '当前未开放换址、维护和删除。成员与策略沿用分组管理权限。'} />}
           {g.Ordinary && <Alert type="info" message="此分配使用独立的普通节点入口" />}
           <Space wrap>
             {g.Maintained ? (
@@ -723,7 +794,7 @@ export function AllocationDrawer({
               )
             ) : (
               <>
-                {!g.Ordinary && (
+                {!g.Ordinary && !g.Empty && (
                   <>
                     <Button
                       type="primary"
@@ -738,13 +809,20 @@ export function AllocationDrawer({
                     </Button>
                   </>
                 )}
-                <Button icon={<SettingOutlined />} onClick={() => open(!advanced)}>
-                  成员与策略
-                </Button>
+                {!g.Feedback && (!g.Empty || g.Scope === 'global' || g.Ordinary) && (
+                  <Button icon={<SettingOutlined />} onClick={() => open(!advanced)}>
+                    成员与策略
+                  </Button>
+                )}
+                {canRemoveAllocation(g) && (
+                  <Button danger disabled={!data.Write} onClick={() => show({ action: 'deleteUnused', group, targets: [group] })}>
+                    删除分组
+                  </Button>
+                )}
               </>
             )}
           </Space>
-          {advanced && !g.Maintained && <DispatchInvestigationPanel allocation={g.ID} changed={changed} />}
+          {advanced && !g.Feedback && !g.Maintained && <DispatchInvestigationPanel key={g.ID} allocation={g.ID} changed={changed} />}
           {g.Reason && <p>{g.Reason}</p>}
           {Object.keys(g.Roots).length > 0 && g.Scope === 'business' && (
             <details>
@@ -775,6 +853,36 @@ export function AllocationDrawer({
   );
 }
 
+export function allocationLabel(id: number, group?: Allocation) {
+  if (!id) return '';
+  return '#' + id + (group?.ID === id && group.Name ? ' · ' + group.Name : '');
+}
+
+export function allocationStatus(g: Allocation) {
+  if (g.Effective > 0) return '有下发';
+  if (g.Effective !== 0) return '下发数据待核对';
+  if (g.Fixed?.length) return '同址由统一入口下发';
+  if (g.Protected && !g.Roster) return '仍有受保护的归属';
+  if (!g.Roster) return '零下发';
+  if (!g.Covered) return '在册成员订阅均无效';
+  return '有效成员由其他配置处理或无可见节点';
+}
+export function allocationFilter(g: Allocation, filter: string) {
+  if (filter === 'live') return g.Effective > 0;
+  if (filter === 'zero') return g.Effective === 0;
+  return filter === 'all';
+}
+export function canRemoveAllocation(g: Allocation) {
+  return Number.isSafeInteger(g.ID) && g.ID > 0 && g.Effective === 0 && g.Removable === true && !g.RemovalBlock;
+}
+export function removalTargets(rows: Allocation[]) {
+  return [...new Set(rows.filter(canRemoveAllocation).map(g => g.ID))].sort((a, b) => a - b);
+}
+export function matchesRemoval(ids: number[] | undefined, plan: Plan) {
+  const result = plan.Removal?.Groups;
+  return plan.Action === 'deleteUnused' && !!ids?.length && plan.Group === ids[0] && Array.isArray(result) &&
+    result.length === ids.length && result.every((id, i) => id === ids[i]);
+}
 export function allocationReasons(g: Allocation, id: number) {
   if (!id) return [];
   const why: string[] = [];
@@ -793,20 +901,23 @@ export function IncidentPanel({
   open,
   initialHost,
   initialEvent,
+  startWithEvents = false,
   inspect,
   report,
 }: Common & {
   initialEvent: number;
+  startWithEvents?: boolean;
   open: (id: number) => void;
   initialHost: string;
   inspect: (v: Scope) => void;
   report: Report;
 }) {
   const [focused, focus] = useState(initialEvent);
+  const [range, setRange] = useState('all');
   const [cursors, pages] = useState<number[]>([0]);
   const [refresh, tick] = useState(0);
   const [eventQuery, queryEvents] = useState('');
-  const [section, view] = useState(initialEvent ? 'events' : initialHost ? 'groups' : 'issues');
+  const [section, view] = useState(startWithEvents || initialEvent ? 'events' : initialHost ? 'groups' : 'issues');
   const narrow = section === 'events' && !!(focused || eventQuery || cursors.length > 1);
   const lastCount = useRef<number>();
   const { data, loading, reload } = useBoard(
@@ -820,6 +931,19 @@ export function IncidentPanel({
   const [intent, show] = useState<Intent>(),
     [q, search] = useState(initialEvent ? '' : initialHost),
     [advanced, settings] = useState(false);
+  const [draft, setDraft] = useState<'clean'|'edited'|'saving'>('clean');
+  const closeSettings = () => {
+    if (draft === 'saving') return;
+    const close = () => { setDraft('clean'); settings(false); };
+    if (draft === 'clean') { close(); return; }
+    Modal.confirm({
+      title: '放弃未保存的自动处理设置？',
+      zIndex: 1750,
+      okText: '放弃修改',
+      cancelText: '继续编辑',
+      onOk: close,
+    });
+  };
   if (!data)
     return (
       <>
@@ -841,7 +965,15 @@ export function IncidentPanel({
   const find = q.trim().toLowerCase();
   const number = /^#[1-9]\d*$/.test(find) ? Number(find.slice(1)) : 0;
   const counts = number ? data.Origins?.[number] : undefined;
-  const allocations = data.Groups.filter((g) => matchesAllocation(g, find, number));
+  const allocations = data.Groups.filter((g) => allocationFilter(g, range) && matchesAllocation(g, find, number));
+  const targets = removalTargets(allocations);
+  const skipped = allocations.filter(g => g.Effective === 0 && !canRemoveAllocation(g)).length;
+  const remove = (ids: number[]) => show({ action: 'deleteUnused', group: ids[0], targets: ids });
+  const showRange = (filter: string) => {
+    search('');
+    setRange(filter);
+    view('groups');
+  };
   const events = focused ? data.Events.filter((x) => x.ID === focused) : data.Events;
   const runSearch = (v: string) => {
     const term = v.trim();
@@ -853,6 +985,7 @@ export function IncidentPanel({
     queryEvents(term);
   };
   const queue = [...data.Issues];
+  const byGroup = new Map(data.Groups.map((g) => [g.ID, g]));
   // Site allocation totals and this address group can overlap.
   if (report.Hidden)
     queue.unshift({ Group: 0, Event: 0, Host: '当前地址组', Reason: '没有可见节点', Count: report.Hidden });
@@ -866,6 +999,7 @@ export function IncidentPanel({
           value={section}
           onChange={(v) => {
             view(String(v));
+            setRange('all');
             queryEvents('');
             pages([0]);
             focus(0);
@@ -898,9 +1032,7 @@ export function IncidentPanel({
           <span>
             临时入口 <b>{nfmt(data.Temporary)}</b> 人
           </span>
-          <span>
-            零下发 <b>{nfmt(data.Zero)}</b> 组
-          </span>
+          <button type="button" className="ar-link" onClick={() => showRange('zero')}>零下发 {nfmt(data.Zero)} 组</button>
           {!!report.Unknown && (
             <button type="button" className="ar-link" onClick={() => inspect({ filter: '监控不全' })}>
               本地址组健康未知 {nfmt(report.Unknown)} 人
@@ -925,6 +1057,13 @@ export function IncidentPanel({
         </div>
       )}
       {!focused && section === 'groups' && (
+        <Space wrap>
+        <Select value={range} aria-label="按下发状态筛选" style={{ minWidth: 148 }} onChange={setRange}
+          options={[
+            { value: 'all', label: '全部分配 ' + data.Groups.length },
+            { value: 'live', label: '有下发 ' + (data.Groups.length - data.Zero) },
+            { value: 'zero', label: '零下发 ' + data.Zero },
+          ]} />
         <Input
           allowClear
           className="eo-search"
@@ -934,6 +1073,15 @@ export function IncidentPanel({
           value={q}
           onChange={(e) => search(e.target.value)}
         />
+        {range === 'zero' && targets.length > 0 && (
+          <Button danger disabled={!data.Write || targets.length > 200} onClick={() => remove(targets)}>
+            删除零下发组（{nfmt(targets.length)}）
+          </Button>
+        )}
+        {range === 'zero' && !data.Write && targets.length > 0 && <span className="eo-caption">当前未开放入口操作，无法删除分组。</span>}
+        {range === 'zero' && targets.length > 200 && <span className="eo-caption">每次最多 200 组，请先搜索缩小范围。</span>}
+        {range === 'zero' && skipped > 0 && <span className="eo-caption">已排除 {skipped} 个暂不能删除的组</span>}
+        </Space>
       )}
       {!focused && section === 'events' && (
         <Input.Search
@@ -959,12 +1107,20 @@ export function IncidentPanel({
       {section === 'issues' && (
         <Table<Issue>
           size="small"
-          rowKey={(v) => v.Group + '-' + v.Reason}
+          rowKey={(v) => v.Group + '-' + v.Event + '-' + v.Reason}
           dataSource={queue}
           pagination={{ hideOnSinglePage: true, pageSize: 12 }}
           locale={{ emptyText: '当前没有待处理事项' }}
           columns={[
-            { title: '入口', render: (_, v) => <span className="eo-host">{v.Host}</span> },
+            {
+              title: '入口',
+              render: (_, v) => (
+                <>
+                  <span className="eo-host">{v.Host}</span>
+                  {!!v.Group && <div className="eo-caption">{allocationLabel(v.Group, byGroup.get(v.Group))}</div>}
+                </>
+              ),
+            },
             { title: '待办', render: (_, v) => <span className="eo-warning">{v.Reason}</span> },
             { title: '涉及人数', align: 'right', dataIndex: 'Count', width: 92 },
             {
@@ -1077,7 +1233,9 @@ export function IncidentPanel({
         <Table<Allocation>
           rowKey="ID"
           size="small"
+          key={range + '/' + find}
           dataSource={allocations}
+          locale={{ emptyText: find || range !== 'all' ? '没有符合当前筛选条件的分配' : '暂无分配' }}
           pagination={{ hideOnSinglePage: true, pageSize: 12 }}
           columns={[
             {
@@ -1085,12 +1243,20 @@ export function IncidentPanel({
               render: (_, v) => (
                 <>
                   <button className="ar-link eo-host" onClick={() => open(v.ID)}>
-                    {v.Host} · #{v.ID}
+                    {v.Host} · {allocationLabel(v.ID, v)}
                   </button>
                   {!!v.Temporary && <div className="eo-caption">临时切换 · 常用 {v.Usual}</div>}
-                  {!v.Effective && (
+                  {!!v.Nodes?.length && (
                     <div className="eo-caption">
-                      零下发 · 订阅无效 {v.Inactive} 人 · 有效未命中 {v.Covered} 人
+                      {v.Nodes.length === 1
+                        ? '节点 ' + v.Nodes[0].Node + ' · ' + nfmt(v.Nodes[0].Count) + ' 人'
+                        : v.Nodes.length + ' 个未绑定地址组的节点'}
+                    </div>
+                  )}
+                  {v.Effective === 0 && (
+                    <div className="eo-caption">
+                      {allocationStatus(v)}
+                      {v.RemovalBlock && <div>暂不能删除 · {v.RemovalBlock}</div>}
                     </div>
                   )}
                   {number > 0 && <div className="eo-caption">{allocationReasons(v, number).join(' · ')}</div>}
@@ -1101,20 +1267,24 @@ export function IncidentPanel({
               ),
             },
             { title: '当前地址组', responsive: ['md'], align: 'right', dataIndex: 'Current' },
-            { title: '全站有效', responsive: ['md'], align: 'right', dataIndex: 'Effective' },
-            { title: '在册', responsive: ['md'], align: 'right', dataIndex: 'Roster' },
+            { title: '全站下发', responsive: ['md'], align: 'right', dataIndex: 'Effective' },
+            { title: '可见在册', responsive: ['md'], align: 'right', dataIndex: 'Roster' },
             {
-              title: '状态',
-              width: 84,
+              title: '状态 / 操作',
+              width: 96,
               render: (_, v) =>
-                v.Maintained ? '维护中' : v.Dormant ? '长期未用' : v.Health === '已删除' ? '监控已删除' : v.Health,
+                canRemoveAllocation(v) ? (
+                  <Button type="link" size="small" danger disabled={!data.Write} aria-label={'删除分组 #' + v.ID}
+                    onClick={() => remove([v.ID])}>删除</Button>
+                ) : v.Maintained ? '维护中' : v.Dormant ? '长期未用' : v.Health === '已删除' ? '监控已删除' : v.Health,
             },
           ]}
         />
       )}
       {advanced && (
-        <Drawer open width="min(1100px,100vw)" title="自动处理与历史" onClose={() => settings(false)}>
-          <DispatchInvestigationPanel />
+        <Drawer open zIndex={1300} width="min(1100px,100vw)" title="自动处理与历史" onClose={closeSettings}
+          closable={draft !== 'saving'} maskClosable={draft !== 'saving'} keyboard={draft !== 'saving'}>
+          <DispatchInvestigationPanel onDraft={setDraft} />
         </Drawer>
       )}
       {intent && (

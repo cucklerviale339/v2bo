@@ -12,8 +12,9 @@ import (
 )
 
 type InvestigationAction struct {
-	ID       int64 `json:"id"`
-	Revision int64 `json:"revision"`
+	ID              int64  `json:"id"`
+	Revision        int64  `json:"revision"`
+	FeedbackPreview string `json:"feedback_preview,omitempty"`
 }
 
 var ErrInvestigationBusy = errors.New("其他入口任务正在处理，请稍后重试")
@@ -140,8 +141,20 @@ func (s *DBService) ConfirmInvestigation(ctx context.Context, v InvestigationAct
 	if g.OrdinaryEntry != nil {
 		return splitEditInvalid("普通节点入口单独监控，原入口探针不能确认该分组")
 	}
-	if g.ManualOnly || g.Policy == "fixed" || investigationSingleManual(g) {
+	if !investigationCanProcess(g) {
 		return splitEditInvalid("此分组仅允许人工编辑")
+	}
+	if editableFeedbackRoster(g) {
+		if _, reason, e := feedbackMonitor(ctx, tx, g); e != nil {
+			return e
+		} else if reason != "" {
+			return splitEditInvalid(reason)
+		}
+		if ids, e := feedbackRecipients(ctx, tx, g); e != nil {
+			return e
+		} else if len(ids) == 0 {
+			return splitEditInvalid("没有有效下发的反馈成员")
+		}
 	}
 	inScope, err := investigationGroupInScope(ctx, tx, settings.Scope, g.RootID)
 	if g.RouteScope == "global" {
@@ -197,5 +210,5 @@ func (s *DBService) TriggerInvestigation(ctx context.Context, v InvestigationAct
 	if err := s.ensureInvestigation(ctx); err != nil {
 		return err
 	}
-	return s.processInvestigationAction(ctx, v.ID, v.Revision, true)
+	return s.processInvestigationRequest(ctx, v, true)
 }

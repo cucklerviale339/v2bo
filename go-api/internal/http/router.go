@@ -3762,6 +3762,7 @@ func handleAdminUserFetch(w http.ResponseWriter, r *http.Request, sessionService
 }
 
 func handleAdminUserLookup(w http.ResponseWriter, r *http.Request, sessionService session.Service, adminService admin.Service) bool {
+	w.Header().Set("Cache-Control", "private, no-store")
 	if _, ok := authenticateRequest(w, r, sessionService, true); !ok {
 		return true
 	}
@@ -3792,9 +3793,10 @@ func handleAdminUserLookup(w http.ResponseWriter, r *http.Request, sessionServic
 	}
 
 	result, err := adminService.LookupUsers(r.Context(), admin.UserLookupRequest{
-		Keyword: strings.TrimSpace(inputs["keyword"]),
-		IDs:     ids,
-		Limit:   limit,
+		EntryOnly: inputs["scope"] == "entry",
+		Keyword:   strings.TrimSpace(inputs["keyword"]),
+		IDs:       ids,
+		Limit:     limit,
 	})
 	if err != nil {
 		return handleAdminError(w, err)

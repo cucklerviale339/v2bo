@@ -11,14 +11,15 @@ import (
 )
 
 type InvestigationRelease struct {
+	EntryOnly     bool     `json:"entry_only,omitempty"`
 	ID            int64    `json:"id"`
 	Revision      int64    `json:"revision"`
 	UserIDs       []string `json:"user_ids"`
 	EffectiveOnly bool     `json:"effective_only,omitempty"`
 }
 
-// Releasing global ownership restores the existing business selectors. It
-// never creates new rules or changes unrelated users' node permissions.
+// Only a non-feedback global override can uncover an existing business
+// assignment. Feedback release never reconstructs a previous destination.
 func (s *DBService) ReleaseInvestigation(ctx context.Context, v InvestigationRelease) error {
 	if v.ID < 1 || v.Revision < 1 || len(v.UserIDs) == 0 || len(v.UserIDs) > 20000 {
 		return splitEditInvalid("请选择要退出全站管理的成员")
@@ -67,9 +68,20 @@ func (s *DBService) ReleaseInvestigation(ctx context.Context, v InvestigationRel
 	if err = lockInvestigationAddresses(ctx, tx); err != nil {
 		return err
 	}
+	if v.EntryOnly {
+		excluded, e := usersvc.AddressExclusions(ctx, tx)
+		if e != nil {
+			return e
+		}
+		for _, id := range ids {
+			if excluded(id) {
+				return splitEditInvalid("可编辑名单已变化，请重新核对退出范围")
+			}
+		}
+	}
 	if v.EffectiveOnly {
 		asOf, _ := addressClock()
-		_, active, e := usersvc.InvestigationSubscriptionCounts(ctx, tx, asOf)
+		_, active, e := usersvc.InvestigationRosterCounts(ctx, tx, asOf, ids)
 		if e != nil {
 			return e
 		}
@@ -81,22 +93,47 @@ func (s *DBService) ReleaseInvestigation(ctx context.Context, v InvestigationRel
 	}
 	raw, _ := json.Marshal(ids)
 	now := time.Now().Unix()
-	if _, err = tx.ExecContext(ctx, `DELETE FROM v2_dispatch_global_member WHERE group_id=$1 AND user_id IN(SELECT value::bigint FROM jsonb_array_elements_text($2::jsonb))`, g.ID, string(raw)); err != nil {
+	feedback := editableFeedbackRoster(g)
+	reason := "人工退出全站管理，恢复原业务规则及有效业务归属"
+	if feedback {
+		if err = detachFeedbackUsers(ctx, tx, g.ID, ids); err != nil {
+			return err
+		}
+		reason = "移出手动反馈，按现行直发规则或节点默认地址下发，不恢复原业务分组"
+	}
+	if err = removeGlobalMembers(ctx, tx, g.ID, ids); err != nil {
 		return err
 	}
-	if _, err = tx.ExecContext(ctx, `UPDATE v2_dispatch_investigation_group SET normal_since=0,normal_checkpoints='{}',epoch_at=$2,ready_at=0,generation=generation+1,revision=revision+1 WHERE id=$1`, g.ID, now); err != nil {
-		return err
+	if feedback {
+		if _, err = tx.ExecContext(ctx, `UPDATE v2_dispatch_investigation_group SET revision=revision+1 WHERE id=$1`, g.ID); err != nil {
+			return err
+		}
+	} else {
+		if _, err = tx.ExecContext(ctx, `UPDATE v2_dispatch_investigation_group SET normal_since=0,normal_checkpoints='{}',epoch_at=$2,ready_at=0,generation=generation+1,revision=revision+1 WHERE id=$1`, g.ID, now); err != nil {
+			return err
+		}
+		if err = resetReleasedInvestigationBusinessGroups(ctx, tx, string(raw), now); err != nil {
+			return err
+		}
 	}
-	if err = resetReleasedInvestigationBusinessGroups(ctx, tx, string(raw), now); err != nil {
-		return err
-	}
-	if err = investigationAudit(ctx, tx, g.RootID, g.ID, "global_released", 0, map[string]any{"user_ids": ids, "host": g.Host, "reason": "人工退出全站管理，恢复原业务规则及有效业务归属"}); err != nil {
+	if err = investigationAudit(ctx, tx, g.RootID, g.ID, "global_released", 0, map[string]any{"user_ids": ids, "host": g.Host, "reason": reason}); err != nil {
 		return err
 	}
 	if err = tx.Commit(); err == nil {
 		s.invalidateDispatchCatalog()
 	}
 	return err
+}
+
+func removeGlobalMembers(ctx context.Context, tx *sql.Tx, group int64, ids []int64) error {
+	result, err := tx.ExecContext(ctx, `DELETE FROM v2_dispatch_global_member WHERE group_id=$1 AND user_id=ANY($2::bigint[])`, group, ids)
+	if err != nil {
+		return err
+	}
+	if n, e := result.RowsAffected(); e != nil || n != int64(len(ids)) {
+		return splitEditInvalid("待移出名单已变化，请刷新后重试")
+	}
+	return nil
 }
 
 func resetReleasedInvestigationBusinessGroups(ctx context.Context, tx *sql.Tx, userIDs string, now int64) error {

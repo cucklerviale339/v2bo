@@ -124,13 +124,14 @@ func TestDispatchCatalogDoesNotFilterAccountEligibilityOrNodePermissions(t *test
 	mock.ExpectQuery(`SELECT enabled FROM v2_entry_routing`).WillReturnRows(sqlmock.NewRows([]string{"enabled"}).AddRow(false))
 	mock.ExpectQuery(`SELECT r.id, r.group_id`).WillReturnRows(sqlmock.NewRows([]string{"id", "group_id", "host", "ids", "ranges", "extra", "position"}))
 	mock.ExpectQuery(`SELECT b.server_type`).WillReturnRows(sqlmock.NewRows([]string{"type", "id", "group_id", "fixed_host"}))
+	mock.ExpectQuery(`FROM v2_entry_migrations m LEFT JOIN v2_entry_branch`).WithArgs(EntryPathMigration).WillReturnRows(sqlmock.NewRows([]string{"selector", "slot", "definition", "source_id"}))
 	mock.ExpectQuery(`SELECT id, match_user_ids`).WillReturnRows(sqlmock.NewRows([]string{"id", "ids", "ranges", "host", "extra", "position"}))
 	for _, table := range serverFetchTables {
 		mock.ExpectQuery(fmt.Sprintf(`SELECT id, host, COALESCE\(group_id, ''\), (FALSE|independent_entry) FROM %s WHERE "show" = 1 ORDER BY id ASC`, regexp.QuoteMeta(table.table))).WillReturnRows(sqlmock.NewRows([]string{"id", "host", "group_id", "independent"}).AddRow(int64(1), "shared.example", "[1]", false))
 	}
 	// Only existing accounts may receive investigation overrides. The original
 	// configured range still includes every positive ID without eligibility checks.
-	mock.ExpectQuery(`SELECT g.id,m.origin_host.*JOIN v2_user u ON u.id=m.user_id.*JOIN v2_user u ON u.id=w.user_id`).WithoutArgs().WillReturnRows(sqlmock.NewRows([]string{"id", "origin_host", "host", "ordinary_address_group_id", "ordinary_host", "ids"}))
+	mock.ExpectQuery(`SELECT g.id,m.origin_host.*JOIN v2_user u ON u.id=m.user_id.*JOIN v2_user u ON u.id=w.user_id`).WithoutArgs().WillReturnRows(sqlmock.NewRows([]string{"id", "origin_host", "host", "ordinary_address_group_id", "ordinary_host", "ids", "source_id"}))
 	entries, err := s.DispatchEntries(context.Background())
 	if err != nil {
 		t.Fatal(err)

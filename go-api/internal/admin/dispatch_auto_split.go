@@ -11,6 +11,7 @@ import (
 	"time"
 
 	usersvc "forest/go-api/internal/user"
+	"github.com/jackc/pgx/v5/pgconn"
 )
 
 type DispatchAutoSplitSettings struct {
@@ -160,6 +161,7 @@ func (s *DBService) SaveDispatchAutoSplit(ctx context.Context, v DispatchAutoSpl
 }
 
 type dispatchSplitCandidate struct {
+	RequireGlobal                                                      bool
 	ID, Version, ProbeID, RunID, Sequence, Interval, Timeout, Reported int64
 	Host, Error                                                        string
 	Success                                                            bool
@@ -364,8 +366,14 @@ func (s *DBService) processDispatchAutoSplit(ctx context.Context, c dispatchSpli
 	if _, err = tx.ExecContext(ctx, `SET LOCAL lock_timeout='500ms'; SET LOCAL statement_timeout='3s'`); err != nil {
 		return false, err
 	}
-	var locked bool
-	if err = tx.QueryRowContext(ctx, `SELECT pg_try_advisory_xact_lock(7642309023)`).Scan(&locked); err != nil || !locked {
+	// A sibling with only one recipient can take the lock and then exit
+	// without splitting. Queue briefly behind it, using the existing 500 ms
+	// bound. Read current evidence and quotas only after acquiring the lock.
+	if _, err = tx.ExecContext(ctx, `SELECT pg_advisory_xact_lock(7642309023)`); err != nil {
+		var pg *pgconn.PgError
+		if ctx.Err() == nil && errors.As(err, &pg) && pg.Code == "55P03" {
+			return false, nil // Leave a busy writer alone and retry on the next cycle.
+		}
 		return false, err
 	}
 	if routed, err := routeLifecycleActive(ctx, tx); err != nil || routed {
@@ -596,18 +604,22 @@ func (s *DBService) dispatchSplitPoolLimit(ctx context.Context, tx *sql.Tx, refs
 	if err := tx.QueryRowContext(ctx, `SELECT check_port FROM v2_dispatch_monitor WHERE id=$1`, c.ID).Scan(&port); err != nil {
 		return nil, err
 	}
-	return s.dispatchPoolLimitAtPort(ctx, tx, refs, port, lock, selected, limit)
+	return s.dispatchPoolLimitForScope(ctx, tx, refs, port, lock, selected, limit, c.RequireGlobal)
 }
 
 // A zero port is reserved for stage promotion/correction. Fault splitting and
 // failover enter through dispatchSplitPoolLimit and always pass a concrete port.
 func (s *DBService) dispatchPoolLimitAtPort(ctx context.Context, tx *sql.Tx, refs map[string][]string, port int64, lock bool, selected []DispatchPoolSave, limit int) ([]DispatchPoolSave, error) {
+	return s.dispatchPoolLimitForScope(ctx, tx, refs, port, lock, selected, limit, false)
+}
+
+func (s *DBService) dispatchPoolLimitForScope(ctx context.Context, tx *sql.Tx, refs map[string][]string, port int64, lock bool, selected []DispatchPoolSave, limit int, global bool) ([]DispatchPoolSave, error) {
 	items := selected
 	if !lock {
 		// Honor operator priority, then prefer an unused entrance over recycling
 		// one that was recently exposed to another group. Old monitors are a
 		// preference, never a permanent reservation of an otherwise healthy IP.
-		rows, err := tx.QueryContext(ctx, `SELECT t.id,t.host,t.port,t.check_interval_sec,t.tcp_timeout_ms FROM v2_dispatch_check_target t WHERE t.kind='pool' AND t.enabled AND ($1::bigint=0 OR t.port=$1) ORDER BY t.sort,EXISTS(SELECT 1 FROM v2_dispatch_monitor m WHERE m.host=t.host),t.id`, port)
+		rows, err := tx.QueryContext(ctx, `SELECT t.id,t.host,t.port,t.check_interval_sec,t.tcp_timeout_ms FROM v2_dispatch_check_target t WHERE t.kind='pool' AND t.enabled AND ($1::bigint=0 OR t.port=$1) AND (NOT $2::bool OR t.global_compatible) ORDER BY t.sort,EXISTS(SELECT 1 FROM v2_dispatch_monitor m WHERE m.host=t.host),t.id`, port, global)
 		if err != nil {
 			return nil, err
 		}
@@ -639,7 +651,7 @@ func (s *DBService) dispatchPoolLimitAtPort(ctx context.Context, tx *sql.Tx, ref
 			var enabled bool
 			var ip string
 			selectedPort := item.Port
-			err := tx.QueryRowContext(ctx, `SELECT host,port,enabled,check_interval_sec,tcp_timeout_ms FROM v2_dispatch_check_target WHERE id=$1 AND kind='pool' FOR UPDATE`, item.ID).Scan(&ip, &item.Port, &enabled, &item.CheckIntervalSec, &item.TCPTimeoutMS)
+			err := tx.QueryRowContext(ctx, `SELECT host,port,enabled,check_interval_sec,tcp_timeout_ms FROM v2_dispatch_check_target WHERE id=$1 AND kind='pool' AND (NOT $2::bool OR global_compatible) FOR UPDATE`, item.ID, global).Scan(&ip, &item.Port, &enabled, &item.CheckIntervalSec, &item.TCPTimeoutMS)
 			if errors.Is(err, sql.ErrNoRows) {
 				continue
 			}

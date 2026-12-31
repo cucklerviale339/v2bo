@@ -3,7 +3,6 @@ package admin
 import (
 	"context"
 	"database/sql"
-	"encoding/json"
 	"fmt"
 	"reflect"
 	"time"
@@ -31,10 +30,10 @@ func (s *DBService) admitInvestigationMembers(ctx context.Context) error {
 	cursor := s.investigationAdmissionCursor
 	s.dispatchAutoSplitMu.Unlock()
 	rows, err := tx.QueryContext(ctx, `
-SELECT g.id,g.root_id,g.legacy_root_id,g.host,g.monitor_id,g.active,g.roster_frozen,g.route_scope,g.lifecycle_role,g.policy,o.origin_host
+SELECT g.id,g.root_id,g.legacy_root_id,g.host,g.monitor_id,g.active,g.roster_frozen,g.route_scope,g.lifecycle_role,g.policy,o.origin_host,COALESCE(o.source_id,0)
 FROM v2_dispatch_investigation_group g
 JOIN v2_dispatch_monitor m ON m.id=g.monitor_id AND m.enabled AND NOT m.deleted
-JOIN LATERAL (SELECT origin_host FROM v2_dispatch_investigation_member WHERE root_id=g.id ORDER BY user_id LIMIT 1) o ON true
+JOIN LATERAL (SELECT origin_host,source_id FROM v2_dispatch_investigation_member WHERE root_id=g.id ORDER BY user_id LIMIT 1) o ON true
 WHERE g.id=g.root_id AND g.route_scope='business' AND NOT g.manual_only AND g.policy='smart' AND NOT EXISTS(SELECT 1 FROM v2_entry_maintenance h WHERE h.group_id=g.id)
 ORDER BY (g.id <= $1),g.id LIMIT $2`, cursor, investigationAdmissionBatchSize)
 	if err != nil {
@@ -43,11 +42,12 @@ ORDER BY (g.id <= $1),g.id LIMIT $2`, cursor, investigationAdmissionBatchSize)
 	type admissionRoot struct {
 		InvestigationGroup
 		origin string
+		source int64
 	}
 	var roots []admissionRoot
 	for rows.Next() {
 		var root admissionRoot
-		err = rows.Scan(&root.ID, &root.RootID, &root.LegacyRootID, &root.Host, &root.MonitorID, &root.Active, &root.RosterFrozen, &root.RouteScope, &root.LifecycleRole, &root.Policy, &root.origin)
+		err = rows.Scan(&root.ID, &root.RootID, &root.LegacyRootID, &root.Host, &root.MonitorID, &root.Active, &root.RosterFrozen, &root.RouteScope, &root.LifecycleRole, &root.Policy, &root.origin, &root.source)
 		if err != nil {
 			rows.Close()
 			return err
@@ -81,6 +81,10 @@ ORDER BY (g.id <= $1),g.id LIMIT $2`, cursor, investigationAdmissionBatchSize)
 		root, origin := candidate.InvestigationGroup, candidate.origin
 		cursor = root.ID
 		entry, ok := byHost[origin]
+		if !ok {
+			continue
+		}
+		entry, ok = entry.ForMemberSource(candidate.source)
 		if !ok {
 			continue
 		}
@@ -193,11 +197,7 @@ ORDER BY (g.id <= $1),g.id LIMIT $2`, cursor, investigationAdmissionBatchSize)
 					return e
 				}
 			}
-			raw, _ := json.Marshal(incoming)
-			if _, e := tx.ExecContext(ctx, `INSERT INTO v2_dispatch_investigation_member(root_id,origin_host,user_id,group_id) SELECT $1,$2,value::bigint,$3 FROM jsonb_array_elements_text($4::jsonb)`, root.ID, origin, target.ID, string(raw)); e != nil {
-				return e
-			}
-			if e := bindAdmittedMembers(ctx, tx, root.ID, origin, incoming); e != nil {
+			if e := enrolBusinessMembers(ctx, tx, root.ID, target.ID, origin, incoming); e != nil {
 				return e
 			}
 			if e := checkDispatchCapacity(ctx, tx); e != nil {

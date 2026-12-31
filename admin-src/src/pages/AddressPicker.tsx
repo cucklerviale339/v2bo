@@ -36,14 +36,19 @@ export function UserEmailSelect({
   onChange,
   id,
   selectionOnly = false,
+  entryOnly = false,
 }: {
   value?: any;
   onChange?: (value: string[]) => void;
   id?: string;
   selectionOnly?: boolean;
+  entryOnly?: boolean;
 }) {
   const selectedIDs = splitList(value);
   const selectedKey = selectedIDs.join(',');
+  const large = entryOnly && selectedIDs.length > 40;
+  const lookup = (params: Record<string, unknown>, signal: AbortSignal) =>
+    apiGet('/user/lookup', entryOnly ? { ...params, scope: 'entry' } : params, { signal, cache: 'no-store' });
   const [options, setOptions] = useState<UserLookupOption[]>([]);
   const [searchResultIDs, setSearchResultIDs] = useState<string[]>([]);
   const [searching, setSearching] = useState(false);
@@ -52,18 +57,22 @@ export function UserEmailSelect({
   const [pickerOpen, setPickerOpen] = useState(false);
   const searchTimer = useRef<ReturnType<typeof window.setTimeout> | null>(null);
   const searchSequence = useRef(0);
+  const request = useRef<AbortController>();
   const hydratedIDs = useRef(new Set<string>());
 
   useEffect(() => {
     if (!selectedKey) return;
     let active = true;
     // The lookup API accepts at most 100 IDs; keep large fixed rosters within that limit.
-    const missing = selectedIDs.filter((item) => !hydratedIDs.current.has(item));
+    // A 20,000-member edit must not issue 200 lookups just to open.
+    // Full IDs remain in form state. Search resolves the remaining labels.
+    const controller = new AbortController();
+    const missing = (large ? selectedIDs.slice(0, 8) : selectedIDs).filter((item) => !hydratedIDs.current.has(item));
     void (async () => {
       for (let start = 0; active && start < missing.length; start += 100) {
         const batch = missing.slice(start, start + 100);
         try {
-          const res = await apiGet('/user/lookup', { ids: batch.join(',') });
+          const res = await lookup({ ids: batch.join(',') }, controller.signal);
           if (!active) return;
           batch.forEach((item) => hydratedIDs.current.add(item));
           setOptions((current) => mergeUserLookupOptions(current, res?.data));
@@ -74,12 +83,15 @@ export function UserEmailSelect({
     })();
     return () => {
       active = false;
+      controller.abort();
     };
-  }, [selectedKey]);
+  }, [selectedKey, entryOnly]);
 
   useEffect(
     () => () => {
       if (searchTimer.current !== null) window.clearTimeout(searchTimer.current);
+      searchSequence.current++;
+      request.current?.abort();
     },
     [],
   );
@@ -96,6 +108,7 @@ export function UserEmailSelect({
 
   const search = (raw: string) => {
     if (searchTimer.current !== null) window.clearTimeout(searchTimer.current);
+    request.current?.abort();
     const keyword = raw.trim();
     const sequence = ++searchSequence.current;
     setSearchFailed(false);
@@ -111,7 +124,9 @@ export function UserEmailSelect({
       setSearching(true);
       try {
         const params = /^[1-9]\d*$/.test(keyword) ? { ids: keyword } : { keyword, limit: 20 };
-        const res = await apiGet('/user/lookup', params);
+        const ctrl = new AbortController();
+        request.current = ctrl;
+        const res = await lookup(params, ctrl.signal);
         if (sequence !== searchSequence.current) return;
         const resultOptions = mergeUserLookupOptions([], res?.data);
         setOptions((current) => mergeUserLookupOptions(current, res?.data));
@@ -132,9 +147,9 @@ export function UserEmailSelect({
       allowClear
       showSearch
       filterOption={
-        selectionOnly
+        selectionOnly || large
           ? (_, option) =>
-              !!option && searchResultIDs.includes(option.value) && !selectedIDs.includes(option.value)
+              !!option && searchResultIDs.includes(option.value) && (large || !selectedIDs.includes(option.value))
           : false
       }
       open={selectionOnly ? pickerOpen : undefined}
@@ -144,8 +159,9 @@ export function UserEmailSelect({
       value={selectedIDs}
       options={selectOptions}
       loading={searching}
-      maxTagCount={selectionOnly ? undefined : 'responsive'}
-      placeholder="输入邮箱搜索，或输入用户ID"
+      maxTagCount={large ? 8 : selectionOnly ? undefined : 'responsive'}
+      maxTagPlaceholder={(omitted) => '另 ' + omitted.length + ' 人'}
+      placeholder="输入邮箱搜索，或输入用户 ID"
       onSearch={search}
       onChange={(values) => {
         const items = splitList(values);
@@ -172,7 +188,7 @@ export function UserEmailSelect({
         ) : searchFailed ? (
           '检索失败'
         ) : searchAttempted ? (
-          '未找到用户'
+          entryOnly ? '未找到可选成员' : '未找到用户'
         ) : (
           '输入邮箱或用户ID'
         )

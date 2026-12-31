@@ -290,6 +290,64 @@ func TestPostgresDispatchAutoSplitAtomicityAndStableFamily(t *testing.T) {
 	}
 }
 
+func TestPostgresDispatchAutoSplitShortWriterDoesNotLoseCandidate(t *testing.T) {
+	f := newSplitIntegration(t)
+	f.pool("192.0.2.101", "192.0.2.102")
+	f.enable()
+	c := f.timeout("range.example")
+	holder, err := f.db.BeginTx(f.ctx, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer holder.Rollback()
+	if _, err = holder.ExecContext(f.ctx, `SELECT pg_advisory_xact_lock(7642309023)`); err != nil {
+		t.Fatal(err)
+	}
+	// A sustained writer should postpone the work without recording a
+	// failure, allocating an IP or consuming a family slot.
+	if f.process(c) || f.successes() != 0 {
+		t.Fatal("contended split committed")
+	}
+	type outcome struct {
+		changed bool
+		err     error
+	}
+	done := make(chan outcome, 1)
+	go func() {
+		changed, e := f.s.processDispatchAutoSplit(f.ctx, c)
+		done <- outcome{changed, e}
+	}()
+	// Release as soon as the waiting transaction actually queues. Do not
+	// rely on how fast the goroutine starts or which thread wins a race.
+	deadline := time.Now().Add(3 * time.Second)
+	for {
+		var waiting bool
+		if err = holder.QueryRowContext(f.ctx, `SELECT EXISTS(
+ SELECT FROM pg_locks WHERE locktype='advisory' AND NOT granted AND pg_backend_pid()=ANY(pg_blocking_pids(pid)))`).Scan(&waiting); err != nil {
+			t.Fatal(err)
+		}
+		if waiting {
+			break
+		}
+		select {
+		case v := <-done:
+			t.Fatalf("candidate ended before short writer released: %+v", v)
+		default:
+		}
+		if time.Now().After(deadline) {
+			t.Fatal("writer did not queue")
+		}
+		time.Sleep(5 * time.Millisecond)
+	}
+	if err = holder.Rollback(); err != nil {
+		t.Fatal(err)
+	}
+	v := <-done
+	if v.err != nil || !v.changed || f.successes() != 1 {
+		t.Fatalf("short writer lost eligible candidate: %+v", v)
+	}
+}
+
 func TestPostgresDispatchAutoSplitShortageAndGlobalQuota(t *testing.T) {
 	f := newSplitIntegration(t)
 	f.enable()

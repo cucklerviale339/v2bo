@@ -19,6 +19,7 @@ type addressTrace struct {
 	client      *routeClientHint
 	routes      map[string]RouteDecision
 	replacement bool
+	private     bool
 	forest      bool
 	groups      []ClientEntryGroup
 	nodes       map[string]AddressEvidence
@@ -42,6 +43,7 @@ func (t *addressTrace) reset(s *DBService, userID int64) {
 	t.selectedAt = 0
 	t.client = nil
 	t.replacement = false
+	t.private = false
 	t.owner, t.account = s, userID
 }
 
@@ -54,6 +56,9 @@ func WithForestTrace(ctx context.Context) context.Context {
 }
 func traceSelection(ctx context.Context, s *nodeAddressSelector, account serverFetchUser, item map[string]any, inside bool, extra *nodeAddressRule, keep bool) {
 	trace, _ := ctx.Value(addressTraceKey{}).(*addressTrace)
+	if trace != nil && inside {
+		trace.private = true
+	}
 	if trace == nil || inside || s == nil {
 		return
 	}
@@ -106,6 +111,11 @@ func ConfirmAddressTrace(ctx context.Context, evidence []AddressEvidence) {
 // Retain at most the latest 20 personal records per user. Daily counters are anonymous.
 func (s *DBService) RecordAddressDelivery(ctx context.Context, uid int64, hosts []string) error {
 	if uid <= 0 || len(hosts) == 0 {
+		return nil
+	}
+	// Keep the historical endpoint list subject to the same exclusion
+	// as the current report, even after an override is removed later.
+	if t, _ := ctx.Value(addressTraceKey{}).(*addressTrace); t != nil && t.private {
 		return nil
 	}
 	b, err := json.Marshal(hosts)

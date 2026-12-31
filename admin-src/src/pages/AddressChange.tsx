@@ -327,7 +327,7 @@ export function Review({ action, close, changed, canPreview }: { action: Action 
                 </div>
                 <Table
                   size="small"
-                  rowKey={(r) => JSON.stringify([r.Group, r.Rule, r.Origin])}
+                  rowKey={(r) => JSON.stringify([r.Group, r.Rule, r.Root, r.Origin])}
                   dataSource={data.References}
                   pagination={{ pageSize: 5, hideOnSinglePage: true }}
                   columns={[
@@ -529,7 +529,7 @@ export function RuleEditor({ group, rule, close, changed, canPreview }: { group:
           </Form.Item>
         </Space>
         <Form.Item label="明确用户" name="match_user_ids" extra="按邮箱检索，也可以直接输入用户 ID。">
-          <UserEmailSelect />
+          <UserEmailSelect entryOnly />
         </Form.Item>
         <Form.Item
           label="用户 ID 范围"

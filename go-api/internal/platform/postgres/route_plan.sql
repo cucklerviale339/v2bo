@@ -190,6 +190,7 @@ BEGIN
  IF (SELECT enabled FROM v2_entry_routing WHERE id=1 FOR SHARE) THEN
    RAISE EXCEPTION '旧分配已归档，请使用谁是卧底进行操作';
  END IF;
+ IF TG_LEVEL='STATEMENT' THEN RETURN NULL; END IF;
  RETURN CASE WHEN TG_OP='DELETE' THEN OLD ELSE NEW END;
 END $$;
 CREATE OR REPLACE FUNCTION protect_scoped_writes() RETURNS trigger LANGUAGE plpgsql AS $$
@@ -213,7 +214,21 @@ BEGIN
    EXECUTE format('CREATE TRIGGER stamp_scoped_version BEFORE INSERT OR UPDATE ON %I FOR EACH ROW EXECUTE FUNCTION stamp_scoped_route()',t);
   END IF;
  END LOOP;
- FOREACH t IN ARRAY ARRAY['v2_dispatch_investigation_member','v2_dispatch_global_member','v2_entry_scope_member','v2_node_address_rule'] LOOP
+ -- The mode guard reads no row data. Hold the same share lock until
+ -- commit, once per enrolment INSERT instead of once per account.
+ IF EXISTS(SELECT FROM pg_trigger WHERE tgrelid='v2_dispatch_investigation_member'::regclass
+    AND tgname='retired_route_guard' AND (tgtype::integer & 4)<>0) THEN
+   DROP TRIGGER retired_route_guard ON v2_dispatch_investigation_member;
+ END IF;
+ IF NOT EXISTS(SELECT FROM pg_trigger WHERE tgrelid='v2_dispatch_investigation_member'::regclass AND tgname='retired_route_guard') THEN
+   CREATE TRIGGER retired_route_guard BEFORE UPDATE OR DELETE ON v2_dispatch_investigation_member
+    FOR EACH ROW EXECUTE FUNCTION freeze_retired_routes();
+ END IF;
+ IF NOT EXISTS(SELECT FROM pg_trigger WHERE tgrelid='v2_dispatch_investigation_member'::regclass AND tgname='retired_enrolment_guard') THEN
+   CREATE TRIGGER retired_enrolment_guard BEFORE INSERT ON v2_dispatch_investigation_member
+    FOR EACH STATEMENT EXECUTE FUNCTION freeze_retired_routes();
+ END IF;
+ FOREACH t IN ARRAY ARRAY['v2_dispatch_global_member','v2_entry_scope_member','v2_node_address_rule'] LOOP
   IF NOT EXISTS(SELECT FROM pg_trigger WHERE tgrelid=t::regclass AND tgname='retired_route_guard') THEN
    EXECUTE format('CREATE TRIGGER retired_route_guard BEFORE INSERT OR UPDATE OR DELETE ON %I FOR EACH ROW EXECUTE FUNCTION freeze_retired_routes()',t);
   END IF;

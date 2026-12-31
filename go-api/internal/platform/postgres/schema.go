@@ -136,7 +136,13 @@ VALUES (1, 7, EXTRACT(EPOCH FROM NOW())::bigint) ON CONFLICT (id) DO NOTHING`,
 //go:embed address_management.sql
 var legacyAddressSchema string
 
-var addressManagementSchema = legacyAddressSchema + "\n" + routePlanSchema + "\n" + routeSampleSchema + "\n" + routeHealthSchema
+//go:embed entry_paths.sql
+var entryPathsDDL string
+
+// EntryPathsDDL is shared by normal initialization and the guarded updater.
+func EntryPathsDDL() string { return entryPathsDDL }
+
+var addressManagementSchema = legacyAddressSchema + "\n" + entryPathsDDL + "\n" + routePlanSchema + "\n" + routeSampleSchema + "\n" + routeHealthSchema
 
 var addressingMigrations singleflight.Group
 

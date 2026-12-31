@@ -62,11 +62,13 @@ func (s *DBService) Servers(ctx context.Context, userID int64, ua string) (resul
 		return nil, err
 	}
 	if !active {
-		if err = tx.Commit(); err != nil {
+		// A member transfer replaces rule ranges and inserts links in the
+		// same transaction. Never read one side from a newer snapshot.
+		old, err := s.legacyServers(ctx, tx, userID, ua, selectedAt)
+		if err != nil {
 			return nil, err
 		}
-		old, err := s.legacyServers(ctx, userID, ua)
-		if err != nil {
+		if err = tx.Commit(); err != nil {
 			return nil, err
 		}
 		// Refuse a response straddling the one-way migration boundary.
@@ -162,7 +164,6 @@ func (d *routeDataset) loadServerRows(ctx context.Context, q DispatchQueryer) (r
 }
 
 func (raw routeServerRows) checks(ctx context.Context, q DispatchQueryer, decisions []RouteDecision, at int64) (map[string]int64, error) {
-	out := map[string]int64{}
 	keys := make([]string, 0, len(decisions))
 	for _, r := range decisions {
 		if r.Source == "extra" {
@@ -178,6 +179,11 @@ func (raw routeServerRows) checks(ctx context.Context, q DispatchQueryer, decisi
 		}
 		keys = append(keys, n.table.lastCheckKeyPrefix+strconv.FormatInt(id, 10))
 	}
+	return loadServerChecks(ctx, q, keys, at)
+}
+
+func loadServerChecks(ctx context.Context, q DispatchQueryer, keys []string, at int64) (map[string]int64, error) {
+	out := map[string]int64{}
 	if len(keys) == 0 {
 		return out, nil
 	}

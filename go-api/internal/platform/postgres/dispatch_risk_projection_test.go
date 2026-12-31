@@ -80,6 +80,41 @@ func TestDispatchBranchRiskNoPullAndUnscreenedEdit(t *testing.T) {
 	}
 }
 
+func TestDispatchBranchRiskRepeatedDiscoveryRosters(t *testing.T) {
+	events := []DispatchRiskEvent{
+		riskEvent(1, 1, 1, "filtered", `{"pulled_ids":[1,2],"partitions":[{"group_id":2,"user_ids":[1,2]}]}`),
+		riskEvent(2, 9, 9, "started", `{"risk_schema_version":1,"host":"first.example","user_ids":[1,2],"source_group_ids":null,"merged_group_ids":null}`),
+		riskEvent(3, 10, 10, "started", `{"host":"second.example","user_ids":[1,2],"source_group_ids":[2]}`),
+		riskEvent(4, 11, 11, "started", `{"user_ids":[1,2],"merged_group_ids":[10]}`),
+		riskEvent(5, 12, 12, "started", `{"user_ids":[1,3],"merged_group_ids":[11]}`),
+		riskEvent(6, 13, 13, "started", `{"source_group_ids":[12]}`),
+	}
+	_, members, err := ProjectDispatchRisk(events)
+	if err != nil {
+		t.Fatal(err)
+	}
+	got := map[int64]int64{}
+	for _, m := range members {
+		got[m.UserID] = m.GroupID
+	}
+	if len(members) != 2 || !reflect.DeepEqual(got, map[int64]int64{1: 12, 2: 11}) {
+		t.Fatal("wrong lineage after repeated or incomplete roster", got)
+	}
+	for _, bad := range []string{
+		`{"user_ids":[1,3],"source_group_ids":"bad"}`,
+		`{"user_ids":[1,3],"merged_group_ids":[false]}`,
+		`{"user_ids":[1,3],"risk_schema_version":2}`,
+		`{"user_ids":[1,3],"host":42}`,
+		`{"user_ids":[1,"x"]}`,
+		`{"user_ids":[1,9223372036854775808]}`,
+	} {
+		_, _, err = ProjectDispatchRisk(append(events, riskEvent(7, 15, 15, "started", bad)))
+		if issue, ok := err.(*DispatchRiskHistoryIssue); !ok || issue.EventID != 7 {
+			t.Fatalf("invalid event after roster reuse: %s, err %v", bad, err)
+		}
+	}
+}
+
 func TestDispatchBranchRiskHistoricalMergeTracksOnlyItsConcreteSources(t *testing.T) {
 	events := []DispatchRiskEvent{
 		riskEvent(1, 1, 1, "filtered", `{"pulled_ids":[1,2,3],"partitions":[{"group_id":2,"user_ids":[1,2]},{"group_id":3,"user_ids":[3]}]}`),

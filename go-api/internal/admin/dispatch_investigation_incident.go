@@ -66,13 +66,17 @@ func investigationIncidentFrom(samples []DispatchHistorySample, c dispatchSplitC
 }
 
 func loadInvestigationIncident(ctx context.Context, tx *sql.Tx, g InvestigationGroup, p investigationProbe, samples []DispatchHistorySample) (investigationIncident, error) {
+	return resolveInvestigationIncident(ctx, tx, g, p, samples, true)
+}
+
+func resolveInvestigationIncident(ctx context.Context, tx *sql.Tx, g InvestigationGroup, p investigationProbe, samples []DispatchHistorySample, persist bool) (investigationIncident, error) {
 	var saved investigationIncident
 	err := tx.QueryRowContext(ctx, `SELECT first_failure_at,last_success_at,baseline,uncertain,sequence,reported_at FROM v2_dispatch_investigation_incident WHERE group_id=$1 AND generation=$2 AND probe_id=$3 AND version=$4`, g.ID, g.Generation, p.ProbeID, p.Version).Scan(&saved.First, &saved.LastSuccess, &saved.Baseline, &saved.Uncertain, &saved.Sequence, &saved.Reported)
 	if err != nil && !errors.Is(err, sql.ErrNoRows) {
 		return saved, err
 	}
 	incident := investigationIncidentFrom(samples, p.dispatchSplitCandidate, g.EpochAt, g.ConfirmedAt, saved)
-	if len(samples) == 0 {
+	if !persist || len(samples) == 0 {
 		return incident, nil
 	}
 	_, err = tx.ExecContext(ctx, `INSERT INTO v2_dispatch_investigation_incident(group_id,generation,probe_id,version,first_failure_at,last_success_at,baseline,uncertain,sequence,reported_at) VALUES($1,$2,$3,$4,$5,$6,$7,$8,$9,$10) ON CONFLICT(group_id,generation,probe_id,version) DO UPDATE SET first_failure_at=EXCLUDED.first_failure_at,last_success_at=EXCLUDED.last_success_at,baseline=EXCLUDED.baseline,uncertain=EXCLUDED.uncertain,sequence=EXCLUDED.sequence,reported_at=EXCLUDED.reported_at`, g.ID, g.Generation, p.ProbeID, p.Version, incident.First, incident.LastSuccess, incident.Baseline, incident.Uncertain, incident.Sequence, incident.Reported)
@@ -109,7 +113,21 @@ func investigationFailureWindow(samples []DispatchHistorySample, c dispatchSplit
 // It takes an immutable cutoff before allocating IPs and reuses that exact
 // snapshot at commit, without inventing success or changing the receipt round.
 func (s *DBService) manualInvestigationEvidence(ctx context.Context, tx *sql.Tx, g InvestigationGroup, probes []investigationProbe) (investigationEvidence, error) {
+	return resolveManualEvidence(ctx, tx, g, probes, true)
+}
+
+func resolveManualEvidence(ctx context.Context, tx *sql.Tx, g InvestigationGroup, probes []investigationProbe, persist bool) (investigationEvidence, error) {
 	out := investigationEvidence{Mode: "manual", CutoffSource: "manual_snapshot", First: time.Now().Unix(), Controls: map[int64][]string{}, Warnings: []string{"人工执行，未使用自动故障等待、正常对照和自动限频"}}
+	if editableFeedbackRoster(g) {
+		incomplete, err := feedbackReceiptsIncomplete(ctx, tx, g)
+		if err != nil {
+			return out, err
+		}
+		if incomplete {
+			out.ReceiptsIncomplete = true
+			out.Warnings = append(out.Warnings, "反馈拉取记录不完整，本次仅整组换址")
+		}
+	}
 	for _, p := range probes {
 		samples, err := investigationSamples(ctx, tx, p.dispatchSplitCandidate, g.EpochAt)
 		if err != nil {
@@ -121,7 +139,7 @@ func (s *DBService) manualInvestigationEvidence(ctx context.Context, tx *sql.Tx,
 			p.Reported = samples[0].ReportedAt
 			p.Sequence = samples[0].Sequence
 		}
-		incident, err := loadInvestigationIncident(ctx, tx, g, p, samples)
+		incident, err := resolveInvestigationIncident(ctx, tx, g, p, samples, persist)
 		if err != nil {
 			return out, err
 		}

@@ -2,6 +2,7 @@ package user
 
 import (
 	"context"
+	"database/sql"
 	"encoding/json"
 	"fmt"
 	"net/netip"
@@ -29,6 +30,7 @@ func (h InvestigationHost) String() string               { return h.Value }
 func (h InvestigationHost) MarshalJSON() ([]byte, error) { return json.Marshal(h.Value) }
 
 type InvestigationAssignment struct {
+	SourceID                            int64
 	GroupID, RootID, UserID, Generation int64
 	OriginHost, Host                    string
 	OrdinaryAddressGroupID              int64
@@ -84,6 +86,22 @@ func LoadInvestigationAssignments(ctx context.Context, q DispatchQueryer, userID
 	return loadInvestigationAssignments(ctx, q, userID, nil, 0)
 }
 
+// LoadInvestigationAssignmentsForUsers returns the complete winning relationships
+// of each named account. Never turn an empty edit into a full-site read.
+func LoadInvestigationAssignmentsForUsers(ctx context.Context, q DispatchQueryer, ids []int64) ([]InvestigationAssignment, error) {
+	if len(ids) == 0 {
+		return nil, nil
+	}
+	active, err := postgres.RoutingActive(ctx, q)
+	if err != nil {
+		return nil, err
+	}
+	if active {
+		return nil, fmt.Errorf("本站已切换为按地址组分配，旧调查名单不可用于下发")
+	}
+	return queryInvestigationAssignments(ctx, q, 0, nil, 0, false, ids)
+}
+
 // Discovery only needs the ownership of candidate hosts. A business move
 // affects its origin and destination. Global assignments can mask every host.
 func DispatchEntriesForHostsFrom(ctx context.Context, q DispatchQueryer, hosts []string) ([]DispatchEntry, error) {
@@ -105,7 +123,11 @@ func DispatchEntriesForHostsFrom(ctx context.Context, q DispatchQueryer, hosts [
 	if err != nil {
 		return nil, err
 	}
-	selected, err := loadInvestigationAssignments(ctx, q, 0, hosts, 0)
+	base, err = discoveryEntrySources(ctx, q, base, hosts)
+	if err != nil {
+		return nil, err
+	}
+	selected, err := loadCatalogAssignments(ctx, q, hosts, 0)
 	if err != nil {
 		return nil, err
 	}
@@ -156,7 +178,7 @@ func InvestigationMembersForGroup(ctx context.Context, q DispatchQueryer, group 
 	if err != nil {
 		return nil, err
 	}
-	assigned, err := loadInvestigationAssignments(ctx, q, 0, nil, group)
+	assigned, err := loadCatalogAssignments(ctx, q, nil, group)
 	if err != nil {
 		return nil, err
 	}
@@ -176,18 +198,37 @@ const (
 	assignmentCovered      = `EXISTS(SELECT 1 FROM v2_dispatch_global_member w JOIN v2_dispatch_investigation_group wg ON wg.id=w.group_id AND wg.active WHERE w.user_id=m.user_id)`
 )
 
-// The legacy monitor projection takes a union of ownership sets. It has no
-// per-user precedence, receipt versions or link lookups to resolve here:
-// projectScopedOrigins already projected the links onto the original hosts.
-// Send each group's host metadata once instead of once per membership.
+// Keep both projections on the same host/group predicates. Host selection
+// includes all global overrides so that masking never depends on the filter.
+func assignmentSelection(args []any, hosts []string, group int64) (string, string, []any) {
+	param := "$" + strconv.Itoa(len(args)+1)
+	if group > 0 {
+		return " AND m.group_id=" + param + "::bigint", " AND w.group_id=" + param + "::bigint", append(args, group)
+	}
+	if len(hosts) > 0 {
+		return " AND (m.origin_host=ANY(" + param + "::text[]) OR COALESCE(NULLIF(g.temporary_host,''),g.host)=ANY(" + param + "::text[]))", "", append(args, hosts)
+	}
+	return "", "", args
+}
+
+// The monitor inventory and the ownership catalog both consume sets of
+// group, origin, host and user IDs. Their base has already been projected
+// through projectScopedOrigins. Avoid a second full-site aggregation of
+// address links and a sort of all versioned rows under the edit lock.
+// Subscription, receipt, migration and move checks still use full rows.
 func loadMonitorAssignments(ctx context.Context, q DispatchQueryer) ([]InvestigationAssignment, error) {
+	return loadCatalogAssignments(ctx, q, nil, 0)
+}
+
+func loadCatalogAssignments(ctx context.Context, q DispatchQueryer, hosts []string, group int64) ([]InvestigationAssignment, error) {
+	filter, globalFilter, args := assignmentSelection(nil, hosts, group)
 	rows, err := q.QueryContext(ctx, `SELECT g.id,m.origin_host,COALESCE(NULLIF(g.temporary_host,''),g.host),
- g.ordinary_address_group_id,g.ordinary_host,string_agg(m.user_id::text,',')`+businessAssignmentFrom+`
- WHERE g.active AND g.route_scope='business' AND NOT `+assignmentCovered+`
- GROUP BY g.id,m.origin_host
+ g.ordinary_address_group_id,g.ordinary_host,string_agg(m.user_id::text,','),coalesce(m.source_id,0)`+businessAssignmentFrom+`
+ WHERE g.active AND g.route_scope='business' AND NOT `+assignmentCovered+filter+`
+ GROUP BY g.id,m.origin_host,m.source_id
  UNION ALL
- SELECT g.id,'*',COALESCE(NULLIF(g.temporary_host,''),g.host),0,'',string_agg(w.user_id::text,',')`+globalAssignmentFrom+`
- WHERE g.active AND g.route_scope='global' GROUP BY g.id`)
+ SELECT g.id,'*',COALESCE(NULLIF(g.temporary_host,''),g.host),0,'',string_agg(w.user_id::text,','),0`+globalAssignmentFrom+`
+ WHERE g.active AND g.route_scope='global'`+globalFilter+` GROUP BY g.id`, args...)
 	if err != nil {
 		return nil, err
 	}
@@ -196,7 +237,7 @@ func loadMonitorAssignments(ctx context.Context, q DispatchQueryer) ([]Investiga
 	for rows.Next() {
 		var a InvestigationAssignment
 		var ids string
-		if err := rows.Scan(&a.GroupID, &a.OriginHost, &a.Host, &a.OrdinaryAddressGroupID, &a.OrdinaryHost, &ids); err != nil {
+		if err := rows.Scan(&a.GroupID, &a.OriginHost, &a.Host, &a.OrdinaryAddressGroupID, &a.OrdinaryHost, &ids, &a.SourceID); err != nil {
 			return nil, err
 		}
 		out = slices.Grow(out, 1+strings.Count(ids, ","))
@@ -215,16 +256,24 @@ func loadMonitorAssignments(ctx context.Context, q DispatchQueryer) ([]Investiga
 // Only a migration audit needs the old business rows hidden by a global
 // assignment. Keep them separate from the legacy request's winning rows.
 func readInvestigationAssignments(ctx context.Context, q DispatchQueryer, userID int64, hosts []string, group int64, coveredOnly bool) ([]InvestigationAssignment, error) {
-	args := []any{userID}
-	filter, globalFilter := "", ""
-	if group > 0 {
-		filter = " AND m.group_id=$2::bigint"
-		globalFilter = " AND w.group_id=$2::bigint"
-		args = append(args, group)
-	} else if len(hosts) > 0 {
-		filter = " AND (m.origin_host=ANY($2::text[]) OR COALESCE(NULLIF(g.temporary_host,''),g.host)=ANY($2::text[]))"
-		args = append(args, hosts)
+	return queryInvestigationAssignments(ctx, q, userID, hosts, group, coveredOnly, nil)
+}
+
+// A report already knows its eligible users. Limit both the membership
+// scan and the address link aggregation to them, keeping every competing
+// group per user. A non-nil empty list must never widen to all users.
+func queryInvestigationAssignments(ctx context.Context, q DispatchQueryer, userID int64, hosts []string, group int64, coveredOnly bool, subscribers []int64) ([]InvestigationAssignment, error) {
+	if userID < 0 || (subscribers != nil && len(subscribers) == 0) {
+		return nil, nil
 	}
+	// Keep single-user reads on an equality predicate even after the
+	// connection has switched to a generic plan. A zero-means-all OR
+	// prevents use of the membership index for individual subscriptions.
+	var args []any
+	if userID > 0 {
+		args = append(args, userID)
+	}
+	filter, globalFilter, args := assignmentSelection(args, hosts, group)
 	// A frozen roster can outlive an account. Apply overrides only to accounts
 	// that still exist, matching the roster used by automatic and manual actions.
 	// The underlying configured ID ranges remain independent of account state.
@@ -234,37 +283,63 @@ func readInvestigationAssignments(ctx context.Context, q DispatchQueryer, userID
 	// for a single subscription, independent of the size of the full roster.
 	selection := ""
 	if userID > 0 {
-		selection = " WHERE s.user_id=$1"
+		selection = " WHERE s.user_id=$1::bigint"
+		filter += " AND m.user_id=$1::bigint"
+		globalFilter += " AND w.user_id=$1::bigint"
+	} else if subscribers != nil {
+		args = append(args, subscribers)
+		match := fmt.Sprintf("=ANY($%d::bigint[])", len(args))
+		selection = " WHERE s.user_id" + match
+		filter += " AND m.user_id" + match
+		globalFilter += " AND w.user_id" + match
 	}
-	query := `WITH scoped AS MATERIALIZED (
- SELECT s.user_id,s.link_id,','||string_agg(s.address_id::text,',' ORDER BY s.address_id)||',' AS addresses
- FROM v2_entry_scope_member s` + selection + ` GROUP BY GROUPING SETS ((s.user_id,s.link_id),(s.user_id))
- )
- SELECT m.group_id,m.root_id,m.user_id,m.origin_host,COALESCE(NULLIF(g.temporary_host,''),g.host),g.generation,g.ordinary_address_group_id,g.ordinary_host,g.ordinary_entry_revision,m.entry_version,COALESCE(b.addresses,'')
+	// One statement keeps the assignments and address bindings on the same
+	// database snapshot, including callers outside an explicit transaction.
+	// PostgreSQL can cache a generic plan sized for just a few IDs. Joining
+	// both grouping sets back to the roster then rescans the materialized
+	// bindings for each member. Return the binding rows first and look up each
+	// relationship once instead. A NULL link is the per-user global override.
+	query := `SELECT m.group_id,m.root_id,m.user_id,m.origin_host,COALESCE(NULLIF(g.temporary_host,''),g.host),g.generation,g.ordinary_address_group_id,g.ordinary_host,g.ordinary_entry_revision,m.entry_version,m.link_id,NULL::text AS addresses,COALESCE(m.source_id,0)
  ` + businessAssignmentFrom + `
- LEFT JOIN scoped b ON b.user_id=m.user_id AND b.link_id=m.link_id
- WHERE g.active AND g.route_scope='business' AND ($1::bigint=0 OR m.user_id=$1)` + filter
+ WHERE g.active AND g.route_scope='business'` + filter
 	if coveredOnly {
 		query += " AND " + assignmentCovered
 	} else {
 		query += " AND NOT " + assignmentCovered + `
 UNION ALL
-SELECT g.id,g.root_id,w.user_id,'*',COALESCE(NULLIF(g.temporary_host,''),g.host),g.generation,0,'',0,w.entry_version,COALESCE(b.addresses,'')
+SELECT g.id,g.root_id,w.user_id,'*',COALESCE(NULLIF(g.temporary_host,''),g.host),g.generation,0,'',0,w.entry_version,NULL::bigint,NULL::text,0
  ` + globalAssignmentFrom + `
- LEFT JOIN scoped b ON b.user_id=w.user_id AND b.link_id IS NULL
- WHERE g.active AND g.route_scope='global' AND ($1::bigint=0 OR w.user_id=$1)` + globalFilter
+ WHERE g.active AND g.route_scope='global'` + globalFilter
 	}
-	rows, err := q.QueryContext(ctx, query+" ORDER BY 2,3,4,1", args...)
+	query += `
+UNION ALL
+SELECT 0,0,s.user_id,'','',0,0,'',0,0,s.link_id,','||string_agg(s.address_id::text,',' ORDER BY s.address_id)||',',0
+ FROM v2_entry_scope_member s` + selection + ` GROUP BY GROUPING SETS ((s.user_id,s.link_id),(s.user_id))
+ ORDER BY addresses NULLS LAST,2,3,4,1`
+	rows, err := q.QueryContext(ctx, query, args...)
 	if err != nil {
 		return nil, err
 	}
 	defer rows.Close()
+	type bindingKey struct {
+		user int64
+		link sql.NullInt64
+	}
+	bindings := make(map[bindingKey]string)
 	out := []InvestigationAssignment{}
 	for rows.Next() {
 		var v InvestigationAssignment
-		if err = rows.Scan(&v.GroupID, &v.RootID, &v.UserID, &v.OriginHost, &v.Host, &v.Generation, &v.OrdinaryAddressGroupID, &v.OrdinaryHost, &v.OrdinaryRevision, &v.RelationVersion, &v.BoundAddresses); err != nil {
+		var link sql.NullInt64
+		var addresses sql.NullString
+		if err = rows.Scan(&v.GroupID, &v.RootID, &v.UserID, &v.OriginHost, &v.Host, &v.Generation, &v.OrdinaryAddressGroupID, &v.OrdinaryHost, &v.OrdinaryRevision, &v.RelationVersion, &link, &addresses, &v.SourceID); err != nil {
 			return nil, err
 		}
+		key := bindingKey{v.UserID, link}
+		if addresses.Valid {
+			bindings[key] = addresses.String
+			continue
+		}
+		v.BoundAddresses = bindings[key]
 		out = append(out, v)
 	}
 	return out, rows.Err()
@@ -298,7 +373,7 @@ func applyAssignmentHost(item map[string]any, a InvestigationAssignment, address
 // Apply only to ownership already produced by the existing three address
 // layers. Disabled/removed rules and nodes therefore do not reappear here.
 func investigationCatalog(ctx context.Context, q DispatchQueryer, entries []DispatchEntry) ([]DispatchEntry, map[int64]InvestigationMembers, error) {
-	assignments, err := loadInvestigationAssignments(ctx, q, 0, nil, 0)
+	assignments, err := loadCatalogAssignments(ctx, q, nil, 0)
 	if err != nil {
 		return nil, nil, err
 	}
@@ -310,13 +385,27 @@ func investigationCatalogForAssignments(entries []DispatchEntry, assignments []I
 	// Compile once per projection: a fragmented host can have thousands of
 	// selectors and tens of thousands of assignments on a single probe poll.
 	byHost := make(map[string]*userselector.Matcher, len(entries))
+	bySource := map[int64][]dispatchSpan{}
+	published := false
 	for _, e := range entries {
 		matcher, err := userselector.Compile(e.UserIDs, e.UserIDRanges)
 		if err != nil {
 			return nil, nil, fmt.Errorf("index dispatch ownership for %q: %w", e.Host, err)
 		}
 		byHost[e.Host] = matcher
+		if e.paths != nil {
+			published = true
+		}
+		for id, spans := range e.paths {
+			if id > 0 {
+				bySource[id] = append(bySource[id], spans...)
+			}
+		}
 	}
+	for id, spans := range bySource {
+		bySource[id] = mergeDispatchSpans(spans)
+	}
+	sourceMasks := map[int64][]dispatchSpan{}
 	result := map[string]*dispatchOwnership{}
 	masks := map[string][]dispatchSpan{}
 	members := map[int64]InvestigationMembers{}
@@ -338,26 +427,39 @@ func investigationCatalogForAssignments(entries []DispatchEntry, assignments []I
 			}
 			continue
 		}
-		if !byHost[a.OriginHost].Matches(a.UserID) {
-			continue
+		if published {
+			if !containsMemberID(bySource[a.SourceID], a.UserID) {
+				continue
+			}
+			sourceMasks[a.SourceID] = append(sourceMasks[a.SourceID], dispatchSpan{a.UserID, a.UserID})
+		} else {
+			if !byHost[a.OriginHost].Matches(a.UserID) {
+				continue
+			}
+			masks[a.OriginHost] = append(masks[a.OriginHost], dispatchSpan{a.UserID, a.UserID})
 		}
 		if members[a.GroupID].IDs == nil {
 			members[a.GroupID] = InvestigationMembers{Host: a.Host, IDs: map[int64]bool{}}
 		}
 		members[a.GroupID].IDs[a.UserID] = true
-		masks[a.OriginHost] = append(masks[a.OriginHost], dispatchSpan{a.UserID, a.UserID})
 		addDispatchOwnership(result, a.Host, []dispatchSpan{{a.UserID, a.UserID}}, fmt.Sprintf("谁是卧底 #%d", a.GroupID))
 	}
 	for _, e := range entries {
 		spans := []dispatchSpan{}
-		for _, raw := range e.UserIDs {
-			n, _ := strconv.ParseInt(raw, 10, 64)
-			spans = append(spans, dispatchSpan{n, n})
-		}
-		for _, raw := range e.UserIDRanges {
-			a, b, ok := userselector.ParseRange(raw)
-			if ok {
-				spans = append(spans, dispatchSpan{a, b})
+		if e.paths != nil {
+			for id, ranges := range e.paths {
+				spans = append(spans, subtractDispatchSpans(ranges, mergeDispatchSpans(sourceMasks[id]))...)
+			}
+		} else {
+			for _, raw := range e.UserIDs {
+				n, _ := strconv.ParseInt(raw, 10, 64)
+				spans = append(spans, dispatchSpan{n, n})
+			}
+			for _, raw := range e.UserIDRanges {
+				a, b, ok := userselector.ParseRange(raw)
+				if ok {
+					spans = append(spans, dispatchSpan{a, b})
+				}
 			}
 		}
 		spans = subtractDispatchSpans(mergeDispatchSpans(spans), mergeDispatchSpans(masks[e.Host]))

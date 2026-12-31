@@ -34,6 +34,27 @@ INSERT INTO v2_dispatch_global_member(user_id,group_id,joined_at) VALUES(8,202,1
 		t.Fatal(err)
 	}
 	ids := []int64{8, 9, 10}
+	// Feedback upgrade checks a subset twice in the same transaction.
+	// Exclude the unrelated group from the working set without losing any
+	// address binding of a selected member, even for duplicate input IDs.
+	batch, err := loadRouteDataset(ctx, tx, 200, []int64{10, 8, 10, 999}, nil, routeLegacy, false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(batch.oldAssignments) != 2 || len(batch.oldAssignments[8]) != 1 || len(batch.oldAssignments[10]) != 1 ||
+		!batch.oldAssignments[8][0].isBound(10) || batch.oldAssignments[10][0].isBound(10) {
+		t.Fatal("batch read unrelated or incomplete memberships", batch.oldAssignments)
+	}
+	got, err := batch.decisions(ctx)
+	if err != nil || len(got) != 2 {
+		t.Fatal("subset decision count", got, err)
+	}
+	for i, id := range []int64{8, 10} {
+		row, e := LegacyRouteDecisions(ctx, tx, 200, []int64{id}, nil)
+		if e != nil || len(row) != 1 || row[0] != got[i] {
+			t.Fatal("batch and single decisions differ", got[i], row, e)
+		}
+	}
 	audit, err := NewRouteAudit(ctx, tx, 200, true)
 	if err != nil {
 		t.Fatal(err)
@@ -41,6 +62,9 @@ INSERT INTO v2_dispatch_global_member(user_id,group_id,joined_at) VALUES(8,202,1
 	original, err := audit.Batch(ctx, ids, true, nil)
 	if err != nil || len(original) != 3 || original[0].Group != 202 || original[1].Group != 203 || original[2].Group != 202 {
 		t.Fatalf("legacy winner changed: %v %+v", err, original)
+	}
+	if got[0] != original[0] || got[1] != original[2] {
+		t.Fatal("batch and full snapshot differ", got, original)
 	}
 	base, err := audit.BatchWithoutOverrides(ctx, ids, map[int64]bool{202: true}, nil)
 	if err != nil || len(base) != 3 || base[0].Group != 201 || base[0].Host != "business.example" ||

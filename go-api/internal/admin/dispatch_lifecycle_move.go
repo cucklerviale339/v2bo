@@ -82,32 +82,15 @@ func (p investigationBusinessMove) verify(ctx context.Context, tx *sql.Tx, befor
 	if !reflect.DeepEqual(ordered(expected), ordered(actual)) {
 		return splitEditInvalid("迁移改变了预期之外的业务下发关系，已回滚")
 	}
-	byUser := map[int64][]usersvc.InvestigationAssignment{}
-	for _, a := range expected {
-		if p.users[a.UserID] {
-			byUser[a.UserID] = append(byUser[a.UserID], a)
-		}
-	}
 	wanted := map[int64]map[string]bool{}
 	for id := range p.users {
-		hosts := map[string]bool{}
-		for _, entry := range p.base {
-			if !usersvc.DispatchEntryContains(entry, id) {
-				continue
-			}
-			host := entry.Host
-			for _, a := range byUser[id] {
-				if a.OriginHost == "*" || a.OriginHost == entry.Host {
-					host = a.Host
-					break
-				}
-			}
-			hosts[host] = true
-		}
+		wanted[id] = map[string]bool{}
+	}
+	projectInvestigationMemberHosts(p.base, expected, wanted)
+	for _, hosts := range wanted {
 		if !hosts[target.Host] {
 			return splitEditInvalid("目标入口没有实际下发给迁移成员，已回滚")
 		}
-		wanted[id] = hosts
 	}
 	return verifyInvestigationMemberEdit(before, after, wanted)
 }

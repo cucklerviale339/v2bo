@@ -22,10 +22,42 @@ test('membership mode opens on sending rules and finds paused and fallback rules
   assert.equal(ruleSection({ ...back, r: { enabled: 1, extra_nodes: ['n'] } }), '其他');
 });
 
+test('ordinary groups open first and zero direct selectors stay in the fallback view', async () => {
+  const { chooseGroup, ruleSections, ruleNavigation, deliverySummary } = await componentModule('AddressModel');
+  const fixed = { id: 2, enabled: 1, fixed_host: 'fixed.example', bindings: [{}] };
+  const ordinary = { id: 3, enabled: 1, bindings: [{}] };
+  assert.equal(chooseGroup([fixed, ordinary]).id, 3);
+  assert.equal(chooseGroup([fixed, ordinary], 2).id, 2);
+  const rows = [{ r: { enabled: 1 }, s: { Direct: 0, Sources: { 全站分组: 1 } } }];
+  const d = { Enabled: true, Total: 50, Scope: {}, SourceUsers: { 全站分组: 2, 业务分组: 47, 节点原址: 1 } };
+  assert.equal(ruleSections(rows, '', '', '').selected, '回退');
+  assert.equal(ruleSections(rows, '直发中', '', '').selected, '回退');
+  assert.equal(ruleNavigation(ordinary, d, rows).primary, false);
+  assert.equal(ruleNavigation(fixed, d, rows).label, '保留规则');
+  assert.equal(deliverySummary(d).map(([k,, n]) => k + '=' + n).join(','), '有效订阅=50,业务分组=47,全站分组=2,节点原址=1');
+  rows[0].s.Direct = 1;
+  assert.equal(ruleNavigation(ordinary, d, rows).primary, true);
+  assert.equal(ruleNavigation(ordinary, d, rows).count, 1);
+  assert.equal(ruleSections(rows, '回退', '', '').selected, '直发中');
+});
+
+test('cross-group inventory defaults to live users and searches retained references too', async () => {
+  const { filterEntrances } = await componentModule('AddressModel');
+  const rows = [{ Users: 7 }, { Users: 0 }, { Users: 2 }];
+  const result = filterEntrances(rows, 'live', '');
+  assert.equal(result.live, 2);
+  assert.equal(result.reserve, 1);
+  assert.equal(result.selected.length, 2);
+  assert.equal(filterEntrances(rows, 'reserve', '').selected[0].Users, 0);
+  assert.equal(filterEntrances(rows, 'live', 'domain').selected.length, 3);
+});
+
 test('the business subtotal explains the two ways people reach a business group', async () => {
   const { businessBreakdown } = await componentModule('AddressModel');
   const d = { Scope: { Assigned: 1010, Overridden: 20 }, SourceUsers: { 业务分组: 1028, 全站分组: 100 } };
   assert.equal(businessBreakdown(d), '业务分组的 1,028 人中，1,010 人跟随成员归属，另 18 人按原入口匹配。');
+  assert.equal(businessBreakdown({ ...d, PathMode: true, Conditional: 18 }), '业务分组共 1,028 人，其中 1,010 人按成员归属下发，18 人按节点条件匹配现有分组。');
+  assert.equal(businessBreakdown({ ...d, PathMode: true }), '');
   assert.equal(businessBreakdown({ ...d, Scope: undefined }), '');
   assert.equal(businessBreakdown({ ...d, SourceUsers: undefined }), '');
   assert.equal(businessBreakdown({ ...d, SourceUsers: { 业务分组: 1010 } }), '');
@@ -103,6 +135,17 @@ test('number lookup separates current allocation, member source and group root',
   assert.deepEqual([...allocationReasons({ ...g, Scope: 'global' }, 407)], []);
 });
 
+test('same-host issue rows identify the exact allocation and retain missing IDs', async () => {
+  const { allocationLabel } = await componentModule('EntryOperations');
+  const first = { ID: 92, Name: '稳定组', Host: 'same.test' };
+  const second = { ID: 474, Name: '老实人', Host: 'same.test' };
+  assert.equal(allocationLabel(92, first), '#92 · 稳定组');
+  assert.equal(allocationLabel(474, second), '#474 · 老实人');
+  assert.equal(allocationLabel(9), '#9');
+  assert.equal(allocationLabel(92, second), '#92');
+  assert.equal(allocationLabel(0), '');
+});
+
 test('entry commands keep batch, whole, maintenance and incident scopes separate', async () => {
   const { entryCommand } = await componentModule('EntryOperations');
   const cmd = (action) => entryCommand({ action, group: 42 }, 9, 2, 311, 3, ' review ', true);
@@ -148,6 +191,7 @@ async function componentModule(name, stubs = {}) {
   const exports = {};
   runInNewContext(js, {
     exports,
+    URLSearchParams,
     require: (id) => {
       if (id in stubs) return stubs[id];
       if (['react', 'react/jsx-runtime', 'antd'].includes(id)) return require(id);
@@ -491,4 +535,300 @@ test('change history handles no entries and keeps partial delivery, drift and pr
   ])
     assert.ok(output.includes(phrase), phrase);
   assert.match(viewText(Checks({ items: [{ ...item, Legacy: true }] })), /旧记录缺少节点版本/);
+});
+
+test('entry links reject unsafe or ambiguous ids and leave host filters on the originating group', async () => {
+  const { addressTarget } = await componentModule('AddressModel');
+  const input = '/server/address?address=3&allocation=520&host=one.example';
+  const found = addressTarget(input);
+  assert.equal(found.address, 3);
+  assert.equal(found.allocation, 520);
+  assert.equal(found.host, 'one.example');
+  for (const term of ['address=0', 'allocation=-2', 'address=3&address=4', 'allocation=1e4', 'address=9007199254740993','host=one&host=other','host=one%00','allocation=5?address=4']) {
+    assert.equal(addressTarget('/server/address?' + term).invalid, true);
+  }
+  const { link } = await componentModule('AddressShared');
+  assert.equal(link(520, undefined, 3).props.href, '#/server/address?address=3&allocation=520');
+  assert.equal(link(520, undefined, 3, true).type, 'span');
+});
+
+test('exact ID and range search handles interior IDs without partial string matches', async () => {
+  const { matchesRule } = await componentModule('AddressModel');
+  const item = { r: { id: 41, match_user_ids: ['9146'], match_user_id_ranges: ['150-220','9007199254740994-9007199254740998'] }, hosts: [] };
+  for (const q of ['150','170','220','9146','#41','9007199254740997']) assert.ok(matchesRule(item,q),q);
+  for (const q of ['15','914','149','221','9007199254740993']) assert.equal(matchesRule(item,q),false,q);
+});
+
+test('same address and different rules use their own recovery links and protected warnings', async () => {
+  const { ruleFacts, rulePurpose, fallbackBreakdown, collapseRules } = await componentModule('AddressModel');
+  const data = {
+    Enabled: true, Usage: {}, Health: {}, Recovery: { shared: [93] }, RuleRecovery: { 1: [93] },
+    Rules: { 1: { Accounts: 0, Valid: 0, Direct: 0, Sources: {}, Destinations: {} },
+      2: { Accounts: 0, Valid: 0, Direct: 0, Sources: {}, Protected: true, Destinations: {} } },
+  };
+  const facts = ruleFacts({ rules: [1,2].map(id => ({ id, host: 'shared', enabled: 1 })) }, data);
+  assert.equal(facts[0].deps,1);
+  assert.equal(facts[1].deps,0);
+  assert.equal(rulePurpose(facts[1]),'保留回退');
+  assert.ok(!facts[1].checks.includes('无匹配用户'));
+  assert.match(fallbackBreakdown(facts).labels,/1 条保留回退配置/);
+  assert.equal(collapseRules([facts[1]])[0].protected,true);
+});
+
+test('group member counts drill into one host and one assignment, even in read-only preview', async () => {
+  const model = await componentModule('AddressModel');
+  const ui = await componentModule('AddressDetails', { './AddressModel': model, './AddressShared': { link: () => null },
+    './AddressLists': { Health: () => null }, '@ant-design/icons': require('@ant-design/icons') });
+  const row = model.hostFacts({
+    Hosts: { shared: { Total: 9, Direct: 0, Covered: 9 } }, Health: {},
+    Origins: { shared: { Groups: { 92: 6, 474: 3 }, Sources: { 业务分组: 9 } } },
+  })[0];
+  let scope;
+  const tree = ui.EntryDetail({ address: 3, d:{ Preview:true, Roles:{} }, row, rows:[], close: () => {}, inspect: s => {scope=s;} });
+  function flatten(el) {
+    if (!el || typeof el !== 'object') return [];
+    if (Array.isArray(el)) return el.flatMap(flatten);
+    return [el,...flatten(el.props?.children)];
+  }
+  const nodes = flatten(tree);
+  const btn = nodes.find(n=>n.props?.['aria-label']?.includes('#474'));
+  assert.ok(btn);
+  btn.props.onClick();
+  assert.equal(scope.host, 'shared');
+  assert.equal(scope.allocation,474);
+  assert.equal(scope.filter,'分组覆盖');
+  assert.ok(!viewText(tree).includes('管理分组'));
+});
+
+test('address deletion uses the server decision, stale revisions and blocked changes cannot be confirmed', async () => {
+  const cases = [];
+  let revision = 'v1';
+  const { confirmChange } = await componentModule('AddressShared', {
+    '../lib/api': { apiPost: async (_path, payload) => {
+      cases.push(payload);
+      return { data: { Revision: revision, Blocked: ['保留成员归属'], Changes: [{}] } };
+    } },
+    antd: { Modal: { confirm: (m) => { assert.equal(m.okButtonProps.disabled,true); m.onOk(); } } },
+  });
+  const group = { id: 3, revision:'v1', enabled:1 };
+  assert.equal(await confirmChange(group,'删除'),false);
+  assert.equal(cases[0].mode,'inspect');
+  assert.equal(cases[0].operation,'deleteGroup');
+  revision='v2';
+  await assert.rejects(confirmChange(group,'停用'),/配置已变化/);
+});
+
+test('member edits compare distinct IDs and are independent of roster order', async () => {
+  const { memberDelta } = await componentModule('DispatchInvestigationPanel');
+  const delta = memberDelta(['11','13','14'],['13','12','11','12']);
+  assert.equal(delta.added.join(','),'12');
+  assert.equal(delta.removed.join(','),'14');
+  const same = memberDelta(['11','12'],['12','11']);
+  assert.equal(same.added.length + same.removed.length,0);
+});
+
+test('zero-delivery removal uses explicit site-wide eligibility and the filtered set across pages', async () => {
+  const { allocationFilter, allocationStatus, entryCommand, removalTargets, matchesRemoval } = await componentModule('EntryOperations');
+  const mixed = [
+    { ID: 2726, Current: 0, Effective: 3878, Removable: true },
+    { ID: 522, Effective: 0, Roster: 9, Fixed: [{ Address: 2, Count: 4 }], Removable: true },
+    { ID: 46, Effective: 0, Roster: 0, Protected: true, Removable: true },
+    { ID: 52, Effective: 0, Roster: 0, Removable: true, RemovalBlock: '接收组' },
+    { ID: 21, Effective: 0, Roster: 0, Removable: true },
+    { ID: 23, Effective: 0, Empty: true },
+    { ID: 13, Current: 0, Removable: true },
+  ];
+  for (const [key, n] of [['live', 1], ['zero', 5], ['all', 7]]) {
+    assert.equal(mixed.filter(g => allocationFilter(g, key)).length, n);
+  }
+  assert.match(allocationStatus(mixed[1]), /统一入口/);
+  assert.match(allocationStatus(mixed[2]), /保护/);
+  assert.equal(removalTargets([...mixed, mixed[2]]).join(','), '21,46,522');
+  assert.equal(removalTargets(mixed.slice(0,2)).join(','), '522');
+  const targets = removalTargets(mixed);
+  const c = entryCommand({ action: 'deleteUnused', group: 21, targets, event: 8 }, 2, 3, 5, 1, 'x', true, true, true);
+  assert.equal(c.Group, 21);
+  assert.equal(c.Targets.join(','), '21,46,522');
+  assert.equal(c.Address + c.Pool + c.Root + c.Event + c.Hours, 0);
+  assert.equal(c.Note, '');
+  assert.equal(c.Partial, false);
+  assert.equal(c.Chain, undefined);
+  assert.equal(c.Rebind, undefined);
+  assert.equal(matchesRemoval(targets, c), false);
+  for (const groups of [[], [21], [21,22,522], [21,46,522,523]]) {
+    assert.equal(matchesRemoval(targets, { ...c, Removal: { Groups: groups } }), false);
+  }
+  assert.equal(matchesRemoval(targets, { ...c, Removal: { Groups: targets } }), true);
+  assert.equal(entryCommand({ action: 'whole', group: 21, targets }, 0, 1, 0, 0, '', false).Targets, undefined);
+});
+
+test('release selects only explicitly requested IDs from the chosen roster', async () => {
+  const { parseReleaseSelection } = await componentModule('DispatchInvestigationPanel');
+  assert.equal(parseReleaseSelection('', ['11', '12']).ids.length, 0);
+  const selected = parseReleaseSelection('11 11，12\n13', ['11', '12']);
+  assert.equal(selected.ids.join(','), '11,12,13');
+  assert.equal(selected.invalid, 1);
+  assert.equal(parseReleaseSelection('12', ['12']).invalid, 0);
+});
+
+test('a cross-group search distinguishes the origin, the current allocation and the whole entrance', async () => {
+  const { entryNumberSources } = await componentModule('AddressOverview');
+  const row = { Groups: [2], Owners: [{ Group: 2, Rule: 91 }], Links: [
+    { Group: 520, Root: 92 }, { Group: 520, Root: 92 }, { Group: 522, Root: 522 },
+  ] };
+  const label = n => entryNumberSources(row, n).join(',');
+  assert.equal(label('#2'), '地址组 #2');
+  assert.equal(label('#91'), '规则 #91');
+  assert.equal(label('#92'), '原始组 #92');
+  assert.equal(label('#520'), '分配 #520');
+  assert.equal(label('#522'), '分配 #522');
+  row.Links[2].Kind = '原入口';
+  assert.equal(label('#522'), '分配 #522（原入口）');
+  row.Links.push({ Group: 522, Root: 522, Kind: '业务' }, { Group: 522, Root: 522, Kind: '原入口' });
+  assert.equal(label('#522'), '分配 #522（原入口、业务）');
+  for (const n of ['#52', '#0002', '#-2', '#0', '92', 'a2']) assert.equal(label(n), '');
+  row.Owners.push({ Group: 92, Rule: 92 });
+  assert.equal(label('#92'), '地址组 #92,规则 #92,原始组 #92');
+});
+
+test('the automatic-processing drawer does not show disabled switches, zero groups or a blank history while loading', async () => {
+  const antd = require('antd');
+  const { default: Panel } = await componentModule('DispatchInvestigationPanel', {
+    react: { useState: initial => [initial, () => {}], useEffect: () => {}, useRef: current => ({ current }) },
+    antd: { ...antd, Form: { ...antd.Form, useForm: () => [{}], useWatch: () => undefined } },
+  });
+  function visibleText(n) {
+    if (n == null || typeof n === 'boolean') return '';
+    if (Array.isArray(n)) return n.map(visibleText).join('');
+    if (typeof n !== 'object') return String(n);
+    if (n.props?.hidden || n.props?.open === false) return '';
+    return visibleText(n.props?.children);
+  }
+  const history = visibleText(Panel({}));
+  assert.match(history, /正在读取自动处理设置与历史/);
+  assert.doesNotMatch(history, /已关闭|0 个启用分组|暂无记录|0 条记录|历史记录/);
+  const detail = visibleText(Panel({ allocation: 520 }));
+  assert.match(detail, /正在读取分配/);
+  assert.doesNotMatch(detail, /历史记录|不存在|已关闭/);
+});
+
+test('automatic processing separates loading, policy, stage limits and pending history', async () => {
+  const { promotionSummary } = await componentModule('DispatchInvestigationPanel');
+  const active = { enabled: true, lifecycle_enabled: true };
+  assert.equal(promotionSummary(), '');
+  assert.match(promotionSummary({ ...active, enabled: false }), /总开关已关闭/);
+  assert.match(promotionSummary({ ...active, lifecycle_enabled: false }), /稳定与老实人已关闭/);
+  assert.match(promotionSummary(active, true), /历史记录待核对/);
+  assert.match(promotionSummary({ ...active, promotion_observation_only: true }), /仅未冻结的普通观察组/);
+  assert.match(promotionSummary({ ...active, promotion_observation_only: true, promotion_paused: true }), /自动晋级已暂停/);
+  assert.match(promotionSummary(active), /可继续晋级/);
+});
+
+test('a frozen ordinary roster with a stable-sounding name cannot bypass its configured promotion scope', async () => {
+  const { allocationPolicy } = await componentModule('DispatchInvestigationPanel');
+  const ordinary = { name: '3天稳定', policy: 'smart', kind: 'observation', lifecycle_role: 'ordinary', roster_frozen: true };
+  const mode = { enabled: true, lifecycle_enabled: true, promotion_observation_only: true };
+  const explain = (g, flags = mode) => allocationPolicy({ ...ordinary, ...g }, flags);
+  assert.match(explain({}), /名单已冻结.*不自动晋级/);
+  assert.match(explain({ lifecycle_role: 'stable' }), /稳定组保留当前阶段/);
+  assert.match(explain({ lifecycle_role: 'whitelist' }), /已在老实人阶段/);
+  assert.match(explain({ roster_frozen: false, kind: 'candidate' }), /不在当前/);
+  assert.match(explain({ roster_frozen: false }), /个人拉取记录/);
+  assert.match(explain({ manual_only: true, route_scope: 'global', policy: 'fixed' }), /手动反馈.*仅人工维护.*故障自动细分和人工触发.*不自动接收或晋级.*移出后不自动恢复/);
+  assert.match(explain({ manual_only: true, route_scope: 'global', policy: 'fixed', roster_frozen: false }), /保留原业务归属/);
+  assert.doesNotMatch(explain({ manual_only: true, route_scope: 'global', policy: 'fixed', kind: 'confirmed' }), /手动反馈/);
+  assert.match(explain({}, { ...mode, promotion_paused: true }), /自动晋级已暂停/);
+  assert.match(explain({ lifecycle_role: 'stable' }, { ...mode, promotion_observation_only: false }), /还需核对/);
+});
+
+test('manual roster confirmation describes only the changes being saved', async () => {
+  const { feedbackImpact } = await componentModule('DispatchInvestigationPanel');
+  assert.equal(feedbackImpact(0, 0), '');
+  assert.match(feedbackImpact(1, 0), /退出原业务分组.*人工维护.*不参与自动接收/);
+  assert.doesNotMatch(feedbackImpact(1, 0), /移出后/);
+  assert.match(feedbackImpact(0, 2), /移出后不恢复原业务分组.*直发规则.*节点默认/);
+  assert.doesNotMatch(feedbackImpact(0, 2), /加入后/);
+  assert.match(feedbackImpact(1, 2), /加入后.*移出后不恢复/);
+});
+
+test('drafts survive background refresh and stale revisions cannot silently replace settings', async () => {
+  const { settingsSync, settingsChanged } = await componentModule('DispatchInvestigationPanel');
+  const current = { enabled: true, lifecycle_enabled: true, scope: 'all', global_max: 6, revision: 6 };
+  assert.equal(settingsChanged(current, { ...current, revision: 7 }), false);
+  for (const value of [{ enabled: false }, { scope: 'multi_range' }, { lifecycle_enabled: false }, { global_max: 2 }, { entry_window_minutes: 4 }, { global_window_minutes: 8 }])
+    assert.equal(settingsChanged(current, { ...current, ...value }), true);
+  assert.equal(settingsSync(false, 0, 12), 'apply');
+  assert.equal(settingsSync(false, 12, 14), 'apply');
+  assert.equal(settingsSync(true, 12, 12), 'preserve');
+  assert.equal(settingsSync(true, 12, 14), 'conflict');
+});
+
+test('the settings review mirrors server timer resets and ignores quota-only edits', async () => {
+  const { settingsImpact } = await componentModule('DispatchInvestigationPanel');
+  const settings = { enabled: true, scope: 'all', lifecycle_enabled: true, global_max: 3 };
+  const impact = x => settingsImpact(settings, { ...settings, ...x });
+  assert.equal(impact({ global_max: 1 }).length, 0);
+  assert.equal(impact({ lifecycle_enabled: false }).length, 0);
+  assert.match(impact({ scope: 'multi_range' })[0], /重置全部启用分组/);
+  assert.match(impact({ enabled: false })[0], /观察计时/);
+  assert.equal(settingsImpact({ ...settings, enabled: false }, settings).length, 2);
+  assert.match(settingsImpact({ ...settings, lifecycle_enabled: false }, settings)[0], /观察起点/);
+});
+
+test('cross-group ID matches cover bindings, configurations and roots without prefix matches', async () => {
+  const { matchesEntryNumber } = await componentModule('AddressOverview');
+  const row = { Groups: [2], Origins: [{ Group: 3 }], Owners: [{ Group: 4, Rule: 5100 }], Links: [{ Group: 520, Root: 92 }] };
+  for (const n of [2,3,4,5100,520,92]) assert.equal(matchesEntryNumber(row, '#' + n), true);
+  for (const n of [5,51,52,9]) assert.equal(matchesEntryNumber(row, '#' + n), false);
+});
+
+test('only manual feedback with a current capability report exposes the split controls', async () => {
+  const { investigationActions, feedbackTriggerText } = await componentModule('DispatchInvestigationPanel');
+  const g = { route_scope:'global', lifecycle_role:'ordinary', kind:'observation', manual_only:true,
+    roster_frozen:true, policy:'fixed', valid_subscription_count:8, user_ids:['1','2'] };
+  const split = { preview:'checked', can_trigger:true, can_confirm:false, available:3, required:2, port:443, reason:'' };
+  const f = { ...g, feedback_split:split };
+  assert.equal(investigationActions(g, true).visible, false);
+  assert.equal(investigationActions(f, true).trigger, true);
+  assert.equal(investigationActions({ ...f, feedback_split:{ ...split, preview:'' } }, true).trigger, false);
+  assert.equal(investigationActions(f, true).confirm, false);
+  assert.equal(investigationActions(f, false).trigger, false);
+  assert.equal(investigationActions({ ...f, valid_subscription_count:0 }, true).trigger, false);
+  assert.equal(investigationActions({ ...f, kind:'confirmed' }, true).visible, false);
+  assert.equal(investigationActions({ ...f, route_scope:'business' }, true).visible, false);
+  assert.equal(investigationActions({ ...f, ordinary_entry:{} }, true).visible, false);
+  assert.equal(investigationActions({ ...f, feedback_split:{ ...split, can_trigger:false, can_confirm:true } }, true).confirm, true);
+  assert.equal(investigationActions({ ...f, feedback_split:{ ...split, can_trigger:false, can_confirm:true } }, true).trigger, false);
+  assert.match(feedbackTriggerText(f), /8 人.*2 个手动反馈组.*人工维护.*可继续细分.*留在原组.*改变/);
+  assert.match(feedbackTriggerText({ ...f, feedback_split:{ ...split, required:1 } }), /不新增分组/);
+  assert.match(feedbackTriggerText({ ...f, feedback_split:{ ...split, whole:true } }), /记录不完整.*仅整组换址/);
+  assert.doesNotMatch(feedbackTriggerText(f), /实锤/);
+  assert.equal(investigationActions({ ...g, manual_only:false, policy:'smart' }, true).trigger, true);
+});
+
+test('feedback confirmation identifies the retained branch and distinguishes replacing a single entrance', async () => {
+  const { feedbackBranchLines, triggerLabel, releaseWarning } = await componentModule('DispatchInvestigationPanel');
+  const g = { id:520, manual_roster_user_ids:[], feedback_split:{ required:3, branches:[
+    { kind:'recent', members:32, original:false }, { kind:'candidate', members:20, original:false },
+    { kind:'observation', members:35, original:true },
+  ] } };
+  assert.equal(triggerLabel(g), '人工细分');
+  assert.deepEqual(Array.from(feedbackBranchLines(g)), [
+    '120 分钟内拉取 · 32 人 · 新建反馈组', '更早拉取 · 20 人 · 新建反馈组', '未拉取 · 35 人 · 保留 #520',
+  ]);
+  assert.equal(triggerLabel({ feedback_split:{ required:0 } }), '人工细分');
+  assert.equal(triggerLabel({}), '人工触发');
+  for (const kind of ['incomplete','no_pulls','single']) {
+    const one = { ...g, feedback_split:{ required:1, branches:[{ kind, members:1, original:true }] } };
+    assert.equal(triggerLabel(one), '人工换址');
+    assert.match(feedbackBranchLines(one)[0], /^(拉取记录不完整|无人拉取|仅一人有效).*保留 #520/);
+  }
+  const halves = feedbackBranchLines({ ...g, feedback_split:{ branches:[
+    { kind:'bisected', members:3, original:true }, { kind:'bisected', members:2, original:false },
+  ] } });
+  assert.match(halves[0], /第 1 组.*3 人.*保留 #520/);
+  assert.match(halves[1], /第 2 组.*2 人.*新建反馈组/);
+  assert.match(releaseWarning(g, 2), /#520.*2 人.*不恢复原业务分组/);
+  assert.doesNotMatch(releaseWarning(g, 2), /开始新一轮观察/);
+  assert.match(releaseWarning({ id:23 }, 4), /#23.*4 人.*开始新一轮观察/);
 });

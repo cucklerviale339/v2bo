@@ -203,6 +203,35 @@
   font-size: 13px;
   color: #4a5360;
 }
+.ar-policy {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  color: var(--ar-ink);
+  font-size: 13px;
+  font-weight: 500;
+}
+.ar-policy::before {
+  content: '';
+  width: 6px;
+  height: 6px;
+  border-radius: 50%;
+  background-color: #28876b;
+}
+.ar-policy-note {
+  padding: 14px var(--ar-pad) 2px;
+  color: var(--ar-muted);
+  font-size: 13px;
+  line-height: 1.7;
+  overflow-wrap: anywhere;
+}
+.ar-policy-note b {
+  color: var(--ar-ink);
+}
+.ar-receipt-head {
+  cursor: help;
+  border-bottom: 1px dotted currentColor;
+}
 .ar-asof {
   font-size: 12px;
 }

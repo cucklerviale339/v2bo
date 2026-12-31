@@ -421,7 +421,10 @@ func (d *routeDataset) loadLegacy(ctx context.Context, q DispatchQueryer, ids []
 	for i, a := range d.accounts {
 		d.accounts[i].restricted = restricted[a.ID]
 	}
-	assignments, err := loadInvestigationAssignments(ctx, q, uid, nil, 0)
+	// Batch previews (including feedback migration) need every competing
+	// assignment of the requested accounts, not the site's entire roster.
+	// Keep the single-user equality plan and the nil full-site snapshot.
+	assignments, err := queryInvestigationAssignments(ctx, q, uid, nil, 0, false, ids)
 	if err != nil {
 		return err
 	}

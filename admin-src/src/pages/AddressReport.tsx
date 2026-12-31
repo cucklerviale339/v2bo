@@ -8,11 +8,13 @@ import { Review, RuleEditor, VersionHistory, type Action } from './AddressChange
 import { ProbeDrawer } from './AddressOverview';
 import { EntryList, RuleList, useLists } from './AddressLists';
 import { EntryDetail, RuleDetail, Summary } from './AddressDetails';
-import { hostFacts, ruleFacts, nfmt, type View, type HostFact } from './AddressModel';
+import { hostFacts, ruleFacts, ruleNavigation, nfmt, type View, type HostFact } from './AddressModel';
 
 type Props = {
   initialGroup?: number;
+  initialAddress?: number;
   initialHost?: string;
+  clearTarget: () => void;
   group: Group;
   changed: () => void;
   refresh: number;
@@ -80,19 +82,28 @@ export default function AddressReport({
   batch,
   lookup,
   initialGroup = 0,
+  initialAddress = 0,
   initialHost = '',
+  clearTarget,
 }: Props) {
-  const [allocation, openAllocation] = useState(initialGroup);
-  const [focusEvent, setFocusEvent] = useState(0);
+  const [allocation, setAllocation] = useState({ id: initialGroup, address: initialAddress });
+  const openAllocation = (id: number, address = group.id) => {
+    setAllocation({ id, address });
+    if (initialGroup || initialHost) clearTarget();
+  };
+  const [focusEvent, setFocusEvent] = useState<number>();
   useEffect(() => {
     const open = (e: Event) => {
-      if (!preview) openAllocation(Number((e as CustomEvent<number>).detail));
+      if (preview) return;
+      const target = (e as CustomEvent<{ group: number; address?: number }>).detail;
+      if (!Number.isSafeInteger(target?.group) || target.group <= 0) return;
+      openAllocation(target.group, target.address);
     };
     window.addEventListener('entry-open', open);
     return () => window.removeEventListener('entry-open', open);
-  }, [preview]);
+  }, [preview, group.id, initialGroup, initialHost]);
   const lists = useLists();
-  const [view, setView] = useState<View>(initialHost ? 'issues' : group.enabled ? 'entries' : 'rules');
+  const [view, setView] = useState<View>(initialHost ? 'issues' : group.enabled || preview ? 'entries' : 'rules');
   const [retry, reload] = useState(0);
   const [scope, inspect] = useState<Scope>(),
     [probe, show] = useState('');
@@ -109,6 +120,7 @@ export default function AddressReport({
   } = useReport<Report>({ id: group.id, preview: +preview, revision: group.revision }, refresh + retry);
   const dismiss = () => {
     inspect(undefined);
+    setAllocation({ id: 0, address: group.id });
     info(undefined);
     edit(undefined);
     review(undefined);
@@ -155,6 +167,12 @@ export default function AddressReport({
   const hosts = hostFacts(d);
   const rows = ruleFacts(group, d);
   const calculated = !!(d.Enabled || preview);
+  const nav = ruleNavigation(group, d, rows);
+  const policy = group.fixed_host
+    ? '统一入口'
+    : d.Scope
+      ? (d.Conditional ? '成员归属与节点条件' : '按成员下发')
+      : d.Conditional ? '按节点条件下发' : !rows.length ? '节点默认与分组' : '按地址匹配';
   const confirmProps = { changed: after, canPreview: d.CanPreview && d.Enabled };
   const active = !preview && view === 'issues' ? view : calculated && view !== 'issues' ? view : 'rules';
   const label = (title: string, total: number) => (
@@ -170,22 +188,25 @@ export default function AddressReport({
         <Tabs
           activeKey={active}
           onChange={(v) => {
-            setFocusEvent(0);
+            setFocusEvent(undefined);
+            if (initialHost) clearTarget();
             setView(v as View);
           }}
           items={[
             { key: 'entries', label: label('下发入口', hosts.length), disabled: !calculated },
-            {
-              key: 'rules',
-              label:
-                d.Scope && calculated
-                  ? label('直发规则', d.Scope.DirectRules)
-                  : label('基础规则', rows.filter((x) => !x.r.archived_at).length),
-            },
+            ...(nav.primary || active === 'rules'
+              ? [{ key: 'rules', label: label(nav.label, nav.count) }]
+              : []),
             ...(!preview ? [{ key: 'issues', label: '故障处理' }] : []),
           ]}
         />
         <div className="ar-subtools">
+          {calculated && <span className="ar-policy">{policy}</span>}
+          {!nav.primary && active !== 'rules' && (
+            <Button type="text" size="small" onClick={() => setView('rules')}>
+              {nav.label}
+            </Button>
+          )}
           <Tooltip
             title={
               d.Snapshot
@@ -196,7 +217,7 @@ export default function AddressReport({
             <span className="ar-asof">
               {d.Snapshot
                 ? '数据截至 ' + fmt(d.Snapshot).slice(5, 16)
-                : '预计下发 · ' + fmt(d.Generated).split(' ').pop()}
+                : '统计于 ' + fmt(d.Generated).split(' ').pop()}
             </span>
           </Tooltip>
           {!preview && d.CanPreview && (
@@ -206,6 +227,7 @@ export default function AddressReport({
               onClick={() => {
                 dismiss();
                 setView('entries');
+                if (initialHost || initialGroup) clearTarget();
                 toggle(true);
               }}
             >
@@ -223,7 +245,16 @@ export default function AddressReport({
           </Tooltip>
         </div>
       </div>
-      {active === 'issues' || (active === 'rules' && calculated && d.Scope) ? null : !calculated ? (
+      {active === 'rules' && calculated && (
+        <div className="ar-policy-note">
+          {group.fixed_host
+            ? <>本组统一使用 <b>{group.fixed_host}</b>。下列普通地址规则保留，取消统一入口后才可能生效。</>
+            : d.Scope
+              ? '成员跟随原分组转组、细分和切换。这里仅管理未绑定成员的指定地址及剩余范围。'
+              : '规则命中后仍可能由分组接管。请按最终去向核对，零直发的规则可能仍有分组依赖。'}
+        </div>
+      )}
+      {active === 'issues' || (active === 'rules' && calculated) ? null : !calculated ? (
         <div className="ar-notice">地址组已停用，规则保留，当前不计算下发人数。</div>
       ) : (
         <div
@@ -247,8 +278,9 @@ export default function AddressReport({
       )}
       {active === 'issues' ? (
         <IncidentPanel
-          key={focusEvent}
-          initialEvent={focusEvent}
+          key={focusEvent === undefined ? 'queue' : 'events-' + focusEvent}
+          initialEvent={focusEvent ?? 0}
+          startWithEvents={focusEvent !== undefined}
           address={group.id}
           initialHost={initialHost}
           open={openAllocation}
@@ -258,7 +290,7 @@ export default function AddressReport({
         />
       ) : active === 'entries' ? (
         <EntryList
-          manage={openAllocation}
+          manage={(id) => openAllocation(id)}
           list={lists.entries}
           rule={(id) => {
             const x = rows.find((x) => x.r.id === id);
@@ -286,11 +318,11 @@ export default function AddressReport({
           batch={batch}
         />
       )}
-      {allocation > 0 && !preview && (
+      {allocation.id > 0 && !preview && (
         <AllocationDrawer
-          key={allocation}
-          group={allocation}
-          address={group.id}
+          key={allocation.address + '/' + allocation.id}
+          group={allocation.id}
+          address={allocation.address}
           changed={() => {
             openAllocation(0);
             after();
@@ -307,7 +339,8 @@ export default function AddressReport({
       {summary && <Summary group={group} d={d} close={() => stats(false)} inspect={inspect} />}
       {entry && (
         <EntryDetail
-          manage={preview ? undefined : openAllocation}
+          manage={preview ? undefined : (id) => openAllocation(id)}
+          address={group.id}
           d={d}
           row={entry}
           rows={rows}
@@ -344,10 +377,10 @@ export default function AddressReport({
         </Drawer>
       )}
       {probe && <ProbeDrawer host={probe} report={d} id={group.id} close={() => show('')} />}
-      {audit !== undefined && (
+      {!preview && audit !== undefined && (
         <VersionHistory group={group.id} rule={audit} close={() => logs(undefined)} {...confirmProps} />
       )}
-      {editing !== undefined && (
+      {!preview && editing !== undefined && (
         <RuleEditor
           group={group}
           rule={editing || undefined}
@@ -355,7 +388,7 @@ export default function AddressReport({
           {...confirmProps}
         />
       )}
-      {action && <Review action={action} close={() => review(undefined)} {...confirmProps} />}
+      {!preview && action && <Review action={action} close={() => review(undefined)} {...confirmProps} />}
     </div>
   );
 }

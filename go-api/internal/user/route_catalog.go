@@ -199,12 +199,15 @@ WHERE (active AND route_scope='business' AND address_id>0) OR (`+feedbackTargetS
 	return dispatchOwnershipEntries(c.entries), c.members, nil
 }
 
-func routeSubscriptionCounts(ctx context.Context, q DispatchQueryer, at int64, capture *[]EntryRoute, omitted map[int64]string) (int, map[int64]map[int64]bool, error) {
+func routeSubscriptionCounts(ctx context.Context, q DispatchQueryer, at int64, capture *[]EntryRoute, omitted map[int64]string, selected map[int64]bool) (int, map[int64]map[int64]bool, error) {
 	total := 0
 	byGroup := map[int64]map[int64]bool{}
 	err := withRouteRead(ctx, q, func(q DispatchQueryer) error {
 		return visitRoutes(ctx, q, at, func(id int64, routes []RouteDecision) {
 			total++
+			if selected != nil && !selected[id] {
+				return
+			}
 			count := 0
 			reason := "当前没有可见节点"
 			for _, r := range routes {

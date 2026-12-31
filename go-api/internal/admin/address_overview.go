@@ -73,6 +73,7 @@ func (s *DBService) addressOverview(ctx context.Context) (AddressOverview, error
 	for host, base := range origins {
 		entry(host).Origins = base
 	}
+	reader := u.NewAddressReportReader(tx, out.At)
 	for _, g := range groups {
 		if g.FixedHost != "" {
 			e := entry(g.FixedHost)
@@ -95,12 +96,12 @@ func (s *DBService) addressOverview(ctx context.Context) (AddressOverview, error
 			continue
 		}
 		out.Groups++
-		report, err := s.addressReportTx(ctx, tx, g.ID, -2, false)
+		report, err := s.addressReportFor(ctx, tx, reader, g, -2, false, out.At, out.Snapshot)
 		if err != nil {
 			return out, err
 		}
 		for _, m := range report.All {
-			if !m.Valid {
+			if !m.Valid || m.Outside || len(m.Routes) == 0 {
 				continue
 			}
 			all[m.ID] = true
@@ -122,7 +123,10 @@ func (s *DBService) addressOverview(ctx context.Context) (AddressOverview, error
 		if report.Hidden > 0 {
 			out.Issues = append(out.Issues, AddressIssue{"无可见节点", "", g.Name, g.ID, 0, report.Hidden})
 		}
-		if report.Unmatched > 0 {
+		// Membership and fixed-address groups do not require a rule for
+		// each subscriber. Normal node defaults remain visible as sources.
+		ruleBased := !report.PathMode && g.FixedHost == "" && report.Scope == nil && len(report.Rules) > 0
+		if ruleBased && report.Unmatched > 0 {
 			out.Issues = append(out.Issues, AddressIssue{"未命中", "", g.Name, g.ID, 0, report.Unmatched})
 		}
 		for _, rule := range g.Rules {
@@ -134,7 +138,7 @@ func (s *DBService) addressOverview(ctx context.Context) (AddressOverview, error
 			add := func(kind string, n int) {
 				out.Issues = append(out.Issues, AddressIssue{kind, rule.Host, label, g.ID, rule.ID, n})
 			}
-			if st.Valid > 0 && st.Direct == 0 && st.Sources["额外节点"] == 0 && st.Sources["无可见节点"] == 0 {
+			if ruleBased && st.Valid > 0 && st.Direct == 0 && st.Sources["额外节点"] == 0 && st.Sources["无可见节点"] == 0 {
 				add("全部覆盖", st.Valid)
 			}
 			if len(st.Overlap) > 0 {
@@ -146,7 +150,7 @@ func (s *DBService) addressOverview(ctx context.Context) (AddressOverview, error
 				}
 				add("优先级重叠", n)
 			}
-			if len(st.Dependencies) > 0 || len(report.Recovery[rule.Host]) > 0 {
+			if len(st.Dependencies) > 0 || len(report.RuleRecovery[rule.ID]) > 0 {
 				add("恢复依赖", st.Valid)
 			}
 			if report.Usage[rule.ID].Eligible {
@@ -155,10 +159,40 @@ func (s *DBService) addressOverview(ctx context.Context) (AddressOverview, error
 		}
 	}
 	out.Users = len(all)
-	rows, err := tx.QueryContext(ctx, `SELECT g.id,g.root_id,COALESCE(NULLIF(g.temporary_host,''),g.host),g.ordinary_host,g.route_scope,
- COALESCE(m.origin_host,''),GROUPING(m.origin_host)=1,count(distinct m.user_id), (SELECT count(*) FROM v2_dispatch_global_member w WHERE w.group_id=g.id)
- FROM v2_dispatch_investigation_group g LEFT JOIN v2_dispatch_investigation_member m ON m.group_id=g.id
- WHERE g.active GROUP BY g.id,g.root_id,g.host,g.temporary_host,g.ordinary_host,g.route_scope,GROUPING SETS ((m.origin_host),()) ORDER BY g.id, m.origin_host`)
+	excluded, err := u.AddressExclusions(ctx, tx)
+	if err != nil {
+		return out, err
+	}
+	ids, err := tx.QueryContext(ctx, "SELECT id FROM v2_user")
+	if err != nil {
+		return out, err
+	}
+	hidden := []int64{}
+	for ids.Next() {
+		var uid int64
+		if err = ids.Scan(&uid); err != nil {
+			ids.Close()
+			return out, err
+		}
+		if excluded(uid) {
+			hidden = append(hidden, uid)
+		}
+	}
+	ids.Close()
+	if err = ids.Err(); err != nil {
+		return out, err
+	}
+	rows, err := tx.QueryContext(ctx, `WITH visible AS MATERIALIZED (
+ SELECT id FROM v2_user WHERE id NOT IN (SELECT unnest($1::bigint[]))
+ ),members AS (
+ SELECT m.group_id,m.user_id,m.origin_host FROM v2_dispatch_investigation_member m JOIN visible v ON v.id=m.user_id
+ ), global_counts AS (
+ SELECT w.group_id,count(DISTINCT w.user_id) n FROM v2_dispatch_global_member w JOIN visible v ON v.id=w.user_id GROUP BY w.group_id
+ )
+ SELECT g.id,g.root_id,COALESCE(NULLIF(g.temporary_host,''),g.host),g.ordinary_host,g.route_scope,
+ COALESCE(m.origin_host,''),GROUPING(m.origin_host)=1,count(distinct m.user_id), COALESCE(max(w.n),0)
+ FROM v2_dispatch_investigation_group g LEFT JOIN members m ON m.group_id=g.id LEFT JOIN global_counts w ON w.group_id=g.id
+ WHERE g.active GROUP BY g.id,g.root_id,g.host,g.temporary_host,g.ordinary_host,g.route_scope,GROUPING SETS ((m.origin_host),()) ORDER BY g.id, m.origin_host`, hidden)
 	if err != nil {
 		return out, err
 	}

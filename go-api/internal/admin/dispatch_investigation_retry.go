@@ -28,8 +28,8 @@ func (s *DBService) recordInvestigationTimeout(ctx context.Context, g Investigat
 	}
 	// A manual edit, another completed action or a newer observation must win.
 	// Change only the status, preserving receipts, timing, routes and revisions.
-	if _, err = tx.ExecContext(statusCtx, `UPDATE v2_dispatch_investigation_group SET reason=$2
-WHERE id=$1 AND active AND NOT manual_only AND policy<>'fixed'
+	if _, err = tx.ExecContext(statusCtx, `UPDATE v2_dispatch_investigation_group g SET reason=$2
+WHERE id=$1 AND active AND `+investigationWorkSQL+`
 AND revision=$3 AND generation=$4 AND epoch_at=$5 AND host=$6 AND reason=$7
 AND monitor_id=$8 AND config_key=$9
 AND NOT EXISTS (SELECT 1 FROM v2_entry_maintenance WHERE group_id=$1)`, g.ID, investigationTimeoutReason, g.Revision, g.Generation, g.EpochAt, g.Host, g.Reason, g.MonitorID, g.ConfigKey); err != nil {

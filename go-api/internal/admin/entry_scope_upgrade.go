@@ -7,21 +7,28 @@ import (
 	"errors"
 	"fmt"
 	"reflect"
+	"slices"
 	"time"
 
 	u "forest/go-api/internal/user"
 )
 
-// This is an offline upgrade, deliberately not an HTTP command, startup task
-// or background job. Run it on a locked snapshot and commit only after parity.
+// A relation survives both a change of host and a move to a child group.
+// Proof is reviewed at upgrade/restore time only. It never drives routing.
+const scopeRelation = `jsonb_build_array(m.root_id,m.origin_host,m.group_id,m.entry_version,
+ g.active,g.route_scope,g.generation,g.host,g.temporary_host,g.ordinary_host,
+ g.ordinary_address_group_id,g.ordinary_entry_revision)::text`
+
 type scopeTransfer struct {
-	User int64 `json:"uid"`
-	Link int64 `json:"link"`
-	Rule int64 `json:"rule"`
+	User  int64  `json:"uid"`
+	Link  int64  `json:"link"`
+	Rule  int64  `json:"rule"`
+	Proof string `json:"proof"`
 }
 
 type scopeEvidence struct {
 	At                                                                         int64
+	Before, After, Membership, Backup                                          string `json:",omitempty"`
 	Original, Retained, Bound, Accounts, Valid, Direct, Covered, Routes, Hosts int
 }
 
@@ -61,7 +68,12 @@ func compareScopeState(a, b scopeSnapshot) error {
 	}
 	for i, m := range x.All {
 		n := y.All[i]
-		if m.ID != n.ID || m.Valid != n.Valid || m.Outside != n.Outside || !reflect.DeepEqual(m.Routes, n.Routes) {
+		// The provenance label may change from conditional to explicit when
+		// converting the same relation. No delivery coordinate may change.
+		if m.ID != n.ID || m.Valid != n.Valid || m.Outside != n.Outside || !slices.EqualFunc(m.Routes, n.Routes, func(x, y u.AddressRoute) bool {
+			x.ByBranch, y.ByBranch = false, false
+			return x == y
+		}) {
 			return errors.New("地址组成员或下发来源发生变化")
 		}
 	}
@@ -71,6 +83,10 @@ func compareScopeState(a, b scopeSnapshot) error {
 // Consider all existing accounts. A global override or a special rule can end,
 // and an expired account can be renewed. Never assign by current host alone.
 func collectScopeTransfers(ctx context.Context, tx *sql.Tx, id int64, rules []u.AddressRuleSpec, incoming []int64, root int64, source string) ([]scopeTransfer, error) {
+	attached, err := rulePathOrigins(ctx, tx, rules)
+	if err != nil {
+		return nil, err
+	}
 	layout := u.NewAddressLayout(rules)
 	var extras []u.AddressRuleSpec
 	for _, r := range rules {
@@ -79,14 +95,39 @@ func collectScopeTransfers(ctx context.Context, tx *sql.Tx, id int64, rules []u.
 		}
 	}
 	special := u.NewAddressLayout(extras)
-	rows, err := tx.QueryContext(ctx, `SELECT m.user_id,m.link_id,m.origin_host
+	// Admission already knows the single source and the complete ID batch.
+	// Discard non-winners before reading or serializing membership proofs.
+	// A full migration (nil incoming) must still inspect every relation.
+	winner := func(id int64, origin string) int64 {
+		r := layout.Winner(id)
+		if r.ID <= 0 || special.Winner(id).ID > 0 || (attached != nil && attached[r.ID] != origin) || u.NormalizeDispatchHost(r.Host) != origin {
+			return 0
+		}
+		return r.ID
+	}
+	args := []any{id}
+	var restrict string
+	if incoming != nil {
+		candidates := make([]int64, 0, len(incoming))
+		for _, uid := range incoming {
+			if winner(uid, source) > 0 {
+				candidates = append(candidates, uid)
+			}
+		}
+		if len(candidates) == 0 {
+			return nil, nil
+		}
+		args = append(args, candidates, root, source)
+		restrict = " AND m.user_id=ANY($2::bigint[]) AND m.root_id=$3 AND m.origin_host=$4"
+	}
+	rows, err := tx.QueryContext(ctx, `SELECT m.user_id,m.link_id,m.origin_host,`+scopeRelation+`
  FROM v2_dispatch_investigation_member m
  JOIN v2_user u ON u.id=m.user_id
  JOIN v2_dispatch_investigation_group g ON g.id=m.group_id
  WHERE g.active AND g.route_scope='business' AND g.host<>''
  AND (g.ordinary_address_group_id=0 OR g.ordinary_host='' OR g.ordinary_address_group_id=$1)
- AND ($2::bigint[] IS NULL OR (m.user_id=ANY($2::bigint[]) AND m.root_id=$3 AND m.origin_host=$4))
- ORDER BY m.user_id,m.link_id`, id, incoming, root, source)
+ `+restrict+`
+ ORDER BY m.user_id,m.link_id`, args...)
 	if err != nil {
 		return nil, err
 	}
@@ -95,17 +136,16 @@ func collectScopeTransfers(ctx context.Context, tx *sql.Tx, id int64, rules []u.
 	for rows.Next() {
 		var x scopeTransfer
 		var origin string
-		if err = rows.Scan(&x.User, &x.Link, &origin); err != nil {
+		if err = rows.Scan(&x.User, &x.Link, &origin, &x.Proof); err != nil {
 			return nil, err
 		}
-		r := layout.Winner(x.User)
-		if r.ID <= 0 || special.Winner(x.User).ID > 0 || u.NormalizeDispatchHost(r.Host) != origin {
+		x.Rule = winner(x.User, origin)
+		if x.Rule == 0 {
 			continue
 		}
 		if len(out) > 0 && out[len(out)-1].User == x.User {
 			return nil, fmt.Errorf("用户 %d 有多个候选业务分配，请先核对", x.User)
 		}
-		x.Rule = r.ID
 		out = append(out, x)
 	}
 	return out, rows.Err()
@@ -142,31 +182,55 @@ func migrateEntryScope(ctx context.Context, tx *sql.Tx, id, at int64) (scopeEvid
 	if len(configs) != 1 || configs[0].Enabled != 1 || configs[0].FixedHost != "" || len(configs[0].Bindings) == 0 {
 		return evidence, errors.New("仅转换启用中、有节点且未设置统一入口的地址组")
 	}
-	old := configs[0]
-	active := activeRules(old)
-	links, err := collectScopeTransfers(ctx, tx, id, active, nil, 0, "")
+	plan, err := planEntryScope(ctx, tx, configs[0])
 	if err != nil {
 		return evidence, err
 	}
-	if len(links) == 0 {
+	if len(plan.links) == 0 {
 		return evidence, errors.New("没有能唯一确定归属的成员")
 	}
-	next, kept, err := splitScopeRules(old, links)
-	if err != nil {
+	return saveEntryScope(ctx, tx, plan, at, true)
+}
+
+type scopePlan struct {
+	old, next NodeAddressGroupRecord
+	links     []scopeTransfer
+}
+
+func planEntryScope(ctx context.Context, tx *sql.Tx, old NodeAddressGroupRecord) (scopePlan, error) {
+	p := scopePlan{old: old}
+	links, err := collectScopeTransfers(ctx, tx, old.ID, activeRules(old), nil, 0, "")
+	if err != nil || len(links) == 0 {
+		return p, err
+	}
+	p.links = links
+	p.next, _, err = splitScopeRules(old, links)
+	return p, err
+}
+
+// Only the test harness requests full route enumeration. The updater proves
+// equivalence from disjoint selectors and exact relation identity, and compares
+// the two ownership catalogs for the entire transaction.
+func saveEntryScope(ctx context.Context, tx *sql.Tx, p scopePlan, at int64, enumerate bool) (scopeEvidence, error) {
+	old, next, links := p.old, p.next, p.links
+	id := old.ID
+	evidence := scopeEvidence{At: at, Original: len(activeRules(old)), Retained: len(activeRules(next)), Bound: len(links), Before: addressRevision(old), Membership: entryDigest(links)}
+	var before scopeSnapshot
+	var err error
+	if enumerate {
+		before, err = scopeState(ctx, tx, id, at)
+		if err != nil {
+			return evidence, err
+		}
+	}
+	var backup string
+	if err = tx.QueryRowContext(ctx, `INSERT INTO v2_entry_scope(address_id,migrated_at,previous_rules,previous_updated_at)
+ SELECT $1,$2,jsonb_agg(to_jsonb(r) ORDER BY r.id),$3 FROM v2_node_address_rule r WHERE r.group_id=$1
+ RETURNING previous_rules::text`, id, time.Now().Unix(), old.UpdatedAt).Scan(&backup); err != nil {
 		return evidence, err
 	}
-	before, err := scopeState(ctx, tx, id, at)
-	if err != nil {
-		return evidence, err
-	}
-	if _, err = tx.ExecContext(ctx, `INSERT INTO v2_entry_scope(address_id,migrated_at,previous_rules,previous_updated_at)
- SELECT $1,$2,jsonb_agg(to_jsonb(r) ORDER BY r.id),$3 FROM v2_node_address_rule r WHERE r.group_id=$1`, id, time.Now().Unix(), old.UpdatedAt); err != nil {
-		return evidence, err
-	}
+	evidence.Backup = entryDigest(backup)
 	if err = insertScopeLinks(ctx, tx, id, links); err != nil {
-		return evidence, err
-	}
-	if _, err = tx.ExecContext(ctx, `ANALYZE v2_entry_scope_member`); err != nil {
 		return evidence, err
 	}
 	if err = writeAddressGroup(ctx, tx, old, &next, &AddressPlan{}); err != nil {
@@ -175,37 +239,77 @@ func migrateEntryScope(ctx context.Context, tx *sql.Tx, id, at int64) (scopeEvid
 	if _, err = tx.ExecContext(ctx, `SET CONSTRAINTS ALL IMMEDIATE`); err != nil {
 		return evidence, err
 	}
-	after, err := scopeState(ctx, tx, id, at)
-	if err != nil {
-		return evidence, err
-	}
-	if err = compareScopeState(before, after); err != nil {
-		return evidence, err
-	}
-	r := before.report
-	evidence = scopeEvidence{At: at, Original: len(active), Retained: kept, Bound: len(links), Accounts: len(r.All), Valid: r.Total, Direct: r.Direct, Covered: r.Covered, Hosts: len(r.Hosts)}
-	for _, node := range before.routes {
-		if node.Address == id {
-			evidence.Routes++
-		}
-	}
-	raw, err = json.Marshal(evidence)
-	if err != nil {
-		return evidence, err
-	}
-	if _, err = tx.ExecContext(ctx, `UPDATE v2_entry_scope SET retained_rules=COALESCE((SELECT jsonb_agg(to_jsonb(r) ORDER BY r.id)
- FROM v2_node_address_rule r WHERE r.group_id=$1),'[]'::jsonb),evidence=$2::jsonb WHERE address_id=$1`, id, string(raw)); err != nil {
+	if _, err = tx.ExecContext(ctx, `SET CONSTRAINTS ALL DEFERRED`); err != nil {
 		return evidence, err
 	}
 	saved, err := listAddressConfig(ctx, tx, &id)
 	if err != nil {
 		return evidence, err
 	}
-	if len(saved) != 1 {
-		return evidence, errors.New("地址组复核失败")
+	if len(saved) != 1 || !scopeConfigMatches(next, saved[0]) {
+		return evidence, errors.New("地址组或剩余规则复核失败")
 	}
-	return evidence, writeVersion(ctx, tx, old, saved[0], "按成员归属下发", 0)
+	evidence.After = addressRevision(saved[0])
+	check, err := readScopeLinks(ctx, tx, id)
+	if err != nil {
+		return evidence, err
+	}
+	if !reflect.DeepEqual(check, links) {
+		return evidence, errors.New("成员关联或分组版本与升级前不符")
+	}
+	if enumerate {
+		after, e := scopeState(ctx, tx, id, at)
+		if e != nil {
+			return evidence, e
+		}
+		if err = compareScopeState(before, after); err != nil {
+			return evidence, err
+		}
+		r := before.report
+		evidence.Accounts, evidence.Valid, evidence.Direct, evidence.Covered, evidence.Hosts = len(r.All), r.Total, r.Direct, r.Covered, len(r.Hosts)
+		for _, node := range before.routes {
+			if node.Address == id {
+				evidence.Routes++
+			}
+		}
+	}
+	if _, err = tx.ExecContext(ctx, `UPDATE v2_entry_scope SET retained_rules=COALESCE((SELECT jsonb_agg(to_jsonb(r) ORDER BY r.id)
+ FROM v2_node_address_rule r WHERE r.group_id=$1),'[]'::jsonb),evidence=$2::jsonb WHERE address_id=$1`, id, entryJSON(evidence)); err != nil {
+		return evidence, err
+	}
+	return evidence, writeVersion(ctx, tx, old, saved[0], scopeUpgradeAction, 0)
 }
+
+func scopeConfigMatches(want, got NodeAddressGroupRecord) bool {
+	if want.ID != got.ID || want.Enabled != got.Enabled || want.FixedHost != got.FixedHost || want.Name != got.Name || want.Description != got.Description || !reflect.DeepEqual(want.Bindings, got.Bindings) || len(want.Rules) != len(got.Rules) {
+		return false
+	}
+	for i, r := range want.Rules {
+		if r.ID != got.Rules[i].ID || !sameAddressRule(r, got.Rules[i]) {
+			return false
+		}
+	}
+	return true
+}
+
+func readScopeLinks(ctx context.Context, tx *sql.Tx, id int64) (out []scopeTransfer, err error) {
+	rows, err := tx.QueryContext(ctx, `SELECT b.user_id,b.link_id,b.old_rule_id,`+scopeRelation+`
+ FROM v2_entry_scope_member b JOIN v2_dispatch_investigation_member m USING(user_id,link_id)
+ JOIN v2_dispatch_investigation_group g ON g.id=m.group_id WHERE b.address_id=$1 ORDER BY b.user_id,b.link_id`, id)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	for rows.Next() {
+		var x scopeTransfer
+		if err = rows.Scan(&x.User, &x.Link, &x.Rule, &x.Proof); err != nil {
+			return nil, err
+		}
+		out = append(out, x)
+	}
+	return out, rows.Err()
+}
+
 func splitScopeRules(old NodeAddressGroupRecord, links []scopeTransfer) (NodeAddressGroupRecord, int, error) {
 	var active []u.AddressRuleSpec
 	for _, r := range activeRules(old) {

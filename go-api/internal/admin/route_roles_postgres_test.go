@@ -63,10 +63,20 @@ func TestRole39FeedbackAndIndependent(t *testing.T) {
  INSERT INTO v2_dispatch_global_member(user_id,group_id,joined_at) VALUES(15,2091,1);
  INSERT INTO v2_dispatch_investigation_member(root_id,origin_host,user_id,group_id) VALUES(2087,'range.example',42,2087);
  INSERT INTO v2_insider_rule(id,host,match_user_ids,created_at,updated_at) VALUES(26,'exception.example','["5","15","42"]',1,1),(27,'exception2.example','["150"]',1,1);`)
-	roleOldBody(t, f, 15, map[string]string{"vmess-7": "manual.example"})
-	if got := roleOld(t, f, 15); len(got) != 1 || got["vmess-7"].Group != 2091 {
-		t.Fatalf("unexpected overlap %v", got)
+	// A global host also wins before route migration. Its subscriber must
+	// keep their feedback membership without crediting it with the response.
+	roleOldBody(t, f, 15, map[string]string{"vmess-7": "exception.example"})
+	got := roleOld(t, f, 15)
+	if r := got["vmess-7"]; len(got) != 1 || r.Source != "insider" || r.Rule != 26 || r.Group != 0 || r.Host != "exception.example" {
+		t.Fatalf("global rule did not take priority %v", got)
 	}
+	f.exec(`UPDATE v2_insider_rule SET match_user_ids='["5","42"]' WHERE id=26`)
+	roleOldBody(t, f, 15, map[string]string{"vmess-7": "manual.example", "v2node-34": "independent.example"})
+	got = roleOld(t, f, 15)
+	if len(got) != 2 || got["vmess-7"].Group != 2091 || got["v2node-34"].Group != 0 {
+		t.Fatalf("unexpected routes after removing global override %v", got)
+	}
+	f.exec(`UPDATE v2_insider_rule SET match_user_ids='["5","15","42"]' WHERE id=26`)
 	before := f.snapshot("v2_entry_assignment", "v2_entry_routing", "v2_dispatch_investigation_group", "v2_dispatch_global_member")
 	p, err := MigrateRoutes(f.ctx, f.db, RouteMigration{Scope: 1})
 	if err != nil {

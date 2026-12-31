@@ -49,6 +49,10 @@ func main() {
 		if err := runResetTraffic(os.Args[2:]); err != nil {
 			exitWithErr(err)
 		}
+	case "entry-members":
+		if err := runEntryMembers(os.Args[2:]); err != nil {
+			exitWithErr(err)
+		}
 	case "migrate-routes":
 		if err := runMigrateRoutes(os.Args[2:]); err != nil {
 			exitWithErr(err)
@@ -120,6 +124,10 @@ func runInstall(args []string) error {
 }
 
 func runUpdate(args []string) error {
+	policy := strings.TrimSpace(os.Getenv("FOREST_ENTRY_UPGRADE"))
+	if policy != "" && policy != "auto" && policy != "skip" {
+		return errors.New("FOREST_ENTRY_UPGRADE 仅支持 auto 或 skip")
+	}
 	flags := flag.NewFlagSet("update", flag.ContinueOnError)
 	dsn := flags.String("dsn", "", "PostgreSQL DSN")
 	sqlPath := flags.String("sql", defaultSQLPath("update.pgsql.sql"), "update SQL file path")
@@ -146,7 +154,15 @@ func runUpdate(args []string) error {
 		return err
 	}
 	fmt.Printf("schema update finished: success=%d failed=%d\n", ok, failed)
-	return nil
+	if policy == "skip" {
+		fmt.Println("已按配置跳过入口成员转换")
+		return nil
+	}
+	report, err := adminsvc.UpgradeEntryRouting(context.Background(), db)
+	if err != nil {
+		return fmt.Errorf("入口成员转换未提交，请检查后重试: %w", err)
+	}
+	return printEntryMembers(report)
 }
 
 func runCreateAdmin(args []string) error {
@@ -747,6 +763,7 @@ func printUsage() {
   go run ./cmd/ops create-admin --admin-email=admin@example.com [--admin-password=xxx] [--dsn=...]
   go run ./cmd/ops seed-demo [--admin-email=admin@example.com] [--admin-password=xxx] [--dsn=...]
   go run ./cmd/ops reset-traffic [--dsn=...]
+  go run ./cmd/ops entry-members [--group=ID] [--rollback] [--confirm=REVIEWED_DIGEST]
   go run ./cmd/ops migrate-routes [--scope=ID] [--groups=27=1,14=2] [--infer-scopes] [--keep-direct [--keep-conditions]] [--confirm=REVIEWED_DIGEST]
   go run ./cmd/ops migrate-routes (--adopt-roles [--keep-direct] | --rollback) [--confirm=REVIEWED_DIGEST]
   go run ./cmd/ops migrate-config [--legacy-root=...] [--target-root=...]

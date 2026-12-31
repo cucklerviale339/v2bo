@@ -74,7 +74,9 @@ func TestEntryScopePriorityAndFallback(t *testing.T) {
 		{"independent", 1, true, false, false, false, "base.example", 0},
 		{"specific", 1, false, true, false, false, "special.example", 0},
 		{"specific with fixed", 1, false, true, true, false, "special.example", 0},
-		{"specific preserves existing global assignment", 1, false, true, true, true, "global.example", 45},
+		{"specific overrides feedback", 1, false, true, false, true, "special.example", 0},
+		{"specific overrides feedback and fixed", 1, false, true, true, true, "special.example", 0},
+		{"specific overrides feedback without binding", 0, false, true, false, true, "special.example", 0},
 		{"fixed", 1, false, false, true, false, "fixed.example", 0},
 		{"global", 1, false, false, false, true, "global.example", 45},
 		{"fixed ahead of global", 1, false, false, true, true, "fixed.example", 0},
@@ -104,6 +106,11 @@ func TestEntryScopePriorityAndFallback(t *testing.T) {
 			_, keep, hit := resolveSubscriptionNodeMatch(item, sel, in, []InvestigationAssignment{assignment}, serverFetchUser{ID: 11}, "", 100)
 			if !keep || fmt.Sprint(item["host"]) != test.want {
 				t.Fatal(item["host"], keep)
+			}
+			if test.inside {
+				if _, ok := item["host"].(AddressGroupHost); !ok {
+					t.Fatal("global override lost its provenance", item["host"])
+				}
 			}
 			if (hit == nil) != (test.group == 0) {
 				t.Fatal("routing provenance", hit)

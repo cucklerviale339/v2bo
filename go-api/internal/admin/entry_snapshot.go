@@ -44,13 +44,14 @@ type entryTransition struct {
 	Nodes         []string
 }
 type entryTrace struct {
-	Group        entryGroup
-	Relations    []entryRelation
-	Destinations []entryGroup
-	After        []entryRelation
-	RouteKeys    map[string][]string
-	Ownership    string
-	Failure      int64
+	FeedbackResidual string `json:",omitempty"`
+	Group            entryGroup
+	Relations        []entryRelation
+	Destinations     []entryGroup
+	After            []entryRelation
+	RouteKeys        map[string][]string
+	Ownership        string
+	Failure          int64
 }
 
 func entryDigest(x any) string {
@@ -99,9 +100,20 @@ func entryGroups(ctx context.Context, tx *sql.Tx, ids []int64) (map[int64]entryG
 }
 
 func entryRelations(ctx context.Context, tx *sql.Tx, ids []int64) ([]entryRelation, error) {
-	rows, err := tx.QueryContext(ctx, `SELECT m.root_id,m.origin_host,m.user_id,m.group_id,m.entry_version FROM v2_dispatch_investigation_member m
- WHERE cardinality($1::bigint[])=0 OR m.group_id=ANY($1::bigint[])
- UNION ALL SELECT 0,'*',user_id,group_id,entry_version FROM v2_dispatch_global_member WHERE cardinality($1::bigint[])=0 OR group_id=ANY($1::bigint[])
+	return queryEntryRelations(ctx, tx, ids, false)
+}
+
+func queryEntryRelations(ctx context.Context, tx *sql.Tx, ids []int64, byUser bool) ([]entryRelation, error) {
+	filter := "cardinality($1::bigint[])=0 OR group_id=ANY($1::bigint[])"
+	if byUser {
+		if len(ids) == 0 {
+			return nil, nil
+		}
+		filter = "user_id=ANY($1::bigint[])"
+	}
+	rows, err := tx.QueryContext(ctx, `SELECT root_id,origin_host,user_id,group_id,entry_version FROM v2_dispatch_investigation_member
+ WHERE `+filter+`
+ UNION ALL SELECT 0,'*',user_id,group_id,entry_version FROM v2_dispatch_global_member WHERE `+filter+`
  ORDER BY 1,2,3,4`, append([]int64{}, ids...))
 	if err != nil {
 		return nil, err
@@ -118,18 +130,53 @@ func entryRelations(ctx context.Context, tx *sql.Tx, ids []int64) ([]entryRelati
 	return list, rows.Err()
 }
 
+// Detail requests include previous members whose pending change still
+// needs evidence, and all competing assignments of those users. Mutation
+// plans and the site board always compare the complete site.
+func allocationDetailUsers(ctx context.Context, tx *sql.Tx, group int64) ([]int64, error) {
+	rows, err := tx.QueryContext(ctx, `SELECT user_id FROM v2_dispatch_investigation_member WHERE group_id=$1
+ UNION SELECT user_id FROM v2_dispatch_global_member WHERE group_id=$1
+ UNION SELECT x.user_id FROM v2_entry_expected x JOIN v2_entry_change c ON c.id=x.change_id
+ WHERE c.group_id=$1 OR (c.summary->>'Destination')::bigint=$1`, group)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	users := []int64{}
+	for rows.Next() {
+		var uid int64
+		if err = rows.Scan(&uid); err != nil {
+			return nil, err
+		}
+		users = append(users, uid)
+	}
+	return users, rows.Err()
+}
+
 func currentEntryState(ctx context.Context, tx *sql.Tx, now int64) (entryState, error) {
+	return readEntryState(ctx, tx, now, 0)
+}
+
+func readEntryState(ctx context.Context, tx *sql.Tx, now, detail int64) (entryState, error) {
 	var st entryState
 	var e error
 	if st.Groups, e = entryGroups(ctx, tx, nil); e != nil {
 		return st, e
 	}
-	if st.Relations, e = entryRelations(ctx, tx, nil); e != nil {
+	var ids []int64
+	if detail > 0 {
+		if ids, e = allocationDetailUsers(ctx, tx, detail); e != nil {
+			return st, e
+		}
+	}
+	if st.Relations, e = queryEntryRelations(ctx, tx, ids, detail > 0); e != nil {
 		return st, e
 	}
-	st.ByKey = make(map[entryKey]entryRelation, len(st.Relations))
-	for _, m := range st.Relations {
-		st.ByKey[m.entryKey] = m
+	if detail == 0 {
+		st.ByKey = make(map[entryKey]entryRelation, len(st.Relations))
+		for _, m := range st.Relations {
+			st.ByKey[m.entryKey] = m
+		}
 	}
 	// An expired account remains on the roster. A deleted account does not.
 	st.Accounts = make(map[int64]bool)
@@ -153,7 +200,11 @@ func currentEntryState(ctx context.Context, tx *sql.Tx, now int64) (entryState, 
 		return st, err
 	}
 	st.Omitted = map[int64]string{}
-	st.Routes, e = usersvc.EntryRoutesWithReasons(ctx, tx, now, st.Omitted)
+	if detail > 0 {
+		st.Routes, e = usersvc.EntryRoutesForUsers(ctx, tx, now, st.Omitted, ids)
+	} else {
+		st.Routes, e = usersvc.EntryRoutesWithReasons(ctx, tx, now, st.Omitted)
+	}
 	return st, e
 }
 

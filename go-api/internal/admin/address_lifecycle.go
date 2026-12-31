@@ -39,7 +39,7 @@ func addressUsage(ctx context.Context, tx *sql.Tx, id int64, out *AddressReport)
 		st := out.Rules[rule]
 		if st != nil {
 			row.Future = st.Future
-			row.Eligible = out.Snapshot == 0 && out.Enabled && enabled == 1 && archived == 0 && row.Idle >= 30 && st.Direct == 0 && st.Valid == 0 && !row.Future && len(st.Dependencies) == 0 && len(out.Linked) == 0 && len(out.Recovery[host]) == 0
+			row.Eligible = out.Snapshot == 0 && out.Enabled && enabled == 1 && archived == 0 && row.Idle >= 30 && st.Direct == 0 && st.Accounts == 0 && !st.Protected && !row.Future && len(st.Dependencies) == 0 && len(out.Linked) == 0 && len(out.RuleRecovery[rule]) == 0
 		}
 		out.Usage[rule] = row
 	}
@@ -131,10 +131,12 @@ type AddressPathEvent struct {
 }
 
 func (s *DBService) addressPath(ctx context.Context, uid int64) (any, error) {
-	if uid < 1 {
-		return nil, splitEditInvalid("请选择用户")
+	tx, err := s.addressMemberSnapshot(ctx, uid)
+	if err != nil {
+		return nil, err
 	}
-	rows, err := s.db.QueryContext(ctx, `WITH RECURSIVE links AS (
+	defer tx.Rollback()
+	rows, err := tx.QueryContext(ctx, `WITH RECURSIVE links AS (
  SELECT g.id,g.parent_id,g.root_id,g.created_at,g.lifecycle_role,g.name,COALESCE(NULLIF(g.ordinary_host,''),NULLIF(g.temporary_host,''),g.host) AS host,g.route_scope,g.active,COALESCE(m.origin_host,'*') origin,0 AS depth,ARRAY[g.id] seen,COALESCE(m.root_id,0) AS source_root,
  CASE WHEN g.ordinary_host<>'' THEN g.ordinary_host WHEN h.source_event=0 THEN h.host ELSE g.host END AS usual,
  CASE WHEN h.source_event=0 AND g.host<>h.host THEN g.host ELSE g.temporary_host END AS temporary
@@ -178,7 +180,7 @@ func (s *DBService) addressPath(ctx context.Context, uid int64) (any, error) {
 			roots = append(roots, k)
 		}
 		sqlText, args := buildInt64InQuery("SELECT id,root_id,group_id,kind,created_at FROM v2_dispatch_investigation_event WHERE root_id IN (%s) ORDER BY created_at DESC,id DESC LIMIT 40", roots)
-		e, err := s.db.QueryContext(ctx, sqlText, args...)
+		e, err := tx.QueryContext(ctx, sqlText, args...)
 		if err != nil {
 			return nil, err
 		}
@@ -194,7 +196,7 @@ func (s *DBService) addressPath(ctx context.Context, uid int64) (any, error) {
 			return nil, err
 		}
 	}
-	history, err := s.db.QueryContext(ctx, `SELECT id,root_id,origin_host,prior_group,next_group,prior_host,next_host,kind,at
+	history, err := tx.QueryContext(ctx, `SELECT id,root_id,origin_host,prior_group,next_group,prior_host,next_host,kind,at
  FROM v2_entry_timeline WHERE user_id=$1 ORDER BY id DESC LIMIT 100`, uid)
 	if err != nil {
 		return nil, err

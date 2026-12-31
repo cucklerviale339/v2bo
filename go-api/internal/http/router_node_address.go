@@ -7,6 +7,7 @@ import (
 	"net/http"
 	"strconv"
 	"strings"
+	"time"
 
 	"forest/go-api/internal/admin"
 	"forest/go-api/internal/session"
@@ -51,8 +52,34 @@ func handleAddressReport(w http.ResponseWriter, r *http.Request, sessions sessio
 		return
 	}
 	query := r.URL.Query()
-	id, _ := strconv.ParseInt(query.Get("id"), 10, 64)
-	detail, _ := strconv.ParseInt(query.Get("rule"), 10, 64)
+	for _, key := range []string{"mode", "rules", "filter", "host", "uid", "probe", "q", "page", "revision", "preview", "fresh", "from", "to"} {
+		if len(query[key]) > 1 {
+			writeJSON(w, 400, map[string]string{"message": "查询范围重复，请重新选择"})
+			return
+		}
+	}
+	for _, key := range []string{"preview", "fresh"} {
+		if query.Has(key) && query.Get(key) != "0" && query.Get(key) != "1" {
+			writeJSON(w, 400, map[string]string{"message": "预览或刷新参数无效"})
+			return
+		}
+	}
+	if len([]rune(query.Get("host"))) > 253 || len([]rune(query.Get("q"))) > 512 {
+		writeJSON(w, 400, map[string]string{"message": "入口或搜索内容过长"})
+		return
+	}
+	var id, detail, allocation int64
+	for key, val := range map[string]*int64{"id": &id, "rule": &detail, "allocation": &allocation} {
+		if !query.Has(key) {
+			continue
+		}
+		v, e := strconv.ParseInt(query.Get(key), 10, 64)
+		if e != nil || v < 0 || len(query[key]) != 1 || key == "allocation" && (v == 0 || query.Get("mode") != "members") {
+			writeJSON(w, 400, map[string]string{"message": "地址组、规则或分配编号无效"})
+			return
+		}
+		*val = v
+	}
 	if (id <= 0 && query.Get("mode") != "versions" && query.Get("mode") != "overview" && query.Get("mode") != "carriers") || detail < 0 || id < 0 {
 		writeJSON(w, 400, map[string]string{"message": "地址组或规则编号无效"})
 		return
@@ -69,12 +96,24 @@ func handleAddressReport(w http.ResponseWriter, r *http.Request, sessions sessio
 			ruleIDs[rid] = true
 		}
 	}
-	page, _ := strconv.Atoi(query.Get("page"))
-	uid, _ := strconv.ParseInt(query.Get("uid"), 10, 64)
-	probe, _ := strconv.ParseInt(query.Get("probe"), 10, 64)
-	from, _ := strconv.ParseInt(query.Get("from"), 10, 64)
-	to, _ := strconv.ParseInt(query.Get("to"), 10, 64)
-	report, err := reader.AddressPage(r.Context(), id, admin.AddressQuery{From: from, To: to, Page: page, Rule: detail, RuleIDs: ruleIDs, User: uid, Probe: probe, Mode: query.Get("mode"), Filter: query.Get("filter"), Host: query.Get("host"), Search: query.Get("q"), Preview: query.Get("preview") == "1", Fresh: query.Get("fresh") == "1"})
+	var pageNumber, uid, probe, from, to int64
+	for key, val := range map[string]*int64{"page": &pageNumber, "uid": &uid, "probe": &probe, "from": &from, "to": &to} {
+		if !query.Has(key) {
+			continue
+		}
+		v, e := strconv.ParseInt(query.Get(key), 10, 64)
+		if e != nil || v < 0 || key == "page" && v > 10000000 {
+			writeJSON(w, 400, map[string]string{"message": "页码、用户、探针或时间范围无效"})
+			return
+		}
+		*val = v
+	}
+	page := int(pageNumber)
+	report, err := reader.AddressPage(r.Context(), id, admin.AddressQuery{
+		From: from, To: to, Page: page, Rule: detail, RuleIDs: ruleIDs, User: uid, Probe: probe,
+		Mode: query.Get("mode"), Filter: query.Get("filter"), Host: query.Get("host"), Search: query.Get("q"),
+		Allocation: allocation, Revision: query.Get("revision"), Preview: query.Get("preview") == "1", Fresh: query.Get("fresh") == "1",
+	})
 	if err != nil {
 		handleAdminError(w, err)
 		return
@@ -288,8 +327,15 @@ func handleEntryOperations(w http.ResponseWriter, r *http.Request, sessions sess
 	switch r.Method {
 	case http.MethodGet:
 		var ids [3]int64
+		query := r.URL.Query()
+		for _, k := range []string{"address", "group", "before", "search", "events_only", "detail_only"} {
+			if len(query[k]) > 1 {
+				writeJSON(w, 400, map[string]string{"message": "分配范围重复，请重新选择"})
+				return
+			}
+		}
 		for i, k := range []string{"address", "group", "before"} {
-			v := r.URL.Query().Get(k)
+			v := query.Get(k)
 			if v == "" {
 				continue
 			}
@@ -299,15 +345,42 @@ func handleEntryOperations(w http.ResponseWriter, r *http.Request, sessions sess
 				return
 			}
 		}
-		ctx = admin.WithEntrySearch(ctx, r.URL.Query().Get("search"))
-		if r.URL.Query().Get("events_only") == "1" {
+		events, detail := query.Get("events_only"), query.Get("detail_only")
+		if (events != "" && events != "0" && events != "1") || (detail != "" && detail != "0" && detail != "1") ||
+			(events == "1" && ids[1] != 0) || (detail == "1" && (ids[1] == 0 || ids[2] != 0 || query.Get("search") != "")) {
+			writeJSON(w, 400, map[string]string{"message": "分配详情与事件范围不可混用"})
+			return
+		}
+		ctx = admin.WithEntrySearch(ctx, query.Get("search"))
+		if events == "1" {
 			ctx = admin.WithEventsOnly(ctx)
+		}
+		if detail == "1" {
+			ctx = admin.WithEntryDetail(ctx)
 		}
 		response, err = svc.EntryBoard(ctx, ids[0], ids[1], ids[2])
 	case http.MethodPost:
 		var cmd admin.EntryCommand
 		if !decodeStrictDNSFailoverJSON(w, r, &cmd) {
 			return
+		}
+		if cmd.Action == "deleteUnused" && (cmd.Mode == "preview" || cmd.Mode == "apply") {
+			// Two full projections can outlast the server's 15s default. Bound
+			// the transaction separately and reserve time to send the result.
+			// Unwrap only here, leaving other handlers and logging unchanged.
+			dst := w
+			if recorder, ok := w.(*statusRecorder); ok {
+				dst = recorder.ResponseWriter
+			}
+			deadline := time.Now().Add(45 * time.Second)
+			control := http.NewResponseController(dst)
+			if e := control.SetWriteDeadline(deadline.Add(5 * time.Second)); e != nil && !errors.Is(e, http.ErrNotSupported) {
+				writeJSON(w, http.StatusServiceUnavailable, map[string]string{"message": "无法准备删除核对，请稍后重试"})
+				return
+			}
+			var cancel context.CancelFunc
+			ctx, cancel = context.WithDeadline(ctx, deadline)
+			defer cancel()
 		}
 		response, err = svc.ManageEntry(ctx, cmd)
 	default:

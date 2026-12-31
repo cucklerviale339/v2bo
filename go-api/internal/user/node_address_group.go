@@ -12,6 +12,8 @@ import (
 type AddressGroupHost string
 
 type nodeAddressSelector struct {
+	paths      entryBranches
+	pathClass  map[string]int
 	bindings   map[string]int64
 	rules      map[int64][]nodeAddressRule
 	fixedHosts map[int64]string
@@ -19,6 +21,7 @@ type nodeAddressSelector struct {
 }
 
 type nodeAddressRule struct {
+	sourceID           int64 // synthetic catalog rules from an existing member binding only
 	ID                 int64
 	GroupID            int64
 	Host               string
@@ -133,6 +136,9 @@ ORDER BY b.server_type ASC, b.server_id ASC`, args...)
 		return nil, fmt.Errorf("iterate node address bindings: %w", err)
 	}
 
+	if err := selector.loadEntryBranches(ctx, q); err != nil {
+		return nil, err
+	}
 	return selector, nil
 }
 

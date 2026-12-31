@@ -24,6 +24,9 @@ type DispatchQueryer interface {
 // ownership for eligible subscribers in scoped mode.
 // IDs remain strings so JavaScript cannot round large identifiers.
 type DispatchEntry struct {
+	// Non-nil only in the internal, pre-investigation catalog. Distinguish
+	// ownership on attached and unrelated nodes with equal defaults.
+	paths        map[int64][]dispatchSpan
 	Host         string   `json:"host"`
 	UserIDs      []string `json:"user_ids"`
 	UserIDRanges []string `json:"user_id_ranges"`
@@ -32,6 +35,7 @@ type DispatchEntry struct {
 
 type dispatchSpan struct{ start, end int64 }
 type dispatchOwnership struct {
+	paths   map[int64][]dispatchSpan
 	spans   []dispatchSpan
 	sources map[string]struct{}
 }
@@ -147,6 +151,7 @@ func loadDispatchNodes(ctx context.Context, q DispatchQueryer) (dispatchNodes, e
 	if err != nil {
 		return dispatchNodes{}, err
 	}
+	addresses.indexEntryBranches()
 	nodes := dispatchNodes{addresses: addresses, insiders: insiders}
 	for _, table := range serverFetchTables {
 		independentColumn := "FALSE"
@@ -299,8 +304,11 @@ func configuredDispatchEntries(ctx context.Context, servers []map[string]any, ad
 		base, _ := server["host"].(string)
 		var group int64
 		var nodeRules []nodeAddressRule
+		key := nodeAddressServerKey(fmt.Sprint(server["type"]), mapInt64(server["id"]))
+		var paths entryBranches
 		if addresses != nil {
-			group = addresses.bindings[nodeAddressServerKey(fmt.Sprint(server["type"]), mapInt64(server["id"]))]
+			paths = addresses.paths
+			group = addresses.bindings[key]
 			// Fixed destinations are inventoried separately, never as origins.
 			if addresses.fixedHosts[group] != "" {
 				continue
@@ -324,7 +332,18 @@ func configuredDispatchEntries(ctx context.Context, servers []map[string]any, ad
 					if scope.rule.ID < 0 {
 						label = fmt.Sprintf("地址组 #%d 成员归属", group)
 					}
-					addDispatchOwnership(entries, host, subtractDispatchSpans(scope.spans, insiderCovered), label)
+					source := int64(-1)
+					if paths != nil {
+						switch {
+						case scope.rule.ID < 0:
+							source = scope.rule.sourceID
+						case len(scope.rule.ExtraNodes) > 0:
+							source = paths.source(key, 0, base)
+						default:
+							source = paths.source(rulePath(scope.rule.ID), 0, host)
+						}
+					}
+					addConfiguredOwnership(entries, host, subtractDispatchSpans(scope.spans, insiderCovered), label, source)
 				}
 			}
 			if cacheable {
@@ -332,7 +351,14 @@ func configuredDispatchEntries(ctx context.Context, servers []map[string]any, ad
 			}
 		}
 		remaining := subtractDispatchSpans([]dispatchSpan{{1, math.MaxInt64}}, mergeDispatchSpans(append(append([]dispatchSpan{}, insiderCovered...), addressCovered...)))
-		addDispatchOwnership(entries, base, remaining, fmt.Sprintf("节点管理 %s #%v", server["type"], server["id"]))
+		label := fmt.Sprintf("节点管理 %s #%v", server["type"], server["id"])
+		if paths == nil {
+			addDispatchOwnership(entries, base, remaining, label)
+		} else {
+			for slot, raw := range strings.Split(base, ",") {
+				addConfiguredOwnership(entries, raw, remaining, label, paths.source(key, slot+1, base))
+			}
+		}
 	}
 	return dispatchOwnershipEntries(entries), nil
 }
@@ -340,7 +366,10 @@ func configuredDispatchEntries(ctx context.Context, servers []map[string]any, ad
 func dispatchOwnershipEntries(entries map[string]*dispatchOwnership) []DispatchEntry {
 	result := make([]DispatchEntry, 0, len(entries))
 	for host, ownership := range entries {
-		entry := DispatchEntry{Host: host, UserIDs: []string{}, UserIDRanges: []string{}, Sources: []string{}}
+		for id, spans := range ownership.paths {
+			ownership.paths[id] = mergeDispatchSpans(spans)
+		}
+		entry := DispatchEntry{paths: ownership.paths, Host: host, UserIDs: []string{}, UserIDRanges: []string{}, Sources: []string{}}
 		for _, span := range mergeDispatchSpans(ownership.spans) {
 			if span.start == span.end {
 				entry.UserIDs = append(entry.UserIDs, strconv.FormatInt(span.start, 10))
@@ -435,6 +464,12 @@ func dispatchManagedHost(rule nodeAddressRule, base string) (string, bool) {
 }
 
 func addDispatchOwnership(entries map[string]*dispatchOwnership, config string, spans []dispatchSpan, source string) {
+	addConfiguredOwnership(entries, config, spans, source, -1)
+}
+
+// -1 is the old catalog, 0 an intentionally unassigned branch. Do not let
+// ownership on an attached node mask a direct address on a different node.
+func addConfiguredOwnership(entries map[string]*dispatchOwnership, config string, spans []dispatchSpan, source string, path int64) {
 	if len(spans) == 0 {
 		return
 	}
@@ -454,6 +489,12 @@ func addDispatchOwnership(entries map[string]*dispatchOwnership, config string, 
 		if entry == nil {
 			entry = &dispatchOwnership{sources: make(map[string]struct{})}
 			entries[host] = entry
+		}
+		if path >= 0 {
+			if entry.paths == nil {
+				entry.paths = map[int64][]dispatchSpan{}
+			}
+			entry.paths[path] = append(entry.paths[path], spans...)
 		}
 		entry.spans = append(entry.spans, spans...)
 		entry.sources[source] = struct{}{}

@@ -91,18 +91,6 @@ func editInvestigationMembers(ctx context.Context, tx *sql.Tx, g InvestigationGr
 	if feedback {
 		return editFeedbackRoster(ctx, tx, g, v.Host, ids, wanted)
 	}
-	base, err := usersvc.DispatchEntriesBeforeInvestigationFrom(ctx, tx)
-	if err != nil {
-		return out, err
-	}
-	assignments, err := usersvc.LoadInvestigationAssignments(ctx, tx, 0)
-	if err != nil {
-		return out, err
-	}
-	baseByHost := map[string]usersvc.DispatchEntry{}
-	for _, entry := range base {
-		baseByHost[entry.Host] = entry
-	}
 	existing := map[int64]bool{}
 	for _, id := range investigationGroupIDs(g) {
 		existing[id] = true
@@ -122,6 +110,21 @@ func editInvestigationMembers(ctx context.Context, tx *sql.Tx, g InvestigationGr
 	out.Changed = len(out.Added)+len(out.Removed) > 0
 	if !out.Changed && v.Host == g.Host {
 		return out, nil
+	}
+	// Re-evaluate every business of each retained, added or removed member.
+	// The complete before/after catalogs still verify users outside this set.
+	base, err := usersvc.DispatchEntriesBeforeInvestigationFrom(ctx, tx)
+	if err != nil {
+		return out, err
+	}
+	checked := append(append([]int64(nil), ids...), out.Removed...)
+	assignments, err := usersvc.LoadInvestigationAssignmentsForUsers(ctx, tx, checked)
+	if err != nil {
+		return out, err
+	}
+	baseByHost := map[string]usersvc.DispatchEntry{}
+	for _, entry := range base {
+		baseByHost[entry.Host] = entry
 	}
 	type transfer struct {
 		RootID int64  `json:"root_id"`
@@ -143,7 +146,7 @@ func editInvestigationMembers(ctx context.Context, tx *sql.Tx, g InvestigationGr
 			if a.OriginHost == "*" {
 				return out, splitEditInvalid(fmt.Sprintf("用户%d仍由旧全站分组管理，请先退出全站管理", a.UserID))
 			}
-			if usersvc.DispatchEntryContains(baseByHost[a.OriginHost], a.UserID) {
+			if baseByHost[a.OriginHost].OwnsMembership(a) {
 				if found[a.UserID] {
 					return out, splitEditInvalid("新增成员同时命中多个来源，请先核对具体业务关系")
 				}
@@ -159,7 +162,7 @@ func editInvestigationMembers(ctx context.Context, tx *sql.Tx, g InvestigationGr
 			}
 		}
 		if a.GroupID == g.ID {
-			if removed[a.UserID] && usersvc.DispatchEntryContains(baseByHost[a.OriginHost], a.UserID) {
+			if removed[a.UserID] && baseByHost[a.OriginHost].OwnsMembership(a) {
 				if found[a.UserID] {
 					return out, splitEditInvalid("移出成员同时命中多个来源，请先核对具体业务关系")
 				}
@@ -193,15 +196,8 @@ func editInvestigationMembers(ctx context.Context, tx *sql.Tx, g InvestigationGr
 	}
 	if len(detach) > 0 {
 		raw, _ := json.Marshal(detach)
-		var attached int
-		if err = tx.QueryRowContext(ctx, `SELECT count(*) FROM v2_entry_scope_member b
- JOIN v2_dispatch_investigation_member m USING(user_id,link_id)
- JOIN jsonb_to_recordset($1::jsonb) x(root_id bigint,origin_host text,user_id bigint,group_id bigint)
- ON (m.root_id,m.origin_host,m.user_id,m.group_id)=(x.root_id,x.origin_host,x.user_id,x.group_id)`, string(raw)).Scan(&attached); err != nil {
+		if err = releaseScopedMembers(ctx, tx, string(raw)); err != nil {
 			return out, err
-		}
-		if attached > 0 {
-			return out, splitEditInvalid("所选成员仍在按地址组分配，请直接转入目标组，不能单独移除")
 		}
 		if v.StopAdmission {
 			actor, _ := ctx.Value(addressActor{}).(int64)
@@ -293,18 +289,23 @@ func editFeedbackRoster(ctx context.Context, tx *sql.Tx, g InvestigationGroup, h
 		if err != sql.ErrNoRows {
 			return out, err
 		}
+		// Receipts have second precision. On a same-round re-entry start at
+		// the next full second, so a receipt from just before removal cannot
+		// be attributed to the new admission. First admissions are immediate.
 		if _, err = tx.ExecContext(ctx, `INSERT INTO v2_dispatch_global_member(user_id,group_id,joined_at)
-			SELECT value::bigint,$2,$3 FROM jsonb_array_elements_text($1::jsonb)`, string(added), g.ID, now); err != nil {
+			SELECT value::bigint,$2::bigint,$3::bigint + CASE WHEN EXISTS(
+ SELECT 1 FROM v2_dispatch_investigation_delivery d WHERE d.group_id=$2 AND d.generation=$4 AND d.user_id=value::bigint
+ ) THEN 1 ELSE 0 END FROM jsonb_array_elements_text($1::jsonb)`, string(added), g.ID, now, g.Generation); err != nil {
 			return out, err
 		}
 	}
+	// The old global row must still exist when releasing a pre-upgrade member.
+	changed := append(append([]int64(nil), out.Added...), out.Removed...)
+	if err := detachFeedbackUsers(ctx, tx, g.ID, changed); err != nil {
+		return out, err
+	}
 	if len(out.Removed) > 0 {
-		removed, _ := json.Marshal(out.Removed)
-		if _, err := tx.ExecContext(ctx, `DELETE FROM v2_dispatch_global_member WHERE group_id=$1
-			AND user_id IN(SELECT value::bigint FROM jsonb_array_elements_text($2::jsonb))`, g.ID, string(removed)); err != nil {
-			return out, err
-		}
-		if err := resetReleasedInvestigationBusinessGroups(ctx, tx, string(removed), now); err != nil {
+		if err := removeGlobalMembers(ctx, tx, g.ID, out.Removed); err != nil {
 			return out, err
 		}
 	}
@@ -313,7 +314,11 @@ func editFeedbackRoster(ctx context.Context, tx *sql.Tx, g InvestigationGroup, h
 	if err != nil {
 		return out, err
 	}
-	assignments, err := usersvc.LoadInvestigationAssignments(ctx, tx, 0)
+	checked := make([]int64, 0, len(out.ExpectedHosts))
+	for id := range out.ExpectedHosts {
+		checked = append(checked, id)
+	}
+	assignments, err := usersvc.LoadInvestigationAssignmentsForUsers(ctx, tx, checked)
 	if err != nil {
 		return out, err
 	}
@@ -333,17 +338,7 @@ func projectInvestigationMemberHosts(base []usersvc.DispatchEntry, assignments [
 	}
 	for id, hosts := range expected {
 		for _, entry := range base {
-			if !usersvc.DispatchEntryContains(entry, id) {
-				continue
-			}
-			host := entry.Host
-			for _, a := range byUser[id] {
-				if a.OriginHost == "*" || a.OriginHost == entry.Host {
-					host = a.Host
-					break
-				}
-			}
-			hosts[host] = true
+			entry.AddMemberDestinations(id, byUser[id], hosts)
 		}
 	}
 }

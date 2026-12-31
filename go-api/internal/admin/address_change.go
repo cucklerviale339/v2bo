@@ -66,7 +66,14 @@ func (s *DBService) ManageAddress(ctx context.Context, c AddressCommand) (Addres
 	default:
 		return AddressPlan{}, splitEditInvalid("请选择检查、预览或保存")
 	}
-	if c.Group <= 0 || c.Rule < 0 || c.Operation == "group" || c.Operation == "deleteGroup" || c.Operation == "toggleGroup" {
+	// Group writes still use the existing save/drop handlers. Inspection
+	// shares their exact preconditions, including dormant recovery references.
+	if c.Operation == "deleteGroup" || c.Operation == "toggleGroup" {
+		if c.Mode != "inspect" || c.Rule != 0 || c.Revision == "" {
+			return AddressPlan{}, splitEditInvalid("请刷新后核对地址组")
+		}
+	}
+	if c.Group <= 0 || c.Rule < 0 || c.Operation == "group" {
 		return AddressPlan{}, splitEditInvalid("无效的规则操作")
 	}
 	if c.Mode == "apply" && c.Revision == "" {

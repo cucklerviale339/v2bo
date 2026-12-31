@@ -123,32 +123,26 @@ func (s *DBService) applyInvestigation(ctx context.Context, tx *sql.Tx, g Invest
 	if !inScope {
 		return finish("不在当前生效范围，保留分组和地址，暂停自动处理")
 	}
-	pulled, recent := map[int64]bool{}, map[int64]bool{}
-	rows, err := tx.QueryContext(ctx, `SELECT d.user_id,bool_or(d.delivered_at >= $4::bigint-7200) FROM (
-SELECT group_id,generation,user_id,delivered_at FROM v2_dispatch_investigation_delivery WHERE group_id=$1 AND generation=$2
-UNION ALL
-SELECT group_id,generation,user_id,delivered_at FROM v2_dispatch_investigation_delivery_recent WHERE group_id=$1 AND generation=$2
-) d WHERE d.delivered_at>=$3 AND d.delivered_at<$4 GROUP BY d.user_id`, g.ID, g.Generation, g.EpochAt, evidence.First)
-	if err != nil {
-		return err
-	}
-	for rows.Next() {
-		var id int64
-		var isRecent bool
-		if err = rows.Scan(&id, &isRecent); err != nil {
-			break
-		}
-		pulled[id] = true
-		recent[id] = isRecent
-	}
-	if err == nil {
-		err = rows.Err()
-	}
-	rows.Close()
-	if err != nil {
-		return err
-	}
+	feedback := editableFeedbackRoster(g)
 	all := investigationGroupIDs(g)
+	catalog := all
+	if feedback {
+		all, err = feedbackRecipients(ctx, tx, g)
+		if err != nil {
+			return err
+		}
+		if len(all) == 0 {
+			return finish("没有有效下发的反馈成员，未使用备用入口")
+		}
+	}
+	pulled, recent, err := investigationPullsBefore(ctx, tx, g, all, evidence.First)
+	if err != nil {
+		return err
+	}
+	auditGroup := g
+	if feedback {
+		auditGroup = feedbackAuditGroup(g, all, pulled)
+	}
 	yes, no := investigationPullPartition(all, pulled)
 	recentIDs, olderIDs := investigationPullPartition(yes, recent)
 	accounts := newInvestigationDispatchAccounts(tx)
@@ -156,35 +150,7 @@ SELECT group_id,generation,user_id,delivered_at FROM v2_dispatch_investigation_d
 	if err != nil {
 		return err
 	}
-	kind := "filtered"
-	parts := []investigationPartition{}
-	switch {
-	case len(yes) == 0:
-		kind = "no_pulls"
-		parts = append(parts, investigationPartition{IDs: all, Kind: g.Kind})
-	case len(all) == 1:
-		// A previous non-recipient is eligible for screening in a later round.
-		// There is one recipient to isolate, not two halves (one empty).
-		groupKind := "candidate"
-		if len(recentIDs) > 0 {
-			groupKind = "recent"
-		}
-		parts = append(parts, investigationPartition{IDs: all, Kind: groupKind})
-	case len(no) == 0 && (len(recentIDs) == 0 || len(olderIDs) == 0):
-		kind = "bisected"
-		mid := (len(all) + 1) / 2
-		groupKind := "candidate"
-		if len(recentIDs) > 0 {
-			groupKind = "recent"
-		}
-		parts = append(parts, investigationPartition{IDs: all[:mid], Kind: groupKind}, investigationPartition{IDs: all[mid:], Kind: groupKind})
-	default:
-		for _, p := range []investigationPartition{{IDs: recentIDs, Kind: "recent"}, {IDs: olderIDs, Kind: "candidate"}, {IDs: no, Kind: "observation"}} {
-			if len(p.IDs) > 0 {
-				parts = append(parts, p)
-			}
-		}
-	}
+	kind, parts := investigationPartitions(g, all, yes, no, recentIDs, olderIDs)
 	role := g.LifecycleRole
 	if role == "stable" {
 		role = "ordinary"
@@ -265,9 +231,19 @@ SELECT group_id,generation,user_id,delivered_at FROM v2_dispatch_investigation_d
 		failoverReason = strings.TrimSuffix(failoverReason, "已整组切换备用入口") + "整组临时切换，保留常用入口"
 		role = g.LifecycleRole
 	}
+	primary := -1
+	if feedback {
+		primary = feedbackPrimary(parts)
+	}
 	for i := range parts {
 		p := &parts[i]
 		p.Name = investigationGroupName(p.Kind)
+		if feedback {
+			p.Name = "手动反馈 · " + p.Name
+			if i == primary {
+				p.Name = g.Name
+			}
+		}
 		if role == "review" {
 			p.Name = "老实人·复核"
 		}
@@ -303,7 +279,7 @@ SELECT group_id,generation,user_id,delivered_at FROM v2_dispatch_investigation_d
 	if err != nil {
 		return err
 	}
-	candidate := dispatchSplitCandidate{ID: g.MonitorID}
+	candidate := dispatchSplitCandidate{ID: g.MonitorID, RequireGlobal: feedback}
 	pool := []DispatchPoolSave{}
 	if needed > 0 {
 		pool, err = s.dispatchSplitPoolLimit(ctx, tx, refs, candidate, false, nil, needed)
@@ -319,14 +295,25 @@ SELECT group_id,generation,user_id,delivered_at FROM v2_dispatch_investigation_d
 					return err
 				}
 				if !recorded {
-					if err := investigationAudit(ctx, tx, g.RootID, g.ID, "branch_fault", evidence.First, map[string]any{"before": g, "generation": g.Generation, "pulled_ids": yes, "unpulled_ids": no, "evidence": evidence, "risk_narrowing": narrowing}); err != nil {
+					if err := investigationAudit(ctx, tx, g.RootID, g.ID, "branch_fault", evidence.First, map[string]any{"before": auditGroup, "generation": g.Generation, "pulled_ids": yes, "unpulled_ids": no, "evidence": evidence, "risk_narrowing": narrowing}); err != nil {
 						return err
 					}
 				}
 			}
+			if feedback {
+				return finish(fmt.Sprintf("手动反馈需要 %d 个同检测端口的健康空闲全站兼容 IP，当前可用 %d 个，未变更名单", needed, len(pool)))
+			}
 			return finish(fmt.Sprintf("等待 %d 个同检测端口的健康未占用备用 IP", needed))
 		}
 		pool = pool[:needed]
+	}
+	if feedback && evidence.Mode == "manual" {
+		if evidence.feedbackPreview == "" {
+			return finish("请先打开手动反馈详情，核对本轮分组预览")
+		}
+		if evidence.feedbackPreview != feedbackPreview(g, g.ConfigKey, all, pulled, recent, evidence) {
+			return finish("反馈名单、拉取记录或探针已变化，请重新核对后触发")
+		}
 	}
 	// Create FK bindings before taking pool row locks (probe reports use that
 	// same order). Savepoint makes a waiting state an all-or-nothing operation.
@@ -336,6 +323,11 @@ SELECT group_id,generation,user_id,delivered_at FROM v2_dispatch_investigation_d
 	now := time.Now().Unix()
 	moves := map[int64]string{}
 	attempt := func() error {
+		if feedback {
+			if e := confirmFeedbackRecipients(ctx, tx, g, all, evidence, pulled, recent); e != nil {
+				return e
+			}
+		}
 		trace, traceErr := captureEntryIncident(ctx, tx, g, all, evidence.First)
 		if traceErr != nil {
 			return traceErr
@@ -362,6 +354,23 @@ SELECT group_id,generation,user_id,delivered_at FROM v2_dispatch_investigation_d
 				if e := startTemporaryFailover(ctx, tx, trace, monitor, p.Host, now, failoverReason); e != nil {
 					return e
 				}
+			} else if i == primary {
+				// Leave dormant/protected rows on the same group and keep the
+				// editor URL valid. A new round prevents old receipts crossing IPs.
+				p.GroupID = g.ID
+				reason := "手动反馈已细分，等待新入口确认正常"
+				if kind == "no_pulls" {
+					reason = "本轮无人拉取，反馈名单不变，已更换入口"
+				} else if whole {
+					reason = "手动反馈整组切换，等待新入口确认正常"
+				}
+				if e := changeEntryHost(ctx, tx, g.ID, p.Host, monitor, now, reason); e != nil {
+					return e
+				}
+				if _, e := tx.ExecContext(ctx, `UPDATE v2_dispatch_investigation_group SET kind=$2,observation_repair_pending=false,
+ no_pull_count=no_pull_count+CASE WHEN $3::bool THEN 1 ELSE 0 END WHERE id=$1`, g.ID, p.Kind, kind == "no_pulls"); e != nil {
+					return e
+				}
 			} else if kind == "no_pulls" || whole {
 				p.GroupID = g.ID
 				name := g.Name
@@ -377,19 +386,46 @@ SELECT group_id,generation,user_id,delivered_at FROM v2_dispatch_investigation_d
 				}
 			} else {
 				name := investigationGroupName(p.Kind)
+				if feedback {
+					name = p.Name
+				}
 				if role == "review" && len(p.IDs) > 1 {
 					name = "老实人·复核"
 				}
-				manual := p.Kind == "confirmed" && proof != nil
-				if e := tx.QueryRowContext(ctx, `INSERT INTO v2_dispatch_investigation_group(root_id,parent_id,legacy_root_id,name,kind,host,monitor_id,manual_only,epoch_at,created_at,reason,route_scope,lifecycle_role,policy) VALUES($1,$2,$3,$4,$5,$6,$7,$8,$9,$9,$10,$11,$12,$13) RETURNING id`, g.RootID, g.ID, g.LegacyRootID, name, p.Kind, p.Host, monitor, manual, now, map[bool]string{true: "入口健康后仅此用户在首次失败前成功拉取，已确认故障；仅人工操作", false: "等待新入口确认正常"}[manual], g.RouteScope, role, g.Policy).Scan(&p.GroupID); e != nil {
+				confirmed := p.Kind == "confirmed" && proof != nil
+				if e := tx.QueryRowContext(ctx, `INSERT INTO v2_dispatch_investigation_group(root_id,parent_id,legacy_root_id,name,kind,host,monitor_id,manual_only,epoch_at,created_at,reason,route_scope,lifecycle_role,policy,roster_frozen) VALUES($1,$2,$3,$4,$5,$6,$7,$8,$9,$9,$10,$11,$12,$13,$14) RETURNING id`, g.RootID, g.ID, g.LegacyRootID, name, p.Kind, p.Host, monitor, confirmed || feedback, now, map[bool]string{true: "入口健康后仅此用户在首次失败前成功拉取，已确认故障；仅人工操作", false: "等待新入口确认正常"}[confirmed], g.RouteScope, role, g.Policy, feedback).Scan(&p.GroupID); e != nil {
 					return e
 				}
-				if manual {
+				if confirmed {
 					raw, _ := json.Marshal(proof)
 					if _, e := tx.ExecContext(ctx, `UPDATE v2_dispatch_investigation_group SET confirmation_proof=$2 WHERE id=$1`, p.GroupID, string(raw)); e != nil {
 						return e
 					}
 				}
+			}
+			if feedback {
+				if p.GroupID != g.ID {
+					selected := make(map[int64]bool, len(p.IDs))
+					for _, id := range p.IDs {
+						selected[id] = true
+					}
+					var rows []entryRelation
+					for _, rel := range trace.Relations {
+						if selected[rel.User] && rel.Origin == "*" {
+							rows = append(rows, rel)
+						}
+					}
+					if len(rows) != len(p.IDs) {
+						return splitEditInvalid("反馈名单发生变化，未提交细分")
+					}
+					if e := transferEntryRows(ctx, tx, rows, p.GroupID, true); e != nil {
+						return e
+					}
+				}
+				for _, id := range p.IDs {
+					moves[id] = p.Host
+				}
+				continue
 			}
 			raw, _ := json.Marshal(p.IDs)
 			table := "v2_dispatch_investigation_member"
@@ -403,6 +439,13 @@ SELECT group_id,generation,user_id,delivered_at FROM v2_dispatch_investigation_d
 				moves[id] = p.Host
 			}
 		}
+		if feedback {
+			for _, id := range catalog {
+				if _, screened := moves[id]; !screened {
+					moves[id] = parts[primary].Host
+				}
+			}
+		}
 		if needed > 0 {
 			selected, e := s.dispatchSplitPoolLimit(ctx, tx, refs, candidate, true, pool, needed)
 			if e != nil {
@@ -412,7 +455,7 @@ SELECT group_id,generation,user_id,delivered_at FROM v2_dispatch_investigation_d
 				return fmt.Errorf("备用 IP 健康或占用状态发生变化")
 			}
 		}
-		if (kind != "no_pulls" && !whole) || parts[0].MergeID > 0 {
+		if !feedback && ((kind != "no_pulls" && !whole) || parts[0].MergeID > 0) {
 			if _, e := tx.ExecContext(ctx, `UPDATE v2_dispatch_investigation_group SET active=FALSE,observation_repair_pending=FALSE,revision=revision+1,reason='本轮已完成筛选' WHERE id=$1`, g.ID); e != nil {
 				return e
 			}
@@ -513,7 +556,13 @@ SELECT group_id,generation,user_id,delivered_at FROM v2_dispatch_investigation_d
 			"whitelist_failed_over": "按老实人组故障转移策略保留成员并切换备用入口",
 			"whitelist_bisected":    "老实人组24小时内再次确认故障，按成员二分",
 		}[kind]
-		if e = investigationAudit(ctx, tx, g.RootID, g.ID, kind, evidence.First, map[string]any{"before": g, "pulled_ids": yes, "recent_ids": recentIDs, "older_ids": olderIDs, "recent_window_minutes": 120, "unpulled_ids": no, "partitions": parts, "evidence": evidence, "risk_narrowing": narrowing, "confirmation": proof, "reason": reason}); e != nil {
+		if feedback && kind == "filtered" {
+			reason = "手动反馈按本轮实际拉取记录细分，名单仍由人工维护"
+			if len(parts) == 1 {
+				reason = "手动反馈仅一名有效成员，换址后继续观察，名单仍由人工维护"
+			}
+		}
+		if e = investigationAudit(ctx, tx, g.RootID, g.ID, kind, evidence.First, map[string]any{"before": auditGroup, "pulled_ids": yes, "recent_ids": recentIDs, "older_ids": olderIDs, "recent_window_minutes": 120, "unpulled_ids": no, "partitions": parts, "evidence": evidence, "risk_narrowing": narrowing, "confirmation": proof, "reason": reason}); e != nil {
 			return e
 		}
 		if e = recordEntryIncident(ctx, tx, trace, parts, now); e != nil {
@@ -592,4 +641,70 @@ func verifyInvestigationMove(before, after []usersvc.DispatchEntry, old string, 
 		return fmt.Errorf("实际下发与预期分组不一致，已回滚全部改动")
 	}
 	return nil
+}
+
+// All screening paths share the same boundary and partition rules. A manual
+// preview must not create an incident or consume a standby address.
+func investigationPartitions(g InvestigationGroup, all, yes, no, recentIDs, olderIDs []int64) (string, []investigationPartition) {
+	kind := "filtered"
+	parts := []investigationPartition{}
+	switch {
+	case len(yes) == 0:
+		kind = "no_pulls"
+		parts = append(parts, investigationPartition{IDs: all, Kind: g.Kind})
+	case len(all) == 1:
+		// A previous non-recipient is eligible for screening in a later round.
+		// There is one recipient to isolate, not two halves (one empty).
+		groupKind := "candidate"
+		if len(recentIDs) > 0 {
+			groupKind = "recent"
+		}
+		parts = append(parts, investigationPartition{IDs: all, Kind: groupKind})
+	case len(no) == 0 && (len(recentIDs) == 0 || len(olderIDs) == 0):
+		kind = "bisected"
+		mid := (len(all) + 1) / 2
+		groupKind := "candidate"
+		if len(recentIDs) > 0 {
+			groupKind = "recent"
+		}
+		parts = append(parts, investigationPartition{IDs: all[:mid], Kind: groupKind}, investigationPartition{IDs: all[mid:], Kind: groupKind})
+	default:
+		for _, p := range []investigationPartition{{IDs: recentIDs, Kind: "recent"}, {IDs: olderIDs, Kind: "candidate"}, {IDs: no, Kind: "observation"}} {
+			if len(p.IDs) > 0 {
+				parts = append(parts, p)
+			}
+		}
+	}
+	return kind, parts
+}
+
+func investigationPullsBefore(ctx context.Context, tx *sql.Tx, g InvestigationGroup, ids []int64, cutoff int64) (map[int64]bool, map[int64]bool, error) {
+	pulled, recent := map[int64]bool{}, map[int64]bool{}
+	query := `SELECT d.user_id,bool_or(d.delivered_at >= $4::bigint-7200) FROM (
+SELECT user_id,delivered_at FROM v2_dispatch_investigation_delivery WHERE group_id=$1 AND generation=$2
+UNION ALL
+SELECT user_id,delivered_at FROM v2_dispatch_investigation_delivery_recent WHERE group_id=$1 AND generation=$2
+) d WHERE d.delivered_at>=$3 AND d.delivered_at<$4`
+	args := []any{g.ID, g.Generation, g.EpochAt, cutoff}
+	if editableFeedbackRoster(g) {
+		// A user can rejoin the same feedback group within a single round.
+		// Do not use receipts from their previous admission or another branch.
+		query += ` AND d.user_id=ANY($5::bigint[]) AND EXISTS(SELECT 1 FROM v2_dispatch_global_member w
+ WHERE w.group_id=$1 AND w.user_id=d.user_id AND d.delivered_at>=w.joined_at)`
+		args = append(args, ids)
+	}
+	rows, err := tx.QueryContext(ctx, query+" GROUP BY d.user_id", args...)
+	if err != nil {
+		return nil, nil, err
+	}
+	defer rows.Close()
+	for rows.Next() {
+		var id int64
+		var isRecent bool
+		if err = rows.Scan(&id, &isRecent); err != nil {
+			return nil, nil, err
+		}
+		pulled[id], recent[id] = true, isRecent
+	}
+	return pulled, recent, rows.Err()
 }

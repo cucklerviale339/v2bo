@@ -21,6 +21,8 @@ import (
 	"strings"
 	"time"
 
+	usersvc "forest/go-api/internal/user"
+
 	"golang.org/x/crypto/bcrypt"
 )
 
@@ -48,9 +50,10 @@ type UserListResult struct {
 }
 
 type UserLookupRequest struct {
-	Keyword string
-	IDs     []int64
-	Limit   int64
+	EntryOnly bool
+	Keyword   string
+	IDs       []int64
+	Limit     int64
 }
 
 type UserLookupRecord struct {
@@ -242,7 +245,21 @@ FROM v2_user
 WHERE %s
 ORDER BY %s
 LIMIT $%d`, strings.Join(clauses, " OR "), orderBy, len(args))
-	rows, err := s.db.QueryContext(ctx, query, args...)
+	var reader dispatchQueryer = s.db
+	var excluded func(int64) bool
+	if req.EntryOnly {
+		tx, err := s.db.BeginTx(ctx, &sql.TxOptions{Isolation: sql.LevelRepeatableRead, ReadOnly: true})
+		if err != nil {
+			return nil, err
+		}
+		defer tx.Rollback()
+		excluded, err = usersvc.AddressExclusions(ctx, tx)
+		if err != nil {
+			return nil, err
+		}
+		reader = tx
+	}
+	rows, err := reader.QueryContext(ctx, query, args...)
 	if err != nil {
 		return nil, fmt.Errorf("lookup admin users: %w", err)
 	}
@@ -254,7 +271,9 @@ LIMIT $%d`, strings.Join(clauses, " OR "), orderBy, len(args))
 		if err := rows.Scan(&item.ID, &item.Email); err != nil {
 			return nil, fmt.Errorf("scan admin user lookup: %w", err)
 		}
-		result = append(result, item)
+		if excluded == nil || !excluded(item.ID) {
+			result = append(result, item)
+		}
 	}
 	if err := rows.Err(); err != nil {
 		return nil, fmt.Errorf("iterate admin user lookup: %w", err)

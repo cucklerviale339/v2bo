@@ -22,6 +22,15 @@ func TestAddressTraceDistinguishesRulesAndOverrides(t *testing.T) {
 	if AddressTraceOf(ctx, server).Rule != 0 {
 		t.Fatal("insider wrongly credited")
 	}
+	service := &DBService{}
+	if err := service.RecordAddressDelivery(ctx, account.ID, []string{"private.example"}); err != nil {
+		t.Fatal(err)
+	}
+	trace := ctx.Value(addressTraceKey{}).(*addressTrace)
+	trace.reset(service, 23)
+	if trace.private {
+		t.Fatal("private status retained across requests")
+	}
 	ctx = WithAddressTrace(context.Background())
 	server["host"] = InvestigationHost{Value: "over.example", GroupID: 2}
 	traceSelection(ctx, sel, account, server, false, nil, true)

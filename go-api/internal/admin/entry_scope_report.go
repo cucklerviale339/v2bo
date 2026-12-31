@@ -41,12 +41,13 @@ func loadAddressScopeSummary(ctx context.Context, tx *sql.Tx, id int64, out *Add
 	if err != nil {
 		return err
 	}
-	summary := addressScopeSummary{
-		Bound: out.MaskedBound, Valid: out.MaskedValid, Overridden: out.MaskedValid,
-	}
+	// Build every drill-down count from the exact same visible members. The
+	// masked underlying relation stays in the database for future restoration.
+	var summary addressScopeSummary
 	if err = json.Unmarshal(raw, &summary.Migration); err != nil {
 		return err
 	}
+	summary.Migration.Before, summary.Migration.After, summary.Migration.Membership, summary.Migration.Backup = "", "", "", ""
 	for _, st := range out.Rules {
 		if st.Direct > 0 {
 			summary.DirectRules++
@@ -97,9 +98,6 @@ func checkScopeChange(ctx context.Context, tx *sql.Tx, old, next NodeAddressGrou
 		}
 		return bound, nil
 	}
-	if len(bound) == 0 {
-		return bound, nil
-	}
 	layout := u.NewAddressLayout(activeRules(next))
 	collisions := 0
 	for id := range bound {
@@ -118,6 +116,11 @@ func checkScopeChange(ctx context.Context, tx *sql.Tx, old, next NodeAddressGrou
 		if err != nil {
 			return nil, err
 		}
+		excluded, err := u.AddressExclusions(ctx, tx)
+		if err != nil {
+			return nil, err
+		}
+		protected := false
 		previous := u.NewAddressLayout(activeRules(old))
 		lost, eligible := 0, 0
 		for _, uid := range ids {
@@ -132,6 +135,10 @@ func checkScopeChange(ctx context.Context, tx *sql.Tx, old, next NodeAddressGrou
 			if after.ID != 0 && len(after.ExtraNodes) == 0 && u.NormalizeDispatchHost(before.Host) == u.NormalizeDispatchHost(after.Host) {
 				continue
 			}
+			if excluded(uid) {
+				protected = true
+				continue
+			}
 			lost++
 			if _, ok := slices.BinarySearch(valid, uid); ok {
 				eligible++
@@ -140,9 +147,12 @@ func checkScopeChange(ctx context.Context, tx *sql.Tx, old, next NodeAddressGrou
 		if lost > 0 {
 			p.Warnings = append(p.Warnings, fmt.Sprintf("%d 个账号的直发或回退地址将改变，其中 %d 人订阅有效。当前被覆盖的用户可能在解除覆盖后才受影响", lost, eligible))
 		}
+		if protected {
+			p.Warnings = append(p.Warnings, "另有受保护的回退配置会改变，未计入可见账号。请核对覆盖解除后的去向")
+		}
 	}
-	if old.Enabled != next.Enabled || old.FixedHost != next.FixedHost {
-		p.Warnings = append(p.Warnings, fmt.Sprintf("本次变更可能影响 %d 个按成员分配的账号，含当前无效订阅", len(bound)))
+	if len(bound) > 0 && (old.Enabled != next.Enabled || old.FixedHost != next.FixedHost) {
+		p.Warnings = append(p.Warnings, fmt.Sprintf("本次变更涉及 %d 条成员归属记录，含无效订阅及被覆盖的配置", len(bound)))
 	}
 	return bound, nil
 }

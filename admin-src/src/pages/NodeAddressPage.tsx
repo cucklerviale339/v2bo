@@ -21,7 +21,7 @@ import { apiGet, apiPost } from '../lib/api';
 import AddressReport from './AddressReport';
 import { GlobalSearch } from './AddressMembers';
 import { confirmChange, type Group } from './AddressShared';
-import { chooseGroup } from './AddressModel';
+import { addressTarget, chooseGroup } from './AddressModel';
 import { Overview } from './AddressOverview';
 import { VersionHistory, Review, type Action } from './AddressChange';
 import { UserEmailSelect, splitList, splitLines } from './AddressPicker';
@@ -182,7 +182,7 @@ function RuleList({ form, current, select }: { form: any; current: number; selec
                   </div>
                   <div className="form-col-12">
                     <Form.Item name={[field.name, 'match_user_ids']} label="明确用户">
-                      <UserEmailSelect />
+                      <UserEmailSelect entryOnly />
                     </Form.Item>
                   </div>
                   <div className="form-col-12">
@@ -215,9 +215,16 @@ function RuleList({ form, current, select }: { form: any; current: number; selec
 }
 
 export default function NodeAddressPage({path=''}:{path?:string}) {
-  const params = new URLSearchParams(path.split('?')[1]);
+  const [target, setTarget] = useState(() => addressTarget(path));
+  const clearTarget = (id?: number) => {
+    setTarget({ address: 0, host: '', allocation: 0, invalid: false });
+    // Keep browser refresh on the selected group without replaying an
+    // allocation, incident or host from the link that opened this page.
+    const next = '#/server/address' + (id ? '?address=' + id : '');
+    window.history.replaceState(null, '', next);
+  };
   const [rows, setRows] = useState<Group[]>([]);
-  const [selected, selectGroup] = useState<number>();
+  const [selected, selectGroup] = useState<number | undefined>(() => target.address || undefined);
   const [loading, setLoading] = useState(true);
   const [error, fail] = useState('');
   const [saving, setSaving] = useState(false);
@@ -234,6 +241,7 @@ export default function NodeAddressPage({path=''}:{path?:string}) {
   const [preview, togglePreview] = useState(false);
   const sequence = useRef(0);
   const group = chooseGroup(rows, selected);
+  const missing = target.invalid || (target.address > 0 && !rows.some((g) => g.id === target.address));
 
   const load = async (created?: string) => {
     const ticket = ++sequence.current;
@@ -246,6 +254,7 @@ export default function NodeAddressPage({path=''}:{path?:string}) {
       const list: Group[] = res.data;
       setRows(list);
       const added = created && list.find((g) => g.name === created && !rows.some((r) => r.id === g.id));
+      if (added) clearTarget(added.id);
       selectGroup((prev) => (added ? added.id : chooseGroup(list, prev)?.id));
       renew((v) => v + 1);
     } catch (e: any) {
@@ -255,6 +264,7 @@ export default function NodeAddressPage({path=''}:{path?:string}) {
     }
   };
   const changed = () => {
+    if (target.host || target.allocation) clearTarget(group?.id);
     review(undefined);
     openVersions(undefined);
     setEdit(null);
@@ -275,6 +285,7 @@ export default function NodeAddressPage({path=''}:{path?:string}) {
     setEdit(next);
   };
   const save = async () => {
+    if (saving) return;
     setSaving(true);
     try {
       await form.validateFields();
@@ -293,8 +304,7 @@ export default function NodeAddressPage({path=''}:{path?:string}) {
         }
       }
       if (edit.id) {
-        const res = await apiGet('/server/address/report', { id: edit.id }, { cache: 'no-store' });
-        allow(!!res.data?.CanPreview && !!res.data?.Enabled && !!edit.enabled);
+        allow(!!edit.enabled);
         review({ group: edit.id, operation: 'batch', revision: edit.revision, config: savePayload(draft) });
         return;
       }
@@ -311,7 +321,8 @@ export default function NodeAddressPage({path=''}:{path?:string}) {
   const drop = async (row: any) => {
     await apiPost('/server/address/drop', { id: row.id, revision: row.revision }, { form: true });
     message.success('已删除');
-    load();
+    clearTarget();
+    void load();
   };
 
   const toggleEnabled = async (row: any, enabled: boolean) => {
@@ -335,11 +346,15 @@ export default function NodeAddressPage({path=''}:{path?:string}) {
   };
 
   const remove = async () => {
-    if (!group) return;
+    if (!group || togglingID) return;
+    setTogglingID(group.id);
     try {
       if (await confirmChange(group, '删除')) await drop(group);
     } catch (e: any) {
       message.error(e.message || '删除失败');
+      void load();
+    } finally {
+      setTogglingID(undefined);
     }
   };
   const actions: Record<string, () => void> = {
@@ -352,6 +367,16 @@ export default function NodeAddressPage({path=''}:{path?:string}) {
     hosts: () => openOverview({ view: 'hosts' }),
     issues: () => openOverview({ view: 'issues' }),
   };
+  if (missing && !loading && !error) {
+    return (
+      <Alert
+        type="warning"
+        showIcon
+        message={target.invalid ? '入口链接中的编号或地址无效' : '地址组 #' + target.address + ' 已删除或不存在'}
+        action={<Button onClick={() => clearTarget()}>返回入口列表</Button>}
+      />
+    );
+  }
   return (
     <div className="legacy-page node-address-page">
       <div className="content-heading ar-heading">
@@ -367,13 +392,15 @@ export default function NodeAddressPage({path=''}:{path?:string}) {
                   showSearch
                   optionFilterProp="label"
                   value={group.id}
+                  disabled={loading || !!togglingID}
                   onChange={(v) => {
+                    clearTarget(v);
                     selectGroup(v);
                     togglePreview(false);
                   }}
                   options={rows.map((g) => ({
                     value: g.id,
-                    label: g.name + '  ·  #' + g.id + (g.enabled ? '' : '（停用）'),
+                    label: g.name + '  ·  #' + g.id + (!g.enabled ? '（停用）' : g.fixed_host ? '（统一入口）' : ''),
                   }))}
                 />
               ) : (
@@ -389,7 +416,7 @@ export default function NodeAddressPage({path=''}:{path?:string}) {
           )}
         </div>
         <div className="ar-head-actions">
-          {group && !preview && <GlobalSearch groups={rows} current={group} />}
+          {group && !preview && <GlobalSearch key={group.id} groups={rows} current={group} />}
           {group && !preview && (
             <Dropdown
               trigger={['click']}
@@ -421,11 +448,13 @@ export default function NodeAddressPage({path=''}:{path?:string}) {
       <Spin spinning={loading}>
         {error ? (
           <Alert type="error" message={error} action={<Button onClick={() => void load()}>重试</Button>} />
-        ) : group ? (
+        ) : group && !missing ? (
           <AddressReport
-            key={group.id}
-            initialGroup={Number(params.get('allocation')) || 0}
-            initialHost={params.get('host') || ''}
+            key={[group.id, group.enabled, +preview].join(':')}
+            initialAddress={target.address}
+            initialGroup={preview ? 0 : target.allocation}
+            initialHost={preview ? '' : target.host}
+            clearTarget={() => clearTarget(group.id)}
             group={group}
             changed={changed}
             refresh={epoch}
@@ -468,7 +497,10 @@ export default function NodeAddressPage({path=''}:{path?:string}) {
                 ? '新建地址组'
                 : '地址组设置 · #' + edit.id
           }
-          onCancel={() => setEdit(null)}
+          onCancel={() => !saving && setEdit(null)}
+          closable={!saving}
+          keyboard={!saving}
+          cancelButtonProps={{ disabled: saving }}
           onOk={save}
           okText={edit.id ? '核对变更' : '创建'}
           cancelText="取消"

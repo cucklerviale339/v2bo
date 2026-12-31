@@ -112,8 +112,9 @@ func ProjectDispatchRisk(events []DispatchRiskEvent) ([]*DispatchRiskCase, []*Di
 			m.ClearedEventID, m.ClearedAt = e.ID, e.CreatedAt
 		}
 	}
+	var decoder dispatchRiskDecoder
 	for _, e := range ordered {
-		p, err := decodeDispatchRiskPayload(e.Kind, e.Payload)
+		p, err := decoder.decode(e.Kind, e.Payload)
 		if err != nil {
 			return nil, nil, &DispatchRiskHistoryIssue{EventID: e.ID, RootID: e.RootID, GroupID: e.GroupID, Kind: e.Kind, cause: err}
 		}

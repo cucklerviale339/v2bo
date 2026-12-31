@@ -11,7 +11,8 @@ import (
 )
 
 type AddressReport struct {
-	Scope                          *addressScopeSummary `json:",omitempty"`
+	GroupReceipts                  map[string]AddressReceiptCounts `json:",omitempty"`
+	Scope                          *addressScopeSummary            `json:",omitempty"`
 	Temporary                      map[string]int
 	Origins                        map[string]*AddressOriginCounts `json:",omitempty"`
 	Other, DirectAndCovered        int
@@ -26,6 +27,7 @@ type AddressReport struct {
 	Risk, Partial, Unknown int
 	Linked                 []int64
 	Recovery               map[string][]int64
+	RuleRecovery           map[int64][]int64
 	Health                 map[string]string
 	Roles                  map[int64]string
 }
@@ -62,7 +64,7 @@ func addressOriginsByHost(members []usersvc.AddressMember) map[string]*AddressOr
 				row = &AddressOriginCounts{Sources: map[string]int{}, Groups: map[int64]int{}, DirectRules: map[int64]int{}}
 				out[r.Host] = row
 			}
-			if m.Rule == 0 && m.BoundGroup == 0 && !hosts[r.Host] {
+			if m.Rule == 0 && m.BoundGroup == 0 && (!m.PathMode || r.Source == "节点原址") && !hosts[r.Host] {
 				hosts[r.Host] = true
 				row.Unmatched++
 			}
@@ -88,12 +90,15 @@ func monitorLabel(m DispatchMonitor) string {
 	if m.Deleted {
 		return "已删除"
 	}
-	if !m.Enabled || len(m.States) == 0 {
+	if !m.Enabled {
 		return "未监控"
+	}
+	if len(m.States) == 0 {
+		return "数据不足"
 	}
 	failures, unknown := 0, 0
 	for _, state := range m.States {
-		if state.Stale || !state.Online || state.Success == nil {
+		if state.Stale || !state.Online || state.ReportedAt == nil || *state.ReportedAt <= 0 || state.Success == nil {
 			unknown++
 		} else if !*state.Success {
 			failures++
@@ -131,7 +136,6 @@ func (s *DBService) NodeAddressReport(ctx context.Context, id, detail int64, pre
 }
 func (s *DBService) addressReportTx(ctx context.Context, tx *sql.Tx, id, detail int64, preview bool) (AddressReport, error) {
 	var out AddressReport
-	var err error
 	allow := addressPreviewAllowed()
 	if preview && !allow {
 		return out, splitEditInvalid("当前未开放此预览")
@@ -143,21 +147,33 @@ func (s *DBService) addressReportTx(ctx context.Context, tx *sql.Tx, id, detail 
 	if len(config) != 1 {
 		return out, errors.New("地址组已变更，请刷新配置")
 	}
-	enabled := config[0].Enabled == 1
-	out.Revision = config[0].Revision
-	out.Generated = time.Now().Unix()
 	at, snapshot := addressClock()
+	return s.addressReportFor(ctx, tx, usersvc.NewAddressReportReader(tx, at), config[0], detail, preview, at, snapshot)
+}
+
+func (s *DBService) addressReportFor(ctx context.Context, tx *sql.Tx, reader *usersvc.AddressReportReader, config NodeAddressGroupRecord, detail int64, preview bool, at, snapshot int64) (AddressReport, error) {
+	var out AddressReport
+	var err error
+	enabled, id := config.Enabled == 1, config.ID
+	out.Revision = config.Revision
+	out.Generated = time.Now().Unix()
 	out.Snapshot = snapshot
-	out.AddressReport, err = usersvc.AddressGroupReport(ctx, tx, id, detail, at, enabled, preview)
+	out.AddressReport, err = reader.Read(ctx, id, detail, enabled, preview, nil)
 	if err != nil {
 		return out, err
 	}
-	out.CanPreview = allow
+	out.CanPreview = addressPreviewAllowed()
 	if err = loadAddressScopeSummary(ctx, tx, id, &out); err != nil {
 		return out, err
 	}
 	if detail == -1 {
 		out.Origins = addressOriginsByHost(out.All)
+		if enabled && !preview && out.Covered > 0 {
+			out.GroupReceipts, err = addressGroupReceipts(ctx, tx, id, at, out.All)
+			if err != nil {
+				return out, err
+			}
+		}
 		out.SourceUsers = map[string]int{}
 		for _, m := range out.All {
 			if !m.Valid || m.Outside || len(m.Routes) == 0 {
@@ -181,40 +197,8 @@ func (s *DBService) addressReportTx(ctx context.Context, tx *sql.Tx, id, detail 
 	out.Health = map[string]string{}
 	out.Roles = map[int64]string{}
 	out.Monitors = map[string]DispatchMonitor{}
-	out.Recovery = map[string][]int64{}
-	hostKeys := map[string]map[string]bool{}
-	for _, r := range config[0].Rules {
-		h := usersvc.NormalizeDispatchHost(r.Host)
-		if h == "" {
-			continue
-		}
-		if hostKeys[h] == nil {
-			hostKeys[h] = map[string]bool{}
-		}
-		hostKeys[h][r.Host] = true
-	}
-	refs, err := tx.QueryContext(ctx, `SELECT DISTINCT m.origin_host,g.id FROM v2_dispatch_investigation_member m JOIN v2_dispatch_investigation_group g ON g.id=m.group_id WHERE g.active AND g.route_scope='business'
- AND NOT EXISTS(SELECT 1 FROM v2_entry_scope_member b WHERE b.address_id=$1 AND b.user_id=m.user_id)
- ORDER BY 2,1`, id)
-	if err != nil {
+	if err = loadAddressRecovery(ctx, tx, config, &out); err != nil {
 		return out, err
-	}
-	for refs.Next() {
-		var host string
-		var gid int64
-		if err := refs.Scan(&host, &gid); err != nil {
-			refs.Close()
-			return out, err
-		}
-		for raw := range hostKeys[usersvc.NormalizeDispatchHost(host)] {
-			if ids := out.Recovery[raw]; len(ids) == 0 || ids[len(ids)-1] != gid {
-				out.Recovery[raw] = append(ids, gid)
-			}
-		}
-	}
-	refs.Close()
-	if refs.Err() != nil {
-		return out, refs.Err()
 	}
 
 	hosts := map[string]bool{}
@@ -274,6 +258,11 @@ func (s *DBService) addressReportTx(ctx context.Context, tx *sql.Tx, id, detail 
 	}
 	if err := addressUsage(ctx, tx, id, &out); err != nil {
 		return out, err
+	}
+	// The roll-up never renders carrier details, temporary recipient
+	// counts or individual health filters.
+	if detail == -2 {
+		return out, nil
 	}
 	out.Carriers = map[int64]string{}
 	carriers, err := carrierRecords(ctx, tx)

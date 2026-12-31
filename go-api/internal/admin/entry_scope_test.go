@@ -83,7 +83,7 @@ func TestPostgresEntryScopeGuardAndIndependentRules(t *testing.T) {
 		t.Fatal(e)
 	}
 	r, err := f.s.NodeAddressReport(ctx, 1, -1, false)
-	if err != nil || r.Scope == nil || r.Scope.Assigned != 6 || r.Scope.Overridden != 1 || r.Direct != 1 {
+	if err != nil || r.Scope == nil || r.Scope.Assigned != 6 || r.Scope.Overridden != 0 || r.Scope.Bound != 6 || r.MaskedBound != 1 || r.MaskedValid != 1 || r.Direct != 1 {
 		t.Fatal("mask", err, r.Scope)
 	}
 	f.assertUserHosts(11, "inside.example")
@@ -140,7 +140,7 @@ func TestPostgresEntryScopeGuardAndIndependentRules(t *testing.T) {
 func TestPostgresEntryScopeNewAdmissionsMoveOnlyWinningIDs(t *testing.T) {
 	f, ctx, g, _ := entryFixture(t)
 	f.enableLifecycle()
-	migrateFixture(t, ctx, f)
+	releasePathFixture(t, ctx, f)
 	f.exec(`INSERT INTO v2_node_address_rule(group_id,host,match_user_ids,created_at,updated_at)
  VALUES(1,'dedicated.example','["19"]',1,1);
  INSERT INTO v2_user(id,email,password,uuid,token,group_id,plan_id,transfer_enable,created_at,updated_at)

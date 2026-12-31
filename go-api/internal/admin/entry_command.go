@@ -12,6 +12,8 @@ import (
 )
 
 type EntryCommand struct {
+	// An explicit selection only. An omitted list never means "all groups".
+	Targets                           []int64 `json:",omitempty"`
 	Mode                              string
 	Action                            string
 	Group, Address, Root, Pool, Event int64
@@ -22,6 +24,7 @@ type EntryCommand struct {
 	Rebind                            bool
 }
 type EntryResult struct {
+	Removal                                                                    *EntryRemoval `json:",omitempty"`
 	Tracked                                                                    int
 	Linked                                                                     []int64
 	MonitorBefore, MonitorAfter                                                int64
@@ -33,20 +36,22 @@ type EntryResult struct {
 }
 type entryPlan struct {
 	EntryResult
-	cmd         EntryCommand
-	state       entryState
-	group       entryGroup
-	pool        DispatchPoolSave
-	poolVersion int64
-	original    entryTrace
-	moves       []entryRelation
-	after       []entryRelation
-	target      map[entryKey]int64
-	touched     []int64
-	incident    entryIncident
-	chain       []entryChainLink
-	actor       int64
-	version     string
+	cmd            EntryCommand
+	state          entryState
+	group          entryGroup
+	pool           DispatchPoolSave
+	poolVersion    int64
+	original       entryTrace
+	moves          []entryRelation
+	after          []entryRelation
+	target         map[entryKey]int64
+	touched        []int64
+	downloads      []int64
+	downloadDigest string
+	incident       entryIncident
+	chain          []entryChainLink
+	actor          int64
+	version        string
 }
 type entryDetail struct {
 	Before, After []entryRelation
@@ -76,8 +81,15 @@ func (s *DBService) ManageEntry(ctx context.Context, c EntryCommand) (EntryResul
 	if c.Rebind && (c.Action != "return" || c.Note == "") {
 		return out, splitEditInvalid("重新核对监控仅适用于回切，请填写复核原因")
 	}
+	if c.Action != "deleteUnused" && len(c.Targets) != 0 {
+		return out, splitEditInvalid("只有删除零下发组可以指定多个分组")
+	}
 	switch c.Action {
-	case "batch", "whole", "maintain", "return", "keep", "mark", "restore", "dismiss":
+	case "deleteUnused":
+		if err := validateRemoval(c); err != nil {
+			return out, err
+		}
+	case "batch", "whole", "maintain", "return", "keep", "mark", "restore", "dismiss", "deleteEmpty":
 	default:
 		return out, splitEditInvalid("未知入口操作")
 	}
@@ -128,13 +140,22 @@ func (s *DBService) ManageEntry(ctx context.Context, c EntryCommand) (EntryResul
 			return out, err
 		}
 	}
+	if apply && c.Action == "deleteUnused" {
+		if err = lockRemoval(ctx, tx, c.Targets); err != nil {
+			return out, err
+		}
+	}
 	asOf, _ := addressClock()
 	st, err := currentEntryState(ctx, tx, asOf)
 	if err != nil {
 		return out, err
 	}
 	p := entryPlan{cmd: c, actor: actor, state: st, group: st.Groups[c.Group], target: map[entryKey]int64{}, EntryResult: EntryResult{Action: c.Action, Group: c.Group, Event: c.Event, At: time.Now().Unix(), Reasons: map[string]int{}}}
-	if c.Action == "mark" || c.Action == "restore" || c.Action == "dismiss" {
+	if c.Action == "deleteUnused" {
+		err = planUnusedRemoval(ctx, tx, &p, asOf)
+	} else if c.Action == "deleteEmpty" {
+		err = planEmptyEntry(ctx, tx, &p)
+	} else if c.Action == "mark" || c.Action == "restore" || c.Action == "dismiss" {
 		err = s.planEntryIncident(ctx, tx, &p)
 	} else {
 		err = s.planEntryRoute(ctx, tx, &p)
@@ -172,7 +193,11 @@ func (s *DBService) ManageEntry(ctx context.Context, c EntryCommand) (EntryResul
 			return out, e
 		}
 	}
-	if c.Action == "mark" || c.Action == "restore" || c.Action == "dismiss" {
+	if c.Action == "deleteUnused" {
+		err = removeUnusedAllocations(ctx, tx, &p)
+	} else if c.Action == "deleteEmpty" {
+		err = deleteEmptyEntry(ctx, tx, &p)
+	} else if c.Action == "mark" || c.Action == "restore" || c.Action == "dismiss" {
 		err = s.applyEntryIncident(ctx, tx, &p)
 	} else {
 		err = s.applyEntryRoute(ctx, tx, &p)
@@ -184,6 +209,11 @@ func (s *DBService) ManageEntry(ctx context.Context, c EntryCommand) (EntryResul
 	next, err := currentEntryState(ctx, tx, latest)
 	if err != nil {
 		return out, err
+	}
+	if p.Removal != nil {
+		if err = verifyUnusedRemoval(ctx, tx, &st, next, &p, latest); err != nil {
+			return out, err
+		}
 	}
 	if err = verifyEntryChange(st, next, p.target); err != nil {
 		return out, err
@@ -200,6 +230,10 @@ func (s *DBService) ManageEntry(ctx context.Context, c EntryCommand) (EntryResul
 	}
 	detail := entryDetail{Before: p.moves}
 	groups := map[int64]bool{c.Group: true}
+	if p.Removal != nil {
+		// The deletion audit is a count and group numbers, not a second roster.
+		groups = nil
+	}
 	for _, m := range p.moves {
 		n := next.ByKey[m.entryKey]
 		detail.After = append(detail.After, n)
@@ -222,13 +256,19 @@ func (s *DBService) ManageEntry(ctx context.Context, c EntryCommand) (EntryResul
 	if err = storeEntryChange(ctx, tx, actor, c.Request, fingerprint, &p.EntryResult, detail); err != nil {
 		return out, err
 	}
-	if err = investigationAudit(ctx, tx, p.group.Root, c.Group, "entry_"+c.Action, 0, map[string]any{"change_id": p.ID, "source_event": c.Event, "actor": actor, "note": c.Note, "count": p.Selected, "target_group_id": p.Destination}); err != nil {
+	if p.Removal != nil {
+		err = auditUnusedRemoval(ctx, tx, &p)
+	} else {
+		err = investigationAudit(ctx, tx, p.group.Root, c.Group, "entry_"+c.Action, 0, map[string]any{"change_id": p.ID, "source_event": c.Event, "actor": actor, "note": c.Note, "count": p.Selected, "target_group_id": p.Destination})
+	}
+	if err != nil {
 		return out, err
 	}
 	if err = tx.Commit(); err != nil {
 		return out, err
 	}
 	s.invalidateDispatchCatalog()
+	s.addressCache.clear()
 	return p.EntryResult, nil
 }
 

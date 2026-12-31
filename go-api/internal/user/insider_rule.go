@@ -94,6 +94,17 @@ func readInsiderSelector(ctx context.Context, q DispatchQueryer, scoped bool) (*
 	return selector, rows.Err()
 }
 
+func (s *insiderSelector) prepareIndex() {
+	if s == nil || s.index != nil {
+		return
+	}
+	rules := make([]nodeAddressRule, 0, len(s.rules))
+	for _, rule := range s.rules {
+		rules = append(rules, rule.nodeAddressRule)
+	}
+	s.index = indexDispatchRules(rules)
+}
+
 func (s *insiderSelector) Resolve(userID int64) (nodeAddressRule, bool) {
 	if s == nil {
 		return nodeAddressRule{}, false

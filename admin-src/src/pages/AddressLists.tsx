@@ -5,6 +5,7 @@ import type { Report, Rule } from './AddressShared';
 import type { Scope } from './AddressMembers';
 import {
   nfmt,
+  deliverySummary,
   priority,
   fallbackBreakdown,
   rulePurpose,
@@ -130,28 +131,18 @@ export function EntryList({
       selected: filter ? (row.sources.find(([k]) => k === filter)?.[1] ?? 0) : row.Total,
     }))
     .filter((row) => row.selected > 0);
+  const receipts = !filter && !preview && !!d.GroupReceipts;
   const sourceOptions = Array.from(new Set(rows.flatMap((h) => h.sources.map(([v]) => v))));
   const empty = needle ? '没有符合条件的下发入口' : '本组暂无下发入口';
   return (
     <>
       <div className="ar-list-bar">
         <div className="ar-summary">
-          <button type="button" onClick={() => inspect({ filter: '有效订阅' })}>
-            本组有效用户 <b>{nfmt(d.Total)}</b>
-          </button>
-          <button type="button" onClick={() => inspect({ filter: '分组覆盖' })}>
-            分组下发 <b>{nfmt(d.Covered)}</b>
-          </button>
-          <button type="button" onClick={() => inspect({ filter: '直发' })}>
-            规则直发 <b>{nfmt(d.Direct)}</b>
-          </button>
-          {d.Other > 0 && (
-            <Tooltip title="收到入口但没有规则直发或分组覆盖的用户">
-              <button type="button" onClick={() => inspect({ filter: '其他来源' })}>
-                其他来源 <b>{nfmt(d.Other)}</b>
-              </button>
-            </Tooltip>
-          )}
+          {deliverySummary(d).map(([key, label, n]) => (
+            <button key={key} type="button" onClick={() => inspect({ filter: key })}>
+              {label} <b>{nfmt(n)}</b>
+            </button>
+          ))}
           <button type="button" className="ar-summary-more" onClick={stats}>
             统计详情 <RightOutlined />
           </button>
@@ -215,8 +206,8 @@ export function EntryList({
             ),
           },
           {
-            title: filter ? sourceText(filter) + '人数' : '有效用户',
-            width: '23%',
+            title: filter ? sourceText(filter) + '人数' : '预计下发',
+            width: receipts ? '17%' : '23%',
             sorter: (a, b) => a.selected - b.selected,
             defaultSortOrder: 'descend',
             showSorterTooltip: false,
@@ -244,8 +235,28 @@ export function EntryList({
             ),
           },
           {
+            title: (
+              <Tooltip title="当前有效用户中，近 24 小时成功返回同一分组、节点和版本的人数。按用户去重，缺少分组凭据时显示横线。">
+                <span className="ar-receipt-head">分组回执 · 24h</span>
+              </Tooltip>
+            ),
+            hidden: !receipts,
+            width: '16%',
+            responsive: ['lg'],
+            render: (_, r) => {
+              const recent = d.GroupReceipts?.[r.host];
+              if (!recent) return <span className="ar-dim">—</span>;
+              return countButton(
+                recent.Users,
+                { filter: '近24小时分组回执', host: r.host },
+                inspect,
+                r.host + ' 近 24 小时分组回执',
+              );
+            },
+          },
+          {
             title: '下发来源',
-            width: '25%',
+            width: receipts ? '20%' : '25%',
             render: (_, r) =>
               filter ? (
                 <button type="button" className="ar-plain" onClick={() => inspect({ filter, host: r.host })}>
@@ -259,6 +270,7 @@ export function EntryList({
                 >
                   <span>{sourceText(r.sources[0][0])}</span>
                   {r.groups.length === 1 && <span className="ar-muted"> #{r.groups[0][0]}</span>}
+                  {r.groups.length > 1 && <span className="ar-muted"> · {r.groups.length} 组</span>}
                   {r.directRules.length === 1 && r.sources[0][0] === '直接下发' && (
                     <span className="ar-muted"> #{r.directRules[0][0]}</span>
                   )}
@@ -273,7 +285,7 @@ export function EntryList({
           },
           {
             title: '监控',
-            width: '16%',
+            width: receipts ? '13%' : '16%',
             responsive: ['md'],
             render: (_, r) => <Health value={r.health} open={() => show(r.host)} />,
           },
@@ -294,7 +306,7 @@ export function EntryList({
                     else select(r);
                   }}
                 >
-                  {action.label} <RightOutlined />
+                  {r.groups.length > 1 ? '查看分组' : action.label} <RightOutlined />
                 </button>
               );
             },
@@ -410,7 +422,7 @@ export function RuleList({
             </>
           ) : fallback ? (
             <>
-              {fallback.labels}。{nfmt(fallback.accounts)} 个账号保留回退地址。
+              {fallback.labels}。可见账号中有 {nfmt(fallback.accounts)} 人保留回退地址。
               {!!fallback.valid && (
                 <button
                   type="button"
@@ -433,7 +445,7 @@ export function RuleList({
           ) : check ? (
             '已按所选条件筛选规则。'
           ) : (
-            '包含额外节点和需要核对的规则。'
+            rows.length ? '包含额外节点和需要核对的规则。' : '当前没有保留规则。'
           )}
         </div>
       )}
@@ -540,14 +552,16 @@ export function RuleList({
                   <Tooltip
                     title={
                       x.group
-                        ? '包含有关联分组的规则，展开逐条查看'
-                        : '依赖或恢复关联 ' + x.part.deps + ' 个分组，点开查看'
+                        ? '包含分组依赖或受保护的回退配置，展开逐条查看'
+                        : x.part.s?.Protected
+                          ? '含受保护的回退配置，点开查看'
+                          : '依赖或恢复关联 ' + x.part.deps + ' 个分组，点开查看'
                     }
                   >
                     <button
                       type="button"
                       className="ar-plain ar-lock"
-                      aria-label={x.group ? '展开查看关联规则' : '关联 ' + x.part.deps + ' 个分组'}
+                      aria-label={x.group ? '展开查看关联规则' : x.part.s?.Protected ? '查看回退保护' : '关联 ' + x.part.deps + ' 个分组'}
                       onClick={() => reveal(x)}
                     >
                       <LockOutlined />

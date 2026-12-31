@@ -12,7 +12,17 @@ import (
 // InvestigationSubscriptionCounts checks each eligible subscriber against the
 // same node permissions, selectors and group overrides used by Servers.
 func InvestigationSubscriptionCounts(ctx context.Context, q DispatchQueryer, now int64) (int, map[int64]map[int64]bool, error) {
-	return investigationSubscriptions(ctx, q, now, nil, nil)
+	return investigationSubscriptions(ctx, q, now, nil, nil, nil)
+}
+
+// Skip unrelated accounts in a focused roster. Keep every competing selector
+// and assignment for each selected account so precedence is unchanged.
+func InvestigationRosterCounts(ctx context.Context, q DispatchQueryer, now int64, users []int64) (int, map[int64]map[int64]bool, error) {
+	selected := make(map[int64]bool, len(users))
+	for _, id := range users {
+		selected[id] = true
+	}
+	return investigationSubscriptions(ctx, q, now, nil, nil, selected)
 }
 
 // EntryRoute keeps the exact selector that won for this ordinary node. The
@@ -33,10 +43,30 @@ func EntryRoutes(ctx context.Context, q DispatchQueryer, now int64) ([]EntryRout
 // Populate omission reasons in the same resolution pass. A missing permission
 // is different from a permitted node hidden by a selector or a replacement.
 func EntryRoutesWithReasons(ctx context.Context, q DispatchQueryer, now int64, omitted map[int64]string) ([]EntryRoute, error) {
+	return entryRoutes(ctx, q, now, omitted, nil)
+}
+
+// EntryRoutesForUsers is for inspecting a legacy allocation. Empty even
+// when ids is nil, so an empty group never falls back to a site-wide scan.
+func EntryRoutesForUsers(ctx context.Context, q DispatchQueryer, now int64, omitted map[int64]string, ids []int64) ([]EntryRoute, error) {
+	if len(ids) == 0 {
+		return nil, nil
+	}
+	selected := make(map[int64]bool, len(ids))
+	for _, id := range ids {
+		selected[id] = true
+	}
+	return entryRoutes(ctx, q, now, omitted, selected)
+}
+
+func entryRoutes(ctx context.Context, q DispatchQueryer, now int64, omitted map[int64]string, selected map[int64]bool) ([]EntryRoute, error) {
 	var routes []EntryRoute
-	_, _, err := investigationSubscriptions(ctx, q, now, &routes, omitted)
+	_, _, err := investigationSubscriptions(ctx, q, now, &routes, omitted, selected)
 	if err != nil {
 		return nil, err
+	}
+	if len(routes) == 0 {
+		return nil, nil
 	}
 	sort.Slice(routes, func(i, j int) bool {
 		x, y := routes[i], routes[j]
@@ -48,53 +78,89 @@ func EntryRoutesWithReasons(ctx context.Context, q DispatchQueryer, now int64, o
 	return routes, nil
 }
 
-func investigationSubscriptions(ctx context.Context, q DispatchQueryer, now int64, capture *[]EntryRoute, omitted map[int64]string) (int, map[int64]map[int64]bool, error) {
+// For an ordinary node, permissions, address binding and the original host
+// expression determine selection. Evaluate identical inputs once per user,
+// then emit each node key separately for delivery and recovery comparisons.
+type subscriptionNodeSet struct {
+	node    map[string]any
+	address int64
+	keys    []string
+}
+
+func subscriptionNodesByPermission(nodes dispatchNodes) (map[int64][]subscriptionNodeSet, bool) {
+	type key struct {
+		permission, address int64
+		kind, expression    string
+		class               int
+	}
+	result := make(map[int64][]subscriptionNodeSet)
+	index := make(map[key]int)
+	useClient := false
+	for _, node := range nodes.servers {
+		kind, expression := fmt.Sprint(node["type"]), fmt.Sprint(node["host"])
+		id := nodeAddressServerKey(kind, mapInt64(node["id"]))
+		address := nodes.addresses.bindings[id]
+		useClient = useClient || strings.Contains(expression, "(U")
+		for _, permission := range parseIDString(fmt.Sprint(node["group_id"])) {
+			k := key{permission, address, kind, expression, nodes.addresses.pathClass[id]}
+			i, exists := index[k]
+			if !exists {
+				i = len(result[permission])
+				index[k] = i
+				result[permission] = append(result[permission], subscriptionNodeSet{node: node, address: address})
+			}
+			set := &result[permission][i]
+			set.keys = append(set.keys, id)
+		}
+	}
+	return result, useClient
+}
+
+func investigationSubscriptions(ctx context.Context, q DispatchQueryer, now int64, capture *[]EntryRoute, omitted map[int64]string, selected map[int64]bool) (int, map[int64]map[int64]bool, error) {
 	active, err := postgres.RoutingActive(ctx, q)
 	if err != nil {
 		return 0, nil, err
 	}
 	if active {
-		return routeSubscriptionCounts(ctx, q, now, capture, omitted)
+		return routeSubscriptionCounts(ctx, q, now, capture, omitted, selected)
 	}
 	nodes, err := loadDispatchNodes(ctx, q)
 	if err != nil {
 		return 0, nil, err
 	}
-	insiderRules := make([]nodeAddressRule, 0, len(nodes.insiders.rules))
-	for _, rule := range nodes.insiders.rules {
-		insiderRules = append(insiderRules, rule.nodeAddressRule)
-	}
-	nodes.insiders.index = indexDispatchRules(insiderRules)
+	nodes.insiders.prepareIndex()
 	nodes.addresses.indexes = make(map[int64]dispatchRuleIndex, len(nodes.addresses.rules))
 	for id, rules := range nodes.addresses.rules {
 		nodes.addresses.indexes[id] = indexDispatchRules(rules)
 	}
-	byPermission := make(map[int64][]map[string]any)
-	useClient := false
-	for _, node := range nodes.servers {
-		for _, permission := range parseIDString(fmt.Sprint(node["group_id"])) {
-			byPermission[permission] = append(byPermission[permission], node)
-		}
-		useClient = useClient || strings.Contains(fmt.Sprint(node["host"]), "(U")
-	}
-	assignments, err := loadInvestigationAssignments(ctx, q, 0, nil, 0)
-	if err != nil {
-		return 0, nil, err
-	}
-	byUser := make(map[int64][]InvestigationAssignment)
-	for _, assignment := range assignments {
-		byUser[assignment.UserID] = append(byUser[assignment.UserID], assignment)
-	}
-
+	byPermission, useClient := subscriptionNodesByPermission(nodes)
 	client := lastSubscriptionClient(useClient)
+	where, args := validSubscriberSQL, []any{now}
+	// Roster counters also need the site total. A detail route projection
+	// only needs the selected subscribers and their latest client.
+	if selected != nil && capture != nil {
+		only := make([]int64, 0, len(selected))
+		for id := range selected {
+			only = append(only, id)
+		}
+		where += " AND u.id=ANY($2::bigint[])"
+		args = append(args, only)
+	}
 	rows, err := q.QueryContext(ctx, `SELECT u.id,COALESCE(u.group_id,0),u.plan_id,u.created_at,`+client+`
 FROM v2_user u JOIN v2_plan p ON p.id=u.plan_id
-WHERE `+validSubscriberSQL, now)
+WHERE `+where, args...)
 	if err != nil {
 		return 0, nil, fmt.Errorf("load valid subscribers: %w", err)
 	}
 	defer rows.Close()
 	siteCount := 0
+	type account struct {
+		serverFetchUser
+		ua string
+	}
+	var accounts []account
+	ids := make([]int64, 0)
+	capacity := 0
 	recipients := make(map[int64]map[int64]bool)
 	for rows.Next() {
 		var subscriber serverFetchUser
@@ -103,6 +169,36 @@ WHERE `+validSubscriberSQL, now)
 			return 0, nil, err
 		}
 		siteCount++
+		if selected != nil && !selected[subscriber.ID] {
+			continue
+		}
+		accounts = append(accounts, account{subscriber, ua})
+		ids = append(ids, subscriber.ID)
+		if capture != nil && capacity < 200000 {
+			for _, set := range byPermission[subscriber.GroupID] {
+				capacity += len(set.keys)
+			}
+		}
+	}
+	if err = rows.Err(); err != nil {
+		return 0, nil, err
+	}
+	if err = rows.Close(); err != nil {
+		return 0, nil, err
+	}
+	assignments, err := queryInvestigationAssignments(ctx, q, 0, nil, 0, false, ids)
+	if err != nil {
+		return 0, nil, err
+	}
+	byUser := make(map[int64][]InvestigationAssignment, len(ids))
+	for _, assignment := range assignments {
+		byUser[assignment.UserID] = append(byUser[assignment.UserID], assignment)
+	}
+	if capture != nil && *capture == nil && capacity > 0 {
+		*capture = make([]EntryRoute, 0, capacity)
+	}
+	for _, row := range accounts {
+		subscriber, ua := row.serverFetchUser, row.ua
 		userAssignments := byUser[subscriber.ID]
 		if capture == nil && len(userAssignments) == 0 {
 			continue
@@ -112,7 +208,8 @@ WHERE `+validSubscriberSQL, now)
 			before = len(*capture)
 		}
 		var extras map[string]bool
-		for _, node := range byPermission[subscriber.GroupID] {
+		for _, set := range byPermission[subscriber.GroupID] {
+			node := set.node
 			item := map[string]any{"id": node["id"], "type": node["type"], "host": node["host"]}
 			extra, keep, hit := resolveSubscriptionNodeMatch(item, nodes.addresses, nodes.insiders, userAssignments, subscriber, ua, now)
 			// A replacement rule may suppress every managed node. Mirror the
@@ -124,7 +221,7 @@ WHERE `+validSubscriberSQL, now)
 						extras = map[string]bool{}
 					}
 					extras[key] = true
-					address := nodes.addresses.bindings[nodeAddressServerKey(fmt.Sprint(node["type"]), mapInt64(node["id"]))]
+					address := set.address
 					for i, n := range appendNodeAddressExtraNodes(nil, []nodeAddressRule{*extra}) {
 						host := NormalizeDispatchHost(fmt.Sprint(n["host"]))
 						if host != "" && host != "<nil>" {
@@ -134,8 +231,7 @@ WHERE `+validSubscriberSQL, now)
 				}
 			}
 			if capture != nil && keep {
-				key := nodeAddressServerKey(fmt.Sprint(node["type"]), mapInt64(node["id"]))
-				r := EntryRoute{User: subscriber.ID, Node: key, Address: nodes.addresses.bindings[key], Host: NormalizeDispatchHost(fmt.Sprint(item["host"]))}
+				r := EntryRoute{User: subscriber.ID, Address: set.address, Host: NormalizeDispatchHost(fmt.Sprint(item["host"]))}
 				if hit != nil {
 					r.Group, r.Root, r.Origin, r.Round, r.Version = hit.GroupID, hit.RootID, hit.OriginHost, hit.Generation, hit.RelationVersion
 					if hit.OrdinaryHost != "" {
@@ -158,7 +254,10 @@ WHERE `+validSubscriberSQL, now)
 						r.Reason = "节点原址"
 					}
 				}
-				*capture = append(*capture, r)
+				for _, key := range set.keys {
+					r.Node = key
+					*capture = append(*capture, r)
+				}
 			}
 			route, assigned := item["host"].(InvestigationHost)
 			if keep && assigned {
@@ -181,7 +280,7 @@ WHERE `+validSubscriberSQL, now)
 			return 0, nil, err
 		}
 	}
-	return siteCount, recipients, rows.Err()
+	return siteCount, recipients, nil
 }
 
 func AddressValidSQL() string { return validSubscriberSQL }

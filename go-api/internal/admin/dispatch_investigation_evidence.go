@@ -17,6 +17,7 @@ type investigationProbe struct {
 	ResolvedIP string
 }
 type investigationEvidence struct {
+	feedbackPreview    string
 	First              int64              `json:"first_failure_at"`
 	Probes             []int64            `json:"probe_ids"`
 	Controls           map[int64][]string `json:"controls"`
@@ -349,7 +350,12 @@ func (e *investigationActionFailure) Error() string {
 
 func (e *investigationActionFailure) Unwrap() error { return e.cause }
 
-func (s *DBService) processInvestigationAction(ctx context.Context, id, revision int64, immediate bool) (err error) {
+func (s *DBService) processInvestigationAction(ctx context.Context, id, revision int64, immediate bool) error {
+	return s.processInvestigationRequest(ctx, InvestigationAction{ID: id, Revision: revision}, immediate)
+}
+
+func (s *DBService) processInvestigationRequest(ctx context.Context, action InvestigationAction, immediate bool) (err error) {
+	id, revision := action.ID, action.Revision
 	stage, host := "获取处理锁", ""
 	defer func() {
 		if err != nil && !errors.Is(err, ErrInvestigationBusy) && !errors.Is(err, ErrDNSProbeInvalidRequest) {
@@ -436,7 +442,7 @@ func (s *DBService) processInvestigationAction(ctx context.Context, id, revision
 		}
 		return nil
 	}
-	if g.ID == 0 || g.ManualOnly || g.Policy == "fixed" || investigationSingleManual(g) {
+	if !investigationCanProcess(g) {
 		if immediate {
 			return splitEditInvalid("分组不存在或仅允许人工编辑")
 		}
@@ -468,8 +474,16 @@ func (s *DBService) processInvestigationAction(ctx context.Context, id, revision
 	if !inScope {
 		return finish("不在当前生效范围，保留分组和地址，暂停自动处理")
 	}
+	feedback := editableFeedbackRoster(g)
+	if feedback {
+		if _, reason, e := feedbackMonitor(ctx, tx, g); e != nil {
+			return e
+		} else if reason != "" {
+			return finish(reason)
+		}
+	}
 	correctionPending := ""
-	if !immediate && settings.LifecycleEnabled {
+	if !immediate && settings.LifecycleEnabled && !feedback {
 		stage = "纠正历史阶段晋级"
 		// Waiting for a correction IP must not skip monitor reconciliation,
 		// healthy observation or fault handling. A completed correction commits
@@ -513,6 +527,7 @@ func (s *DBService) processInvestigationAction(ctx context.Context, id, revision
 				if _, err = tx.ExecContext(ctx, `UPDATE v2_dispatch_investigation_group SET config_key=$2,revision=revision+1 WHERE id=$1`, id, key); err != nil {
 					return err
 				}
+				g.Revision++
 				g.ConfigKey = key
 			} else {
 				if _, err = tx.ExecContext(ctx, `UPDATE v2_dispatch_investigation_group SET config_key=$2,epoch_at=$3,generation=generation+1,ready_at=0,normal_since=0,normal_checkpoints='{}',revision=revision+1,reason='监控配置或会话变更，重新观察' WHERE id=$1`, id, key, now); err != nil {
@@ -575,6 +590,9 @@ func (s *DBService) processInvestigationAction(ctx context.Context, id, revision
 				return err
 			}
 		}
+		if feedback {
+			return finish("入口正常，保留故障细分，名单由人工维护")
+		}
 		if err = s.advanceNormalObservation(ctx, tx, &g, settings, probes); err != nil {
 			return err
 		}
@@ -632,6 +650,7 @@ func (s *DBService) processInvestigationAction(ctx context.Context, id, revision
 		evidence = investigationEvidence{Mode: "observation_repair", CutoffSource: "original_unpulled_partition", Controls: map[int64][]string{}, Warnings: []string{"补完历史未拉取观察分支的健康入口分配，不按当前拉取记录重新筛人"}}
 	} else if immediate {
 		evidence, err = s.manualInvestigationEvidence(ctx, tx, g, probes)
+		evidence.feedbackPreview = action.FeedbackPreview
 	} else {
 		evidence, reason, err = s.investigationEvidenceWithDuration(ctx, tx, g, probes, entries, duration)
 	}

@@ -3,7 +3,7 @@ import { Alert, Button, Drawer, Space, Tag } from 'antd';
 import { RightOutlined } from '@ant-design/icons';
 import { link, fmt, status, type Rule, type Report, type Group } from './AddressShared';
 import type { Scope } from './AddressMembers';
-import { businessBreakdown, ordered, nfmt, sourceText, type HostFact, type RuleFact } from './AddressModel';
+import { businessBreakdown, ordered, nfmt, ruleRecovery, sourceText, type HostFact, type RuleFact } from './AddressModel';
 import { Health, Menu } from './AddressLists';
 import { Overlaps } from './AddressChange';
 import { Trend } from './AddressOverview';
@@ -41,24 +41,26 @@ export function Summary({ d, group, close, inspect }: Common & { group: Group })
           ['有效订阅', d.Total],
           ['直发', d.Direct, '规则直发'],
           ['分组覆盖', d.Covered, '分组下发'],
-          ['未命中', d.Unmatched, d.Scope ? '未指定成员或规则' : '未命中地址规则'],
+          ['未命中', d.Unmatched, d.PathMode ? '沿用节点默认地址' : d.Scope ? '未指定成员或规则' : '未命中地址规则'],
         ])}
         {!!d.DirectAndCovered && (
           <p className="ar-note">{nfmt(d.DirectAndCovered)} 人既有直发节点，也有分组下发的节点。</p>
         )}
         {d.Other > 0 && (
-          <p className="ar-note">另有 {nfmt(d.Other)} 人的节点来自专用规则或节点自身配置等其他来源。</p>
+          <p className="ar-note">另有 {nfmt(d.Other)} 人仅由统一入口、节点默认地址或额外节点下发。</p>
         )}
         {d.SourceUsers &&
           section(
             '各来源有效用户',
             ordered(d.SourceUsers).map(([key, n]) => [key, n, sourceText(key)]),
           )}
+        {!!d.Conditional && !d.Scope && section('业务分配', [['按条件下发', d.Conditional, '按节点条件匹配分组']])}
         {d.Scope && (
           <>
             {section('成员归属', [
               ['已绑定成员', d.Scope.Bound, '已归组账号（含订阅无效）'],
-              ['按成员下发', d.Scope.Assigned, '当前按成员归属下发'],
+              ['按成员下发', d.Scope.Assigned, '按成员归属下发'],
+              ...(d.Conditional ? [['按条件下发', d.Conditional, '按节点条件匹配分组'] as [string, number, string]] : []),
               ['成员被覆盖', d.Scope.Overridden, '归属保留，当前由其他来源下发'],
               ['回退用户', d.Scope.FallbackValid, '保留回退规则的有效用户'],
             ])}
@@ -70,9 +72,10 @@ export function Summary({ d, group, close, inspect }: Common & { group: Group })
             <details>
               <summary>迁移核对记录</summary>
               <p>
-                按 {fmt(d.Scope.Migration.At)} 的订阅状态，迁移 {nfmt(d.Scope.Migration.Bound)}{' '}
-                个账号的分配依据。 逐项比较了 {nfmt(d.Scope.Migration.Valid)} 名有效用户的{' '}
-                {nfmt(d.Scope.Migration.Routes)} 条节点结果，全部一致。
+                {fmt(d.Scope.Migration.At)} 已将 {nfmt(d.Scope.Migration.Bound)} 条分配关联到原分组。
+                {d.Scope.Migration.Routes > 0
+                  ? '逐项对比 ' + nfmt(d.Scope.Migration.Routes) + ' 条节点结果，全部一致。'
+                  : '已核对用户范围、成员归属和监控入口。'}
               </p>
               <p>
                 原有 {d.Scope.Migration.Original} 条启用规则，迁移后仅保留其中 {d.Scope.Migration.Retained}{' '}
@@ -98,7 +101,7 @@ export function Summary({ d, group, close, inspect }: Common & { group: Group })
           <div>
             普通入口关联{' '}
             {d.Linked.map((id) => (
-              <Tag key={id}>{link(id, d.Roles[id])}</Tag>
+              <Tag key={id}>{link(id, d.Roles[id], group.id, d.Preview)}</Tag>
             ))}
           </div>
         )}
@@ -108,7 +111,7 @@ export function Summary({ d, group, close, inspect }: Common & { group: Group })
             下发统计包含本组成员、规则命中或有本组普通节点权限的有效账号。套餐存在、未封禁、未过期且有剩余流量才计为有效。
           </p>
           <p>
-            使用最近一次订阅客户端信息计算，缺失时按空值处理。预计下发与历史响应分开统计。未命中规则的用户仍可能受到分组覆盖。
+            按最近一次订阅客户端计算，缺失时按空值处理。当前分组回执仅统计近 24 小时成功响应，换组或换址前的记录不计入。
           </p>
         </details>
       </div>
@@ -118,6 +121,7 @@ export function Summary({ d, group, close, inspect }: Common & { group: Group })
 
 export function EntryDetail({
   manage,
+  address,
   d,
   row,
   rows,
@@ -128,6 +132,7 @@ export function EntryDetail({
   lookup,
 }: Common & {
   manage?: (id: number) => void;
+  address?: number;
   row: HostFact;
   rows: RuleFact[];
   show: (h: string) => void;
@@ -156,7 +161,24 @@ export function EntryDetail({
           <Health value={row.health} open={() => show(row.host)} />
         </div>
         <section className="ar-section">
-          <h4>最终下发来源</h4>
+          <h4>预计下发来源</h4>
+          {d.GroupReceipts?.[row.host] && (
+            <>
+              <button
+                type="button"
+                className="ar-line ar-line-btn"
+                disabled={!d.GroupReceipts[row.host].Users}
+                onClick={() => inspect({ host: row.host, filter: '近24小时分组回执' })}
+              >
+                <span>近 24 小时有分组回执</span>
+                <strong>{nfmt(d.GroupReceipts[row.host].Users)} 人</strong>
+              </button>
+              <p className="ar-note">
+                {d.GroupReceipts[row.host].Last > 0 && '最近回执 ' + fmt(d.GroupReceipts[row.host].Last) + '。'}
+                仅统计当前版本下成功返回的分组节点，按有效用户去重。回执不能证明客户端已连接。
+              </p>
+            </>
+          )}
           {row.sources.map(([source, n]) => (
             <button
               type="button"
@@ -193,9 +215,14 @@ export function EntryDetail({
             <div className="ar-group-refs">
               {row.groups.map(([id, n]) => (
                 <div key={id} className="ar-line">
-                  <span>{manage ? link(Number(id), d.Roles[Number(id)]) : '#' + id}</span>
+                  <span>{manage ? link(Number(id), d.Roles[Number(id)], address, d.Preview) : '#' + id}</span>
                   <Space>
-                    <span>{nfmt(n)} 人</span>
+                    <button
+                      className="ar-link"
+                      type="button"
+                      aria-label={'查看分组 #' + id + ' 在此入口的用户'}
+                      onClick={() => inspect({ allocation: Number(id), host: row.host, filter: '分组覆盖' })}
+                    >{nfmt(n)} 人</button>
                     {manage && (
                       <Button type="link" onClick={() => manage(Number(id))}>
                         管理分组 <RightOutlined />
@@ -231,7 +258,7 @@ export function EntryDetail({
             ))}
             {!!row.unmatched && (
               <div className="ar-line">
-                {d.Scope ? '按节点配置匹配' : '未命中地址规则'}
+                {d.PathMode ? '沿用节点默认地址' : d.Scope ? '按节点配置匹配' : '未命中地址规则'}
                 <button
                   type="button"
                   className="ar-link"
@@ -271,8 +298,9 @@ export function RuleDetail({
 }) {
   const st = d.Rules[r.id],
     usage = d.Usage[r.id];
+  const recovery = ruleRecovery(d, r);
   const candidates = Array.from(
-    new Set([...Object.keys(st?.Dependencies || {}).map(Number), ...(d.Recovery[r.host] || [])]),
+    new Set([...Object.keys(st?.Dependencies || {}).map(Number), ...recovery]),
   );
   const conflicts = (d.Conflicts || []).filter((c) => c.Rule === r.id || c.Winner === r.id);
   return (
@@ -311,7 +339,10 @@ export function RuleDetail({
                 规则直发<b>{nfmt(st.Direct)}</b>
               </button>
             </div>
-            {d.Scope && !st.Direct && !r.extra_nodes?.length && (
+            {st.Protected && (
+              <Alert type="warning" showIcon message="保留有回退配置，相关账号不计入可见人数。不能仅凭零直发判断可以删除。" />
+            )}
+            {d.Scope && !st.Direct && !r.extra_nodes?.length && (st.Accounts > 0 || !st.Protected) && (
               <p className="ar-note">
                 {st.Accounts
                   ? '当前没有用户直接收到这个地址。删除前请核对覆盖解除和续订后的去向。'
@@ -365,7 +396,7 @@ export function RuleDetail({
             candidates.map((id) => (
               <div key={id} className="ar-line">
                 <span>
-                  {link(id, d.Roles[id])} {d.Recovery[r.host]?.includes(id) && ' · 关联原入口'}
+                  {link(id, d.Roles[id], group.id, d.Preview)} {recovery.includes(id) && ' · 关联原入口'}
                 </span>
                 <span>当前依赖 {st?.Dependencies[id] || 0} 人</span>
               </div>

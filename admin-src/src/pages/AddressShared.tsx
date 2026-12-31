@@ -1,14 +1,15 @@
 import React, { useState, useEffect } from 'react';
 import { Alert, Modal, Space } from 'antd';
-import { apiGet } from '../lib/api';
+import { apiGet, apiPost } from '../lib/api';
 
-export type Route = { Host: string; Node: string; Source: string; GroupID: number; Root: number };
+export type Route = { ByBranch?: boolean; ReceivedAt?: number; Host: string; Node: string; Source: string; GroupID: number; Root: number };
 export type Member = {
   Outside?: boolean;
   ID: number;
   Email: string;
   Rule: number;
   BoundGroup?: number;
+  ByBranch?: boolean;
   Valid: boolean;
   Config: string;
   Routes: Route[] | null;
@@ -18,6 +19,7 @@ export type Member = {
 };
 export type Stats = {
   Accounts: number;
+  Protected?: boolean;
   Valid: number;
   Direct: number;
   Sources: Record<string, number>;
@@ -73,6 +75,8 @@ export type Usage = {
 };
 export type Conflict = { Rule: number; Winner: number; Range: string; Accounts: number; Valid: number };
 export type Report = Counts & {
+  PathMode?: boolean;
+  Conditional?: number;
   Scope?: {
     Migration: {
       Original: number;
@@ -111,6 +115,7 @@ export type Report = Counts & {
   Risk: number;
   Partial: number;
   SourceUsers?: Record<string, number>;
+  GroupReceipts?: Record<string, { Users: number; Last: number }>;
   Other: number;
   DirectAndCovered: number;
   Unknown: number;
@@ -128,6 +133,7 @@ export type Report = Counts & {
   >;
   Roles: Record<number, string>;
   Recovery: Record<string, number[]>;
+  RuleRecovery?: Record<number, number[]>;
   Linked: number[] | null;
   Health: Record<string, string>;
   Monitors: Record<string, { id?: number; check_port: number; states: State[] }>;
@@ -149,15 +155,18 @@ export const colors: Record<string, string> = {
   全部覆盖: 'processing',
 };
 export const role = (v: string) =>
-  (({ stable: '稳定组', whitelist: '白名单', ordinary: '普通组' }) as Record<string, string>)[v] || v;
-export function link(id: number, label?: string) {
+  (({ stable: '稳定组', whitelist: '老实人组', ordinary: '普通组', review: '待复核' }) as Record<string, string>)[v] || v;
+export function link(id: number, label?: string, address?: number, readOnly = false) {
+  if (readOnly) return <span>#{id} {label && role(label)}</span>;
+  const href = '#/server/address?' + (address ? 'address=' + address + '&' : '') + 'allocation=' + id;
+  const target = { group: id, address: address ?? 0 };
   return (
     <a
-      href={'#/server/address?allocation=' + id}
+      href={href}
       onClick={(e) => {
         if (e.metaKey || e.ctrlKey || e.shiftKey || e.altKey) return;
         e.preventDefault();
-        window.dispatchEvent(new CustomEvent('entry-open', { detail: id }));
+        window.dispatchEvent(new CustomEvent('entry-open', { detail: target }));
       }}
     >
       #{id} {label && role(label)}
@@ -168,7 +177,7 @@ export function status(r: Rule, s?: Stats) {
   if (r.archived_at) return '已归档';
   if (!Number(r.enabled)) return '规则已停用';
   if (!s) return '地址组已停用';
-  if (!s.Accounts) return '无匹配用户';
+  if (!s.Accounts) return s.Protected ? '保留回退' : '无匹配用户';
   if (!s.Valid) return '无有效用户';
   if (s.Sources['无可见节点'] === s.Valid) return '无可见节点';
   if (s.Sources['无可见节点']) return '部分无可见节点';
@@ -177,53 +186,47 @@ export function status(r: Rule, s?: Stats) {
   if (s.Sources['额外节点']) return '额外节点';
   return '全部覆盖';
 }
-export async function confirmChange(group: Group, action: string) {
-  const { data: d }: { data: Report } = await apiGet(path, { id: group.id, fresh: 1 }, { cache: 'no-store' });
-  const deps = new Set([
-    ...Object.values(d.Rules).flatMap((s) => Object.keys(s.Dependencies)),
-    ...Object.values(d.Recovery).flat().map(String),
-    ...(d.Linked || []).map(String),
-  ]);
-  const blocked = action === '删除' && (deps.size > 0 || !!group.bindings?.length || !!d.Scope);
+export async function confirmChange(group: Group, action: '删除' | '启用' | '停用') {
+  const deleting = action === '删除';
+  const { data: plan } = await apiPost('/server/address/manage', {
+    group: group.id,
+    operation: deleting ? 'deleteGroup' : 'toggleGroup',
+    enabled: action === '启用' ? 1 : 0,
+    mode: 'inspect',
+    revision: group.revision,
+  });
+  if (!plan || plan.Revision !== group.revision) throw new Error('配置已变化，请刷新后核对');
+  const blocked = plan.Blocked?.length || !plan.Changes?.length;
+  const current: Report | undefined = !blocked && group.enabled
+    ? (await apiGet(path, { id: group.id, fresh: 1 }, { cache: 'no-store' })).data
+    : undefined;
+  if (!blocked && group.enabled && current?.Revision !== plan.Revision)
+    throw new Error('配置已变化，请刷新后核对');
+  const deps = new Set<number>((plan.References || []).map((r: { Group: number }) => r.Group));
   return new Promise<boolean>((resolve) =>
     Modal.confirm({
-      title: action + '地址组 · ' + group.name,
+      title: action + '地址组 · ' + group.name + ' #' + group.id,
       okText: '确认' + action,
-      cancelText: '取消',
-      okButtonProps: { danger: true, disabled: blocked },
+      cancelText: blocked ? '关闭' : '取消',
+      okButtonProps: { danger: true, disabled: !!blocked },
       content: (
         <Space direction="vertical">
-          <span>
-            当前绑定 {group.bindings?.length || 0} 个节点 ·{' '}
-            {d.Enabled ? '有效订阅 ' + d.Total + ' 人 · 直发 ' + d.Direct + ' 人' : '已停用，未计算启用影响'}
-          </span>
-          {d.Scope && (
-            <span>
-              本组已启用成员归属。{d.Enabled ? '停用后本组分配暂停生效。' : '启用后恢复按成员归属下发。'}
-            </span>
+          <span>绑定节点 {group.bindings?.length || 0} 个 · 配置规则 {group.rules?.length || 0} 条</span>
+          {current && <span>当前有效订阅 {current.Total} 人 · 规则直发 {current.Direct} 人 · 分组下发 {current.Covered} 人</span>}
+          {!!deps.size && <span>关联分组 {Array.from(deps).map((id) => '#' + id).join('、')}</span>}
+          {plan.Blocked?.map((s: string) => <Alert key={s} type="error" message={s} />)}
+          {plan.Warnings?.map((s: string) => <Alert key={s} type="warning" message={s} />)}
+          {!blocked && (
+            <Alert
+              type="warning"
+              message={deleting ? '删除地址组及其全部规则，变更前自动备份。'
+                : action === '停用' ? '停用后本组配置暂停生效，节点按剩余分配和默认地址下发。'
+                : '启用后本组配置将重新参与下发。'}
+            />
           )}
-          <span>
-            关联及原入口恢复分组 {deps.size} 个{' '}
-            {Array.from(deps)
-              .map((x) => '#' + x)
-              .join(' ')}
-          </span>
-          <span>
-            存在业务依赖的规则{' '}
-            {Object.values(d.Rules).filter((x) => Object.keys(x.Dependencies).length).length} 条 · 原入口关联{' '}
-            {Object.keys(d.Recovery).length} 个
-          </span>
-          <Alert
-            type="warning"
-            message={
-              blocked
-                ? '请先处理绑定及分组依赖，当前不能删除。'
-                : '以上为当前配置。确认后立即生效，变更前自动备份。'
-            }
-          />
         </Space>
       ),
-      onOk: () => resolve(true),
+      onOk: () => resolve(!blocked),
       onCancel: () => resolve(false),
     }),
   );
@@ -235,8 +238,11 @@ export function useReport<T>(params: Record<string, unknown>, refresh = 0) {
   const [busy, wait] = useState(true);
   const key = JSON.stringify(params);
   const last = React.useRef(refresh);
+  const loaded = React.useRef('');
+  const request = key + ':' + refresh;
   useEffect(() => {
     const ctrl = new AbortController();
+    loaded.current = request;
     wait(true);
     fail('');
     set(undefined);
@@ -254,5 +260,7 @@ export function useReport<T>(params: Record<string, unknown>, refresh = 0) {
       });
     return () => ctrl.abort();
   }, [key, refresh]);
+  // A changed query must not briefly show the previous member or rule.
+  if (loaded.current !== request) return { data: undefined, error: '', busy: true };
   return { data, error, busy };
 }

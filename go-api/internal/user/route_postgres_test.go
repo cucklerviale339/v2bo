@@ -348,4 +348,119 @@ func testMonitorAssignmentProjection(t *testing.T, ctx context.Context, db *sql.
 	if len(compact) != 4 || !reflect.DeepEqual(index(compact), index(full)) {
 		t.Fatalf("monitor projection differs from subscription assignments: %v vs %v", compact, full)
 	}
+	for _, test := range []struct {
+		name  string
+		hosts []string
+		group int64
+	}{
+		{"business", nil, 201}, {"global", nil, 202}, {"retired", nil, 204},
+		{"origin", []string{"a.example"}, 0}, {"temporary", []string{"tmp.example"}, 0},
+		{"only global", []string{"unknown.example"}, 0},
+	} {
+		t.Run("catalog "+test.name, func(t *testing.T) {
+			expected, err := loadInvestigationAssignments(ctx, tx, 0, test.hosts, test.group)
+			if err != nil {
+				t.Fatal(err)
+			}
+			got, err := loadCatalogAssignments(ctx, tx, test.hosts, test.group)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if !reflect.DeepEqual(index(got), index(expected)) {
+				t.Fatal("filtered catalog changed ownership")
+			}
+			base := []DispatchEntry{{Host: "a.example", UserIDRanges: []string{"1-7"}, Sources: []string{"ordinary"}}, {Host: "b.example", UserIDRanges: []string{"1-7"}, Sources: []string{"second"}}}
+			oldEntries, oldMembers, e := investigationCatalogForAssignments(base, expected)
+			if e != nil {
+				t.Fatal(e)
+			}
+			newEntries, newMembers, e := investigationCatalogForAssignments(base, got)
+			if e != nil || !reflect.DeepEqual(oldEntries, newEntries) || !reflect.DeepEqual(oldMembers, newMembers) {
+				t.Fatal("filtered catalog or roster changed", e)
+			}
+		})
+	}
+	selected, err := LoadInvestigationAssignmentsForUsers(ctx, tx, []int64{3, 2, 3, 99})
+	if err != nil {
+		t.Fatal(err)
+	}
+	wanted := []InvestigationAssignment{}
+	for _, row := range full {
+		if row.UserID == 2 || row.UserID == 3 {
+			wanted = append(wanted, row)
+		}
+	}
+	if len(wanted) != 2 || !reflect.DeepEqual(wanted, selected) {
+		t.Fatal("roster edit lost a competing membership or an override")
+	}
+	// A connection reused by many previews eventually gets a generic plan.
+	// Two links on user 1 and a masked link on user 2 must never bleed
+	// into one another or into another account's override.
+	t.Run("binding projection on a reused connection", func(t *testing.T) {
+		if _, e := tx.ExecContext(ctx, `SET LOCAL plan_cache_mode=force_generic_plan;
+   INSERT INTO v2_node_address_group(id,name,created_at,updated_at) VALUES(10,'Area A',1,1),(11,'Area B',1,1),(21,'Area C',1,1);
+   INSERT INTO v2_entry_scope(address_id,migrated_at,previous_rules,previous_updated_at) VALUES(10,1,'[]',1),(11,1,'[]',1),(21,1,'[]',1);
+   INSERT INTO v2_dispatch_investigation_member(root_id,origin_host,user_id,group_id) VALUES(201,'c.example',1,201);
+   INSERT INTO v2_entry_scope_member(address_id,user_id,link_id,old_rule_id)
+   SELECT a.id,m.user_id,m.link_id,1 FROM v2_dispatch_investigation_member m CROSS JOIN v2_node_address_group a
+   WHERE m.group_id=201 AND m.user_id IN (1,2) AND ((m.origin_host='a.example' AND a.id IN (10,21)) OR (m.origin_host='c.example' AND a.id=11));`); e != nil {
+			t.Fatal(e)
+		}
+		batch, e := LoadInvestigationAssignmentsForUsers(ctx, tx, []int64{2, 1, 3, 1, 99})
+		if e != nil || len(batch) != 4 {
+			t.Fatal("batch", e, len(batch))
+		}
+		var want []InvestigationAssignment
+		for _, uid := range []int64{1, 2, 3} {
+			point, e := LoadInvestigationAssignments(ctx, tx, uid)
+			if e != nil {
+				t.Fatal(e)
+			}
+			want = append(want, point...)
+		}
+		if !reflect.DeepEqual(index(batch), index(want)) {
+			t.Fatal("point and batch identities differ")
+		}
+		verify := func(rows []InvestigationAssignment) {
+			for _, r := range rows {
+				expected := map[string]string{"a.example": ",10,21,", "c.example": ",11,", "*": ",10,21,", "b.example": ""}
+				value, ok := expected[r.OriginHost]
+				if !ok || r.BoundAddresses != value || r.isBound(1) || r.isBound(2) {
+					t.Errorf("bad link ownership: %+v", r)
+				}
+			}
+		}
+		verify(batch)
+		verify(want)
+		one, err := loadInvestigationAssignments(ctx, tx, 1, nil, 201)
+		if err != nil || len(one) != 2 {
+			t.Fatal("single user plus group filter", err)
+		}
+		verify(one)
+		one, err = loadInvestigationAssignments(ctx, tx, 1, []string{"c.example"}, 0)
+		if err != nil || len(one) != 1 || one[0].OriginHost != "c.example" {
+			t.Fatal("single user plus origin filter", err)
+		}
+		verify(one)
+		hidden, e := readInvestigationAssignments(ctx, tx, 0, nil, 0, true)
+		if e != nil || len(hidden) != 1 || hidden[0].UserID != 2 || hidden[0].OriginHost != "a.example" {
+			t.Fatal("lost covered business row", e)
+		}
+		verify(hidden)
+		unbound, e := LoadInvestigationAssignmentsForUsers(ctx, tx, []int64{4})
+		if e != nil || len(unbound) != 1 || unbound[0].BoundAddresses != "" {
+			t.Fatal("bound addresses leaked across users", e)
+		}
+	})
+}
+
+func TestEmptyInvestigationEditCannotLoadEntireSite(t *testing.T) {
+	if rows, err := queryInvestigationAssignments(context.Background(), nil, -1, nil, 0, false, nil); err != nil || len(rows) > 0 {
+		t.Fatal("negative lookup was widened")
+	}
+	for _, ids := range [][]int64{nil, {}} {
+		if assigned, err := LoadInvestigationAssignmentsForUsers(context.Background(), nil, ids); err != nil || len(assigned) != 0 {
+			t.Fatal("empty selection was widened")
+		}
+	}
 }
