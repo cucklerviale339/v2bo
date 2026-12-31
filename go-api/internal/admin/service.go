@@ -533,6 +533,7 @@ type DBService struct {
 
 	dnspodClientFactory       func(secretID, secretKey, edition string) dnspodAPI
 	dnspodLegacyClientFactory func(apiToken string) dnspodAPI
+	huaweiDNSClientFactory    func(ak, sk string, ttl int64) HuaweiDNSClient
 	dnsFailoverEvaluator      DNSFailoverEvaluationRequester
 	dnsFailoverNotifier       DNSFailoverNotifier
 	resumeProbeAlerts         bool

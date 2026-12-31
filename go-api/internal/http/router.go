@@ -826,6 +826,9 @@ func NewRouter(cfg config.Config, options ...Option) http.Handler {
 			if handleAdminInsiderRuleDrop(w, r, state.session, state.admin) {
 				return
 			}
+		case strings.HasPrefix(r.URL.Path, adminPrefix+"/dns/huawei/"):
+			handleAdminHuaweiDNS(w, r, state.session, state.dnsAdmin, strings.TrimPrefix(r.URL.Path, adminPrefix+"/dns/huawei/"))
+			return
 		case r.URL.Path == adminPrefix+"/dns/config":
 			if handleAdminDNSPodConfig(w, r, state.session, state.dnsAdmin) {
 				return
