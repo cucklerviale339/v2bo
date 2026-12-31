@@ -89,7 +89,7 @@ func TestSignatureAndQueryEncoding(t *testing.T) {
 		}
 	}
 	c = mock(t, step{"GET", "/v2/zones", `{"zones":[` + zoneJSON + `],"metadata":{"total_count":17}}`, func(r *http.Request) {
-		if r.URL.RawQuery != "limit=1&name=host%20name%2B1&offset=1&type=public" {
+		if r.URL.RawQuery != "limit=1&name=host%20name%2B1&offset=1&sort_dir=desc&sort_key=created_at&type=public" {
 			t.Fatal(r.URL.RawQuery)
 		}
 	}})
@@ -101,12 +101,21 @@ func TestSignatureAndQueryEncoding(t *testing.T) {
 
 func TestRecordsetSearchAndVersion(t *testing.T) {
 	result := `{"recordsets":[` + recordJSON + `],"metadata":{"total_count":1}}`
+	checkOrder := func(r *http.Request) {
+		t.Helper()
+		q := r.URL.Query()
+		if q.Get("sort_key") != "created_at" || q.Get("sort_dir") != "desc" {
+			t.Fatalf("expected newest recordsets first, got %v", q)
+		}
+	}
 	c := mock(t, zoneStep(), step{"GET", listPath, result, func(r *http.Request) {
+		checkOrder(r)
 		q := r.URL.Query()
 		if q.Get("name") != "www" || q.Get("type") != "A" || q.Get("offset") != "20" {
 			t.Fatal(q)
 		}
 	}}, zoneStep(), step{"GET", "/v2.1/recordsets", result, func(r *http.Request) {
+		checkOrder(r)
 		q := r.URL.Query()
 		if q.Get("zone_id") != testZoneID || q.Get("zone_type") != "public" || q.Get("records") != "192.0.2.1" || q.Has("name") {
 			t.Fatal(q)

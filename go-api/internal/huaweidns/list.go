@@ -69,7 +69,13 @@ func (q Query) params() (url.Values, error) {
 	if q.Current < 1 || q.PageSize < 1 || q.PageSize > 100 || q.Current-1 > 2147483647/q.PageSize || len(q.Keyword) > 512 {
 		return nil, errors.New("请检查分页参数和搜索内容")
 	}
-	return url.Values{"limit": {strconv.FormatInt(q.PageSize, 10)}, "offset": {strconv.FormatInt((q.Current-1)*q.PageSize, 10)}}, nil
+	// Huawei can return recordsets in ID order when either sort parameter is omitted.
+	return url.Values{
+		"limit":    {strconv.FormatInt(q.PageSize, 10)},
+		"offset":   {strconv.FormatInt((q.Current-1)*q.PageSize, 10)},
+		"sort_key": {"created_at"},
+		"sort_dir": {"desc"},
+	}, nil
 }
 
 type Page[T any] struct {
