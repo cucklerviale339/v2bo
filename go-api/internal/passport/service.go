@@ -455,10 +455,10 @@ func (s *DBService) Login(ctx context.Context, req LoginRequest) (AuthData, erro
 	email := strings.TrimSpace(strings.ToLower(req.Email))
 	password := strings.TrimSpace(req.Password)
 	if err := validateEmail(email); err != nil {
-		return AuthData{}, err
+		return AuthData{}, NewHTTPError(http.StatusBadRequest, err.Error())
 	}
 	if len(password) < 8 {
-		return AuthData{}, NewHTTPError(http.StatusInternalServerError, "Password must be greater than 8 digits")
+		return AuthData{}, NewHTTPError(http.StatusBadRequest, "Password must be greater than 8 digits")
 	}
 
 	passwordErrKey := cacheKey(cachePasswordErrorLimit, email)
@@ -469,7 +469,7 @@ func (s *DBService) Login(ctx context.Context, req LoginRequest) (AuthData, erro
 		}
 		if passwordErrCount >= cfg.PasswordLimitCount {
 			return AuthData{}, NewHTTPError(
-				http.StatusInternalServerError,
+				http.StatusTooManyRequests,
 				fmt.Sprintf("There are too many password errors, please try again after %d minutes.", cfg.PasswordLimitExpireMin),
 			)
 		}
@@ -479,18 +479,16 @@ func (s *DBService) Login(ctx context.Context, req LoginRequest) (AuthData, erro
 	if err != nil {
 		return AuthData{}, err
 	}
-	if user == nil {
-		return AuthData{}, NewHTTPError(http.StatusInternalServerError, "Incorrect email or password")
-	}
-
-	if !verifyPassword(user.PasswordAlgo, user.PasswordSalt, password, user.Password) {
-		if cfg.PasswordLimitEnabled {
+	// Keep the public response identical for an unknown email and a bad password.
+	if user == nil || !verifyPassword(user.PasswordAlgo, user.PasswordSalt, password, user.Password) {
+		if user != nil && cfg.PasswordLimitEnabled {
 			_, _ = s.kvIncrWithBase(ctx, passwordErrKey, cfg.PasswordLimitExpireMin*60, 0)
 		}
-		return AuthData{}, NewHTTPError(http.StatusInternalServerError, "Incorrect email or password")
+		return AuthData{}, NewHTTPError(http.StatusUnauthorized, "Incorrect email or password")
 	}
 	if user.Banned != 0 {
-		return AuthData{}, NewHTTPError(http.StatusInternalServerError, "Your account has been suspended")
+		// Some deployed themes replace a 403 with "403 UnAuthorized" and hide the message.
+		return AuthData{}, NewHTTPError(http.StatusLocked, "Your account has been suspended")
 	}
 
 	authData, err := s.createAuthData(ctx, *user, req.IP, req.UserAgent)

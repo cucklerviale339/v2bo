@@ -1820,7 +1820,7 @@ func handlePassportLogin(w http.ResponseWriter, r *http.Request, service passpor
 
 	inputs, err := readInputs(r)
 	if err != nil {
-		writeJSON(w, http.StatusBadRequest, map[string]any{"message": err.Error()})
+		writeJSON(w, http.StatusBadRequest, map[string]any{"message": "登录请求格式错误，请检查后重试"})
 		return true
 	}
 
@@ -1831,6 +1831,11 @@ func handlePassportLogin(w http.ResponseWriter, r *http.Request, service passpor
 		UserAgent: r.UserAgent(),
 	})
 	if err != nil {
+		// Database and session errors may include private details, even in Chinese.
+		if !errors.Is(err, passport.ErrUnavailable) && passport.HTTPStatus(err) == http.StatusInternalServerError {
+			writeJSON(w, http.StatusInternalServerError, map[string]any{"message": genericChineseError})
+			return true
+		}
 		return handlePassportError(w, err)
 	}
 
