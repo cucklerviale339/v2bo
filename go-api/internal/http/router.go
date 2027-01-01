@@ -8,6 +8,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"maps"
 	"net"
 	"net/http"
 	"net/url"
@@ -2924,10 +2925,20 @@ func handleUserCouponCheck(w http.ResponseWriter, r *http.Request, sessionServic
 
 	code := strings.TrimSpace(inputs["code"])
 	if code == "" && inputs["campaign"] == "newcomer" {
-		data, err := userService.CheckNewcomerCoupon(r.Context(), identity.ID)
-		if err != nil {
+		// The dashboard polls for eligibility even when the account has no offer.
+		coupon, err := userService.CheckNewcomerCoupon(r.Context(), identity.ID)
+		switch {
+		case errors.Is(err, usersvc.ErrCouponInvalid),
+			errors.Is(err, usersvc.ErrCouponUnavailable),
+			errors.Is(err, usersvc.ErrCouponNotStarted),
+			errors.Is(err, usersvc.ErrCouponExpired),
+			errors.Is(err, usersvc.ErrCouponUserLimit):
+			coupon = nil
+		case err != nil:
 			return handleUserError(w, err)
 		}
+		data := map[string]any{"eligible": len(coupon) > 0}
+		maps.Copy(data, coupon)
 		writeJSON(w, http.StatusOK, map[string]any{"data": data})
 		return true
 	}

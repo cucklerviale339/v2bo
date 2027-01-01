@@ -2932,6 +2932,60 @@ func TestRouterUserCouponCheckEndpoint(t *testing.T) {
 	}
 }
 
+func TestRouterNewcomerCouponEligibility(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		err  error
+		want int
+	}{
+		{"eligible", nil, http.StatusOK},
+		{"not eligible", user.ErrCouponInvalid, http.StatusOK},
+		{"exhausted", user.ErrCouponUnavailable, http.StatusOK},
+		{"not started", user.ErrCouponNotStarted, http.StatusOK},
+		{"expired", fmt.Errorf("preview: %w", user.ErrCouponExpired), http.StatusOK},
+		{"already used", user.ErrCouponUserLimit, http.StatusOK},
+		{"database failure", errors.New("query failed"), http.StatusInternalServerError},
+		{"service unavailable", user.ErrUnavailable, http.StatusServiceUnavailable},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			users := &fakeUserService{
+				coupon: map[string]any{"code": "SPRING", "id": 7, "personal_ended_at": 12345},
+				err:    tc.err,
+			}
+			router := NewRouter(config.Config{AppName: "forest-go"},
+				WithSessionService(&fakeSessionService{user: &session.Identity{ID: 10}}),
+				WithUserService(users),
+			)
+			req := httptest.NewRequest(http.MethodPost, "/api/v1/user/coupon/check", strings.NewReader(`{"campaign":"newcomer"}`))
+			req.Header.Set("Content-Type", "application/json")
+			req.Header.Set("Authorization", "jwt-user")
+			rec := httptest.NewRecorder()
+			router.ServeHTTP(rec, req)
+			if rec.Code != tc.want || users.lastUserID != 10 {
+				t.Fatalf("status=%d user=%d body=%s", rec.Code, users.lastUserID, rec.Body.String())
+			}
+			if tc.want != http.StatusOK {
+				return
+			}
+			var body struct {
+				Data map[string]any `json:"data"`
+			}
+			if err := json.Unmarshal(rec.Body.Bytes(), &body); err != nil {
+				t.Fatal(err)
+			}
+			if body.Data["eligible"] != (tc.err == nil) {
+				t.Fatalf("unexpected eligibility: %v", body.Data)
+			}
+			if tc.err != nil && len(body.Data) != 1 {
+				t.Fatalf("ineligible preview exposed coupon details: %v", body.Data)
+			}
+			if tc.err == nil && (body.Data["code"] != "SPRING" || body.Data["personal_ended_at"] != float64(12345)) {
+				t.Fatalf("missing offer details: %v", body.Data)
+			}
+		})
+	}
+}
+
 func TestRouterUserCouponCheckEndpointRequiresCode(t *testing.T) {
 	sessionService := &fakeSessionService{user: &session.Identity{ID: 10}}
 	userService := &fakeUserService{}
